@@ -28,8 +28,14 @@ pub fn run() {
             let covers_dir = app_cache_dir.join("covers");
             std::fs::create_dir_all(&covers_dir)?;
 
-            let database = Database::open(&db_path)
-                .map_err(|e| format!("Failed to initialize SQLite database: {e}"))?;
+            let database = match Database::open(&db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    let msg = format!("Failed to initialize SQLite database: {e}");
+                    let _ = std::fs::write(app_data_dir.join("startup_error.log"), &msg);
+                    return Err(msg.into());
+                }
+            };
 
             app.manage(AppState::new(database, covers_dir));
             Ok(())

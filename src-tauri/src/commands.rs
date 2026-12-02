@@ -322,7 +322,11 @@ mod tests {
         assert_eq!(settings_json["scope"], "global");
         assert_eq!(settings_json["customBgColor"], "#FAF8F5");
         assert_eq!(settings_json["fontScale"], 100);
-        assert_eq!(settings_json["maxWidthPx"], 760);
+        assert_eq!(settings_json["maxWidthPx"], 720);
+        assert_eq!(settings_json["epubWidthMode"], "fixed");
+        assert_eq!(settings_json["pdfWidthMode"], "fit-width");
+        assert_eq!(settings_json["lineHeight"], 1.65);
+        assert_eq!(settings_json["paragraphSpacingEm"], 0.45);
 
         // 5. remove_watched_folder must keep books & progress intact
         db.lock()

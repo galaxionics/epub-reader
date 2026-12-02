@@ -15,9 +15,18 @@ export interface ForwardedPointerPosition {
   clientY: number;
 }
 
+export interface ForwardedImageClick {
+  src: string;
+  alt: string;
+  caption: string | null;
+  naturalWidth: number;
+  naturalHeight: number;
+}
+
 export interface EventBridgeCallbacks {
   onKeyDown?: (event: ForwardedKeyEvent) => void;
   onMouseMove?: (pos: ForwardedPointerPosition) => void;
+  onImageClick?: (image: ForwardedImageClick) => void;
 }
 
 export interface HostCoordContext {
@@ -36,6 +45,130 @@ export function isEditableTarget(target: EventTarget | null): boolean {
     return true;
   }
   return false;
+}
+
+interface ElementLike {
+  nodeType?: number;
+  tagName?: string;
+  parentElement?: ElementLike | null;
+  getAttribute?: (name: string) => string | null;
+  querySelector?: (selector: string) => ElementLike | null;
+  textContent?: string | null;
+  currentSrc?: string;
+  src?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+}
+
+function findAncestorByTag(start: ElementLike | null, upperTag: string): ElementLike | null {
+  let cur = start?.parentElement ?? null;
+  while (cur) {
+    if (typeof cur.tagName === 'string' && cur.tagName.toUpperCase() === upperTag) {
+      return cur;
+    }
+    cur = cur.parentElement ?? null;
+  }
+  return null;
+}
+
+function isInsideActiveLink(el: ElementLike): boolean {
+  const anchor = findAncestorByTag(el, 'A');
+  if (!anchor) return false;
+  const href = anchor.getAttribute?.('href')?.trim() ?? '';
+  return href.length > 0;
+}
+
+function findFigureCaption(el: ElementLike): string | null {
+  const figure = findAncestorByTag(el, 'FIGURE');
+  if (!figure || typeof figure.querySelector !== 'function') return null;
+  const captionEl = figure.querySelector('figcaption');
+  const text = captionEl?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+  return text || null;
+}
+
+function resolveSvgLightboxSrc(svgEl: ElementLike): string | null {
+  // Common EPUB cover/illustration pattern: <svg><image href="blob:..." /></svg>
+  if (typeof svgEl.querySelector === 'function') {
+    const innerImg = svgEl.querySelector('image');
+    if (innerImg) {
+      const href =
+        innerImg.getAttribute?.('href')?.trim() ||
+        innerImg.getAttribute?.('xlink:href')?.trim() ||
+        '';
+      if (href) return href;
+    }
+  }
+  if (typeof XMLSerializer === 'undefined') return null;
+  try {
+    let serialized = new XMLSerializer().serializeToString(svgEl as unknown as Node);
+    if (!serialized.includes('xmlns="http://www.w3.org/2000/svg"')) {
+      serialized = serialized.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(serialized)}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cross-iframe-realm safe extractor for clicks on standalone block figures
+ * (`data-reader-figure="block"`). Returns null for inline icons, text, or linked images.
+ */
+export function extractClickedBlockFigure(target: EventTarget | null): ForwardedImageClick | null {
+  if (!target || typeof target !== 'object') return null;
+
+  let cur: ElementLike | null = target as ElementLike;
+  let figureMedia: ElementLike | null = null;
+  let steps = 0;
+
+  while (cur && steps < 8) {
+    steps++;
+    if (cur.nodeType === 1 && typeof cur.tagName === 'string') {
+      const tag = cur.tagName.toUpperCase();
+      if (
+        (tag === 'IMG' || tag === 'SVG') &&
+        cur.getAttribute?.('data-reader-figure') === 'block'
+      ) {
+        figureMedia = cur;
+        break;
+      }
+    }
+    cur = cur.parentElement ?? null;
+  }
+
+  if (!figureMedia) return null;
+  if (isInsideActiveLink(figureMedia)) return null;
+
+  const tag = figureMedia.tagName!.toUpperCase();
+  const caption = findFigureCaption(figureMedia);
+
+  if (tag === 'IMG') {
+    const src =
+      (typeof figureMedia.currentSrc === 'string' && figureMedia.currentSrc.trim()) ||
+      (typeof figureMedia.src === 'string' && figureMedia.src.trim()) ||
+      figureMedia.getAttribute?.('src')?.trim() ||
+      '';
+    if (!src) return null;
+    const alt = (figureMedia.getAttribute?.('alt') ?? '').replace(/\s+/g, ' ').trim();
+    return {
+      src,
+      alt,
+      caption,
+      naturalWidth: Number(figureMedia.naturalWidth) || 0,
+      naturalHeight: Number(figureMedia.naturalHeight) || 0,
+    };
+  }
+
+  const svgSrc = resolveSvgLightboxSrc(figureMedia);
+  if (!svgSrc) return null;
+  const ariaLabel = (figureMedia.getAttribute?.('aria-label') ?? '').replace(/\s+/g, ' ').trim();
+  return {
+    src: svgSrc,
+    alt: ariaLabel,
+    caption,
+    naturalWidth: 0,
+    naturalHeight: 0,
+  };
 }
 
 /**
@@ -106,11 +239,25 @@ export function attachIframeEventBridge(
     callbacks.onMouseMove?.(pos);
   };
 
+  const handleClick = (e: MouseEvent) => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    const sel = doc.defaultView?.getSelection?.();
+    if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+
+    const image = extractClickedBlockFigure(e.target);
+    if (!image) return;
+    e.preventDefault();
+    e.stopPropagation();
+    callbacks.onImageClick?.(image);
+  };
+
   doc.addEventListener('keydown', handleKeyDown);
   doc.addEventListener('mousemove', handleMouseMove, { passive: true });
+  doc.addEventListener('click', handleClick);
 
   return () => {
     doc.removeEventListener('keydown', handleKeyDown);
     doc.removeEventListener('mousemove', handleMouseMove);
+    doc.removeEventListener('click', handleClick);
   };
 }

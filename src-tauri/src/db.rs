@@ -10,14 +10,24 @@ pub const DEFAULT_SCOPE: &str = "global";
 pub const DEFAULT_THEME: &str = "default";
 pub const DEFAULT_CUSTOM_BG_COLOR: &str = "#FAF8F5";
 pub const DEFAULT_FONT_SCALE: i64 = 100;
-pub const DEFAULT_MAX_WIDTH_PX: i64 = 760;
+pub const DEFAULT_MAX_WIDTH_PX: i64 = 720;
+pub const DEFAULT_WIDTH_MODE: &str = "fit-width";
+pub const DEFAULT_EPUB_WIDTH_MODE: &str = "fixed";
+pub const DEFAULT_PDF_WIDTH_MODE: &str = "fit-width";
+pub const DEFAULT_LINE_HEIGHT: f64 = 1.65;
+pub const DEFAULT_PARAGRAPH_SPACING_EM: f64 = 0.45;
 
 pub const MIN_FONT_SCALE: i64 = 75;
 pub const MAX_FONT_SCALE: i64 = 200;
 pub const MIN_MAX_WIDTH_PX: i64 = 560;
-pub const MAX_MAX_WIDTH_PX: i64 = 1000;
+pub const MAX_MAX_WIDTH_PX: i64 = 960;
+pub const MIN_LINE_HEIGHT: f64 = 1.35;
+pub const MAX_LINE_HEIGHT: f64 = 2.10;
+pub const MIN_PARAGRAPH_SPACING_EM: f64 = 0.0;
+pub const MAX_PARAGRAPH_SPACING_EM: f64 = 1.20;
 
 const VALID_THEMES: &[&str] = &["default", "sepia", "soft-gray", "dark", "custom"];
+const VALID_WIDTH_MODES: &[&str] = &["fixed", "fit-width"];
 
 pub fn now_millis() -> i64 {
     SystemTime::now()
@@ -67,7 +77,7 @@ pub struct ScanSummary {
     pub total: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReaderSettings {
     pub scope: String,
@@ -75,6 +85,11 @@ pub struct ReaderSettings {
     pub custom_bg_color: String,
     pub font_scale: i64,
     pub max_width_px: i64,
+    pub width_mode: String,
+    pub epub_width_mode: String,
+    pub pdf_width_mode: String,
+    pub line_height: f64,
+    pub paragraph_spacing_em: f64,
     pub updated_at: i64,
 }
 
@@ -86,6 +101,11 @@ pub struct SettingsPatch {
     pub custom_bg_color: Option<String>,
     pub font_scale: Option<i64>,
     pub max_width_px: Option<i64>,
+    pub width_mode: Option<String>,
+    pub epub_width_mode: Option<String>,
+    pub pdf_width_mode: Option<String>,
+    pub line_height: Option<f64>,
+    pub paragraph_spacing_em: Option<f64>,
 }
 
 pub struct NewBookInput {
@@ -156,35 +176,91 @@ impl Database {
                 ON books (last_opened_at DESC, added_at DESC);
 
             CREATE TABLE IF NOT EXISTS settings (
-                scope           TEXT PRIMARY KEY,
-                theme           TEXT NOT NULL DEFAULT 'default',
-                custom_bg_color TEXT NOT NULL DEFAULT '#FAF8F5',
-                font_scale      INTEGER NOT NULL DEFAULT 100,
-                max_width_px    INTEGER NOT NULL DEFAULT 760,
-                updated_at      INTEGER NOT NULL
+                scope                TEXT PRIMARY KEY,
+                theme                TEXT NOT NULL DEFAULT 'default',
+                custom_bg_color      TEXT NOT NULL DEFAULT '#FAF8F5',
+                font_scale           INTEGER NOT NULL DEFAULT 100,
+                max_width_px         INTEGER NOT NULL DEFAULT 720,
+                width_mode           TEXT NOT NULL DEFAULT 'fit-width',
+                epub_width_mode      TEXT NOT NULL DEFAULT 'fixed',
+                pdf_width_mode       TEXT NOT NULL DEFAULT 'fit-width',
+                line_height          REAL NOT NULL DEFAULT 1.65,
+                paragraph_spacing_em REAL NOT NULL DEFAULT 0.45,
+                updated_at           INTEGER NOT NULL
             );
-
-            INSERT OR IGNORE INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, updated_at)
-            VALUES ('global', 'default', '#FAF8F5', 100, 760, strftime('%s', 'now') * 1000);
             ",
         )?;
 
-        // Backward-compatible migration for v1.0 databases created before `books.format` existed
-        let has_format_col: bool = {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(books)")?;
-            let cols = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?;
-            cols.iter().any(|c| c == "format")
-        };
-        if !has_format_col {
+        // Phase 2: Backward-compatible column migrations BEFORE any DML touches new columns
+        let book_cols = self.table_columns("books")?;
+        if !book_cols.iter().any(|c| c == "format") {
             self.conn.execute(
                 "ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'epub'",
                 [],
             )?;
         }
 
+        let settings_cols = self.table_columns("settings")?;
+        let settings_migrations: &[(&str, &str)] = &[
+            (
+                "width_mode",
+                "ALTER TABLE settings ADD COLUMN width_mode TEXT NOT NULL DEFAULT 'fit-width'",
+            ),
+            (
+                "epub_width_mode",
+                "ALTER TABLE settings ADD COLUMN epub_width_mode TEXT NOT NULL DEFAULT 'fixed'",
+            ),
+            (
+                "pdf_width_mode",
+                "ALTER TABLE settings ADD COLUMN pdf_width_mode TEXT NOT NULL DEFAULT 'fit-width'",
+            ),
+            (
+                "line_height",
+                "ALTER TABLE settings ADD COLUMN line_height REAL NOT NULL DEFAULT 1.65",
+            ),
+            (
+                "paragraph_spacing_em",
+                "ALTER TABLE settings ADD COLUMN paragraph_spacing_em REAL NOT NULL DEFAULT 0.45",
+            ),
+        ];
+        for (col_name, ddl) in settings_migrations {
+            if !settings_cols.iter().any(|c| c == col_name) {
+                self.conn.execute(ddl, [])?;
+            }
+        }
+
+        // Phase 3: Ensure default global settings row exists AFTER all migrations complete
+        self.conn.execute(
+            "INSERT OR IGNORE INTO settings (
+                scope, theme, custom_bg_color, font_scale, max_width_px,
+                width_mode, epub_width_mode, pdf_width_mode, line_height,
+                paragraph_spacing_em, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                DEFAULT_SCOPE,
+                DEFAULT_THEME,
+                DEFAULT_CUSTOM_BG_COLOR,
+                DEFAULT_FONT_SCALE,
+                DEFAULT_MAX_WIDTH_PX,
+                DEFAULT_WIDTH_MODE,
+                DEFAULT_EPUB_WIDTH_MODE,
+                DEFAULT_PDF_WIDTH_MODE,
+                DEFAULT_LINE_HEIGHT,
+                DEFAULT_PARAGRAPH_SPACING_EM,
+                now_millis()
+            ],
+        )?;
+
         Ok(())
+    }
+
+    fn table_columns(&self, table: &str) -> AppResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(cols)
     }
 
     // -------------------------------------------------------------------------
@@ -493,7 +569,9 @@ impl Database {
         let row = self
             .conn
             .query_row(
-                "SELECT scope, theme, custom_bg_color, font_scale, max_width_px, updated_at
+                "SELECT scope, theme, custom_bg_color, font_scale, max_width_px,
+                        width_mode, epub_width_mode, pdf_width_mode, line_height,
+                        paragraph_spacing_em, updated_at
                  FROM settings
                  WHERE scope = ?1",
                 params![scope_key],
@@ -504,7 +582,12 @@ impl Database {
                         custom_bg_color: row.get(2)?,
                         font_scale: row.get(3)?,
                         max_width_px: row.get(4)?,
-                        updated_at: row.get(5)?,
+                        width_mode: row.get(5)?,
+                        epub_width_mode: row.get(6)?,
+                        pdf_width_mode: row.get(7)?,
+                        line_height: row.get(8)?,
+                        paragraph_spacing_em: row.get(9)?,
+                        updated_at: row.get(10)?,
                     })
                 },
             )
@@ -547,16 +630,55 @@ impl Database {
             .unwrap_or(current.max_width_px)
             .clamp(MIN_MAX_WIDTH_PX, MAX_MAX_WIDTH_PX);
 
+        let width_mode = match patch.width_mode.as_deref() {
+            Some(m) => validate_width_mode(m)?.to_string(),
+            None => current.width_mode,
+        };
+
+        let epub_width_mode = match patch.epub_width_mode.as_deref() {
+            Some(m) => validate_width_mode(m)?.to_string(),
+            None => current.epub_width_mode,
+        };
+
+        let pdf_width_mode = match patch.pdf_width_mode.as_deref() {
+            Some(m) => validate_width_mode(m)?.to_string(),
+            None => current.pdf_width_mode,
+        };
+
+        let line_height = match patch.line_height {
+            Some(v) => clamp_finite_f64(v, MIN_LINE_HEIGHT, MAX_LINE_HEIGHT, "line_height")?,
+            None => current.line_height,
+        };
+
+        let paragraph_spacing_em = match patch.paragraph_spacing_em {
+            Some(v) => clamp_finite_f64(
+                v,
+                MIN_PARAGRAPH_SPACING_EM,
+                MAX_PARAGRAPH_SPACING_EM,
+                "paragraph_spacing_em",
+            )?,
+            None => current.paragraph_spacing_em,
+        };
+
         let updated_at = now_millis();
 
         self.conn.execute(
-            "INSERT INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO settings (
+                scope, theme, custom_bg_color, font_scale, max_width_px,
+                width_mode, epub_width_mode, pdf_width_mode, line_height,
+                paragraph_spacing_em, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(scope) DO UPDATE SET
                  theme = excluded.theme,
                  custom_bg_color = excluded.custom_bg_color,
                  font_scale = excluded.font_scale,
                  max_width_px = excluded.max_width_px,
+                 width_mode = excluded.width_mode,
+                 epub_width_mode = excluded.epub_width_mode,
+                 pdf_width_mode = excluded.pdf_width_mode,
+                 line_height = excluded.line_height,
+                 paragraph_spacing_em = excluded.paragraph_spacing_em,
                  updated_at = excluded.updated_at",
             params![
                 scope_key,
@@ -564,6 +686,11 @@ impl Database {
                 custom_bg_color,
                 font_scale,
                 max_width_px,
+                width_mode,
+                epub_width_mode,
+                pdf_width_mode,
+                line_height,
+                paragraph_spacing_em,
                 updated_at
             ],
         )?;
@@ -574,6 +701,11 @@ impl Database {
             custom_bg_color,
             font_scale,
             max_width_px,
+            width_mode,
+            epub_width_mode,
+            pdf_width_mode,
+            line_height,
+            paragraph_spacing_em,
             updated_at,
         })
     }
@@ -582,13 +714,22 @@ impl Database {
         let scope_key = normalize_scope(scope);
         let updated_at = now_millis();
         self.conn.execute(
-            "INSERT INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO settings (
+                scope, theme, custom_bg_color, font_scale, max_width_px,
+                width_mode, epub_width_mode, pdf_width_mode, line_height,
+                paragraph_spacing_em, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(scope) DO UPDATE SET
                  theme = excluded.theme,
                  custom_bg_color = excluded.custom_bg_color,
                  font_scale = excluded.font_scale,
                  max_width_px = excluded.max_width_px,
+                 width_mode = excluded.width_mode,
+                 epub_width_mode = excluded.epub_width_mode,
+                 pdf_width_mode = excluded.pdf_width_mode,
+                 line_height = excluded.line_height,
+                 paragraph_spacing_em = excluded.paragraph_spacing_em,
                  updated_at = excluded.updated_at",
             params![
                 scope_key,
@@ -596,6 +737,11 @@ impl Database {
                 DEFAULT_CUSTOM_BG_COLOR,
                 DEFAULT_FONT_SCALE,
                 DEFAULT_MAX_WIDTH_PX,
+                DEFAULT_WIDTH_MODE,
+                DEFAULT_EPUB_WIDTH_MODE,
+                DEFAULT_PDF_WIDTH_MODE,
+                DEFAULT_LINE_HEIGHT,
+                DEFAULT_PARAGRAPH_SPACING_EM,
                 updated_at
             ],
         )?;
@@ -605,6 +751,11 @@ impl Database {
             custom_bg_color: DEFAULT_CUSTOM_BG_COLOR.to_string(),
             font_scale: DEFAULT_FONT_SCALE,
             max_width_px: DEFAULT_MAX_WIDTH_PX,
+            width_mode: DEFAULT_WIDTH_MODE.to_string(),
+            epub_width_mode: DEFAULT_EPUB_WIDTH_MODE.to_string(),
+            pdf_width_mode: DEFAULT_PDF_WIDTH_MODE.to_string(),
+            line_height: DEFAULT_LINE_HEIGHT,
+            paragraph_spacing_em: DEFAULT_PARAGRAPH_SPACING_EM,
             updated_at,
         })
     }
@@ -626,6 +777,27 @@ fn validate_theme(theme: &str) -> AppResult<&str> {
             VALID_THEMES.join(", ")
         )))
     }
+}
+
+fn validate_width_mode(mode: &str) -> AppResult<&str> {
+    if VALID_WIDTH_MODES.contains(&mode) {
+        Ok(mode)
+    } else {
+        Err(AppError::InvalidInput(format!(
+            "Unsupported width_mode '{mode}'. Expected one of: {}",
+            VALID_WIDTH_MODES.join(", ")
+        )))
+    }
+}
+
+fn clamp_finite_f64(value: f64, min: f64, max: f64, field: &str) -> AppResult<f64> {
+    if !value.is_finite() {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid non-finite value for '{field}'"
+        )));
+    }
+    let clamped = value.clamp(min, max);
+    Ok((clamped * 100.0).round() / 100.0)
 }
 
 fn normalize_hex_color(color: &str) -> AppResult<String> {
@@ -654,7 +826,12 @@ mod tests {
         assert_eq!(initial.theme, "default");
         assert_eq!(initial.custom_bg_color, "#FAF8F5");
         assert_eq!(initial.font_scale, 100);
-        assert_eq!(initial.max_width_px, 760);
+        assert_eq!(initial.max_width_px, 720);
+        assert_eq!(initial.width_mode, "fit-width");
+        assert_eq!(initial.epub_width_mode, "fixed");
+        assert_eq!(initial.pdf_width_mode, "fit-width");
+        assert!((initial.line_height - 1.65).abs() < 1e-6);
+        assert!((initial.paragraph_spacing_em - 0.45).abs() < 1e-6);
 
         let updated = db
             .update_settings(&SettingsPatch {
@@ -663,27 +840,71 @@ mod tests {
                 custom_bg_color: Some("#1a2b3c".into()),
                 font_scale: Some(999),
                 max_width_px: Some(200),
+                width_mode: Some("fixed".into()),
+                epub_width_mode: Some("fit-width".into()),
+                pdf_width_mode: Some("fixed".into()),
+                line_height: Some(3.5),
+                paragraph_spacing_em: Some(2.5),
             })
             .unwrap();
         assert_eq!(updated.theme, "dark");
         assert_eq!(updated.custom_bg_color, "#1A2B3C");
         assert_eq!(updated.font_scale, MAX_FONT_SCALE);
         assert_eq!(updated.max_width_px, MIN_MAX_WIDTH_PX);
+        assert_eq!(updated.width_mode, "fixed");
+        assert_eq!(updated.epub_width_mode, "fit-width");
+        assert_eq!(updated.pdf_width_mode, "fixed");
+        assert!((updated.line_height - MAX_LINE_HEIGHT).abs() < 1e-6);
+        assert!((updated.paragraph_spacing_em - MAX_PARAGRAPH_SPACING_EM).abs() < 1e-6);
 
         let clamped_low = db
             .update_settings(&SettingsPatch {
                 font_scale: Some(10),
                 max_width_px: Some(5000),
+                line_height: Some(0.5),
+                paragraph_spacing_em: Some(-1.0),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(clamped_low.font_scale, MIN_FONT_SCALE);
         assert_eq!(clamped_low.max_width_px, MAX_MAX_WIDTH_PX);
+        assert!((clamped_low.line_height - MIN_LINE_HEIGHT).abs() < 1e-6);
+        assert!((clamped_low.paragraph_spacing_em - MIN_PARAGRAPH_SPACING_EM).abs() < 1e-6);
 
-        // Invalid theme and color must be rejected
+        // Invalid theme, width modes, non-finite floats, and color must be rejected
         assert!(db
             .update_settings(&SettingsPatch {
                 theme: Some("neon-rainbow".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(db
+            .update_settings(&SettingsPatch {
+                width_mode: Some("stretch-invalid".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(db
+            .update_settings(&SettingsPatch {
+                epub_width_mode: Some("wide".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(db
+            .update_settings(&SettingsPatch {
+                pdf_width_mode: Some("narrow".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(db
+            .update_settings(&SettingsPatch {
+                line_height: Some(f64::NAN),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(db
+            .update_settings(&SettingsPatch {
+                paragraph_spacing_em: Some(f64::INFINITY),
                 ..Default::default()
             })
             .is_err());
@@ -698,7 +919,12 @@ mod tests {
         assert_eq!(reset.theme, "default");
         assert_eq!(reset.custom_bg_color, "#FAF8F5");
         assert_eq!(reset.font_scale, 100);
-        assert_eq!(reset.max_width_px, 760);
+        assert_eq!(reset.max_width_px, 720);
+        assert_eq!(reset.width_mode, "fit-width");
+        assert_eq!(reset.epub_width_mode, "fixed");
+        assert_eq!(reset.pdf_width_mode, "fit-width");
+        assert!((reset.line_height - 1.65).abs() < 1e-6);
+        assert!((reset.paragraph_spacing_em - 0.45).abs() < 1e-6);
     }
 
     #[test]
@@ -741,5 +967,127 @@ mod tests {
         assert_eq!(list[0].id, "b1");
         assert_eq!(list[0].last_cfi.as_deref(), Some("epubcfi(/6/4!/4/2)"));
         assert!((list[0].progress - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn migrates_legacy_v1_database_without_format_or_width_mode() {
+        let dir = std::env::temp_dir().join(format!("epub_legacy_db_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: v1.0 schema missing `books.format` and all v1.1/v1.2 settings columns
+        let v10_path = dir.join("library_v10.db");
+        {
+            let conn = Connection::open(&v10_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE books (
+                    id TEXT PRIMARY KEY,
+                    file_path TEXT NOT NULL UNIQUE,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    file_mtime INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL DEFAULT '',
+                    cover_path TEXT,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    last_cfi TEXT,
+                    progress REAL NOT NULL DEFAULT 0.0,
+                    added_at INTEGER NOT NULL,
+                    last_opened_at INTEGER
+                );
+                INSERT INTO books (id, file_path, title, author, added_at)
+                VALUES ('legacy-1', 'C:\\Books\\Legacy.epub', 'Legacy Book', 'Author', 100);
+
+                CREATE TABLE settings (
+                    scope TEXT PRIMARY KEY,
+                    theme TEXT NOT NULL DEFAULT 'default',
+                    custom_bg_color TEXT NOT NULL DEFAULT '#FAF8F5',
+                    font_scale INTEGER NOT NULL DEFAULT 100,
+                    max_width_px INTEGER NOT NULL DEFAULT 760,
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, updated_at)
+                VALUES ('global', 'sepia', '#FAF8F5', 120, 820, 1000);
+                ",
+            )
+            .unwrap();
+        }
+
+        let db_v10 = Database::open(&v10_path).unwrap();
+        let settings_v10 = db_v10.get_settings(None).unwrap();
+        assert_eq!(settings_v10.theme, "sepia");
+        assert_eq!(settings_v10.font_scale, 120);
+        assert_eq!(settings_v10.max_width_px, 820);
+        assert_eq!(settings_v10.width_mode, "fit-width");
+        assert_eq!(settings_v10.epub_width_mode, "fixed");
+        assert_eq!(settings_v10.pdf_width_mode, "fit-width");
+        assert!((settings_v10.line_height - 1.65).abs() < 1e-6);
+        assert!((settings_v10.paragraph_spacing_em - 0.45).abs() < 1e-6);
+
+        let books_v10 = db_v10.list_books().unwrap();
+        assert_eq!(books_v10.len(), 1);
+        assert_eq!(books_v10[0].format, "epub");
+        assert_eq!(books_v10[0].title, "Legacy Book");
+        drop(db_v10);
+
+        // Case 2: v1.1 schema with `books.format` and `settings.width_mode`, missing v1.2 columns
+        let v11_path = dir.join("library_v11.db");
+        {
+            let conn = Connection::open(&v11_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE books (
+                    id TEXT PRIMARY KEY,
+                    format TEXT NOT NULL DEFAULT 'epub',
+                    file_path TEXT NOT NULL UNIQUE,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    file_mtime INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL DEFAULT '',
+                    cover_path TEXT,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    last_cfi TEXT,
+                    progress REAL NOT NULL DEFAULT 0.0,
+                    added_at INTEGER NOT NULL,
+                    last_opened_at INTEGER
+                );
+                INSERT INTO books (id, format, file_path, title, author, added_at)
+                VALUES ('v11-epub', 'epub', 'C:\\Books\\Atomic.epub', 'Atomic Habits', 'James Clear', 100);
+                INSERT INTO books (id, format, file_path, title, author, added_at)
+                VALUES ('v11-pdf', 'pdf', 'C:\\Books\\nndl-v2.pdf', 'NNDL', 'Author', 200);
+
+                CREATE TABLE settings (
+                    scope TEXT PRIMARY KEY,
+                    theme TEXT NOT NULL DEFAULT 'default',
+                    custom_bg_color TEXT NOT NULL DEFAULT '#FAF8F5',
+                    font_scale INTEGER NOT NULL DEFAULT 100,
+                    max_width_px INTEGER NOT NULL DEFAULT 760,
+                    width_mode TEXT NOT NULL DEFAULT 'fit-width',
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, width_mode, updated_at)
+                VALUES ('global', 'dark', '#112233', 110, 760, 'fit-width', 2000);
+                ",
+            )
+            .unwrap();
+        }
+
+        let db_v11 = Database::open(&v11_path).unwrap();
+        let settings_v11 = db_v11.get_settings(None).unwrap();
+        assert_eq!(settings_v11.theme, "dark");
+        assert_eq!(settings_v11.custom_bg_color, "#112233");
+        assert_eq!(settings_v11.font_scale, 110);
+        assert_eq!(settings_v11.max_width_px, 760);
+        assert_eq!(settings_v11.epub_width_mode, "fixed");
+        assert_eq!(settings_v11.pdf_width_mode, "fit-width");
+        assert!((settings_v11.line_height - 1.65).abs() < 1e-6);
+        assert!((settings_v11.paragraph_spacing_em - 0.45).abs() < 1e-6);
+
+        let books_v11 = db_v11.list_books().unwrap();
+        assert_eq!(books_v11.len(), 2);
+        assert_eq!(books_v11[0].format, "pdf");
+        assert_eq!(books_v11[1].format, "epub");
+
+        drop(db_v11);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

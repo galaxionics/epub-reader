@@ -1,11 +1,13 @@
+import type { CSSProperties } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { ArrowLeft, FolderSearch } from 'lucide-react';
 import { ipc, isIpcError } from '../types/ipc';
-import type { BookRecord } from '../types/library';
+import type { BookFormat, BookRecord } from '../types/library';
+import type { WidthMode } from '../types/reader';
 import { ReaderEngine, type ReaderEngineOptions } from '../engine/ReaderEngine';
 import { PdfReaderEngine } from '../engine/PdfReaderEngine';
-import type { ForwardedKeyEvent } from '../engine/eventBridge';
+import type { ForwardedImageClick, ForwardedKeyEvent } from '../engine/eventBridge';
 import { useReaderStore } from '../stores/useReaderStore';
 import { useSettingsStore } from '../stores/useSettingsStore';
 import { useLibraryStore } from '../stores/useLibraryStore';
@@ -13,6 +15,7 @@ import { TopBar } from '../components/reader/TopBar';
 import { TocDrawer } from '../components/reader/TocDrawer';
 import { AppearancePopover } from '../components/reader/AppearancePopover';
 import { ChapterFooterNav } from '../components/reader/ChapterFooterNav';
+import { ImageLightbox } from '../components/reader/ImageLightbox';
 import styles from './ReaderPage.module.css';
 
 function getFileName(path: string): string {
@@ -27,13 +30,19 @@ interface ReaderPageProps {
 
 export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  const bookFormat: BookFormat =
+    book.format === 'pdf' || book.filePath.toLowerCase().endsWith('.pdf') ? 'pdf' : 'epub';
 
   const settings = useSettingsStore((s) => s.settings);
   const setTheme = useSettingsStore((s) => s.setTheme);
   const setCustomBgColor = useSettingsStore((s) => s.setCustomBgColor);
   const setFontScale = useSettingsStore((s) => s.setFontScale);
   const stepFontScale = useSettingsStore((s) => s.stepFontScale);
+  const setLineHeight = useSettingsStore((s) => s.setLineHeight);
+  const setParagraphSpacingEm = useSettingsStore((s) => s.setParagraphSpacingEm);
   const setMaxWidthPx = useSettingsStore((s) => s.setMaxWidthPx);
+  const setWidthModeForFormat = useSettingsStore((s) => s.setWidthModeForFormat);
+  const toggleWidthModeForFormat = useSettingsStore((s) => s.toggleWidthModeForFormat);
   const resetToPublisherDefault = useSettingsStore((s) => s.resetToPublisherDefault);
 
   const loading = useReaderStore((s) => s.loading);
@@ -46,11 +55,17 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const topBarVisible = useReaderStore((s) => s.topBarVisible);
 
   const [isFileMissingError, setIsFileMissingError] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<ForwardedImageClick | null>(null);
+  const [bottomHover, setBottomHover] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ReaderEngine | PdfReaderEngine | null>(null);
   const hideBarTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoveringTopBarRef = useRef(false);
+  const lightboxImageRef = useRef<ForwardedImageClick | null>(null);
+  const bottomHoverRef = useRef(false);
+
+  lightboxImageRef.current = lightboxImage;
 
   const clearHideTimer = useCallback(() => {
     if (hideBarTimerRef.current) {
@@ -96,6 +111,13 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       ) {
         scheduleHideTopBar();
       }
+
+      const isNearBottom =
+        typeof window !== 'undefined' && clientY >= window.innerHeight - 54;
+      if (isNearBottom !== bottomHoverRef.current) {
+        bottomHoverRef.current = isNearBottom;
+        setBottomHover(isNearBottom);
+      }
     },
     [clearHideTimer, scheduleHideTopBar],
   );
@@ -108,7 +130,9 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (store.appearanceOpen) {
+        if (lightboxImageRef.current) {
+          setLightboxImage(null);
+        } else if (store.appearanceOpen) {
           store.setAppearanceOpen(false);
         } else if (store.tocOpen) {
           store.setTocOpen(false);
@@ -117,6 +141,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         }
         return;
       }
+
+      if (lightboxImageRef.current) return;
 
       if (e.ctrlKey || e.metaKey) {
         if (e.key === '=' || e.key === '+') {
@@ -151,7 +177,28 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         return;
       }
 
+      if (e.key === 'w' || e.key === 'W') {
+        e.preventDefault();
+        void useSettingsStore.getState().toggleWidthModeForFormat(bookFormat);
+        return;
+      }
+
       if (!engine) return;
+
+      // Do not hijack scroll/navigation keys while TOC drawer or Appearance popover is open
+      if (store.tocOpen || store.appearanceOpen) return;
+
+      if (e.key === 'ArrowDown' && !e.shiftKey) {
+        e.preventDefault();
+        void engine.scrollLineDown(undefined, !e.repeat);
+        return;
+      }
+
+      if (e.key === 'ArrowUp' && !e.shiftKey) {
+        e.preventDefault();
+        void engine.scrollLineUp(undefined, !e.repeat);
+        return;
+      }
 
       if (e.key === ']' || (e.key === 'ArrowRight' && !e.hasTextSelection && !e.shiftKey)) {
         e.preventDefault();
@@ -188,7 +235,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         void engine.scrollToSectionBottom();
       }
     },
-    [handleExit],
+    [bookFormat, handleExit],
   );
 
   // Live in-place application of theme/font-scale/width without reloading the book
@@ -263,6 +310,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       },
       onKeyDown: handleShortcut,
       onMouseMove: (pos) => handlePointerY(pos.clientY),
+      onImageClick: (img) => {
+        if (!cancelled) {
+          setLightboxImage(img);
+        }
+      },
       onSaveProgress: async (bookId, cfi, progress) => {
         if (isTauri) {
           await ipc.saveReadingProgress(bookId, cfi, progress);
@@ -339,16 +391,41 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     }
   };
 
-  const showTopBar = topBarVisible || tocOpen || appearanceOpen || Boolean(readerError);
+  const showTopBar =
+    !lightboxImage && (topBarVisible || tocOpen || appearanceOpen || Boolean(readerError));
   const showFooterNav =
-    !loading && !readerError && !tocOpen && !appearanceOpen && (nav.nearSectionEnd || topBarVisible);
+    !loading &&
+    !readerError &&
+    !tocOpen &&
+    !appearanceOpen &&
+    !lightboxImage &&
+    (nav.nearSectionEnd || topBarVisible || bottomHover);
+  const showProgressBadge =
+    !loading &&
+    !readerError &&
+    !tocOpen &&
+    !appearanceOpen &&
+    !lightboxImage &&
+    !showFooterNav;
   const progressPercent = Math.round(
     Math.max(0, Math.min(1, location?.fraction ?? book.progress ?? 0)) * 100,
   );
+  const activeWidthMode: WidthMode =
+    bookFormat === 'pdf' ? settings.pdfWidthMode : settings.epubWidthMode;
+  const topFadeStyle = {
+    '--viewport-fade-bg':
+      bookFormat === 'pdf' && settings.theme === 'default' ? '#F2F3F5' : 'var(--reader-bg)',
+  } as CSSProperties;
+  const progressBadgeText = location?.tocLabel
+    ? `${location.tocLabel} · ${progressPercent}%`
+    : nav.totalSections > 1
+      ? `${bookFormat === 'pdf' ? 'Page' : 'Chapter'} ${nav.sectionIndex + 1} / ${nav.totalSections} · ${progressPercent}%`
+      : `${progressPercent}%`;
 
   return (
     <div className={styles.root}>
       <div ref={viewportRef} className={styles.viewport} />
+      <div className={styles.topFadeMask} style={topFadeStyle} aria-hidden="true" />
 
       <TopBar
         visible={showTopBar}
@@ -357,9 +434,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         progressPercent={progressPercent}
         tocOpen={tocOpen}
         appearanceOpen={appearanceOpen}
+        widthMode={activeWidthMode}
         onBack={() => void handleExit()}
         onToggleToc={() => useReaderStore.getState().toggleToc()}
         onToggleAppearance={() => useReaderStore.getState().toggleAppearance()}
+        onToggleWidthMode={() => void toggleWidthModeForFormat(bookFormat)}
         onMouseEnter={() => {
           hoveringTopBarRef.current = true;
           clearHideTimer();
@@ -391,12 +470,16 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       <AppearancePopover
         open={appearanceOpen}
+        bookFormat={bookFormat}
         settings={settings}
         onSelectTheme={(theme) => void setTheme(theme)}
         onSelectCustomBg={(hex) => void setCustomBgColor(hex)}
         onSetFontScale={(scale) => void setFontScale(scale)}
         onStepFontScale={(delta) => void stepFontScale(delta)}
+        onSetLineHeight={(lh) => void setLineHeight(lh)}
+        onSetParagraphSpacing={(gap) => void setParagraphSpacingEm(gap)}
         onSetMaxWidth={(px) => void setMaxWidthPx(px)}
+        onSetWidthMode={(mode) => void setWidthModeForFormat(bookFormat, mode)}
         onReset={() => void resetToPublisherDefault()}
       />
 
@@ -409,6 +492,17 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         onPrev={() => void engineRef.current?.prevSection()}
         onNext={() => void engineRef.current?.nextSection()}
       />
+
+      <div
+        className={`${styles.progressMicroBadge} ${
+          showProgressBadge ? styles.progressMicroBadgeVisible : ''
+        }`}
+        aria-hidden={!showProgressBadge}
+      >
+        {progressBadgeText}
+      </div>
+
+      <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
 
       {loading && (
         <div className={styles.centerOverlay} role="status">

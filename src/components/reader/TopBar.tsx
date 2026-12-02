@@ -1,4 +1,5 @@
-import { ArrowLeft, List, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, List, Maximize2, Minimize2, SlidersHorizontal } from 'lucide-react';
+import type { WidthMode } from '../../types/reader';
 import styles from './TopBar.module.css';
 
 interface TopBarProps {
@@ -8,9 +9,11 @@ interface TopBarProps {
   progressPercent: number;
   tocOpen: boolean;
   appearanceOpen: boolean;
+  widthMode: WidthMode;
   onBack: () => void;
   onToggleToc: () => void;
   onToggleAppearance: () => void;
+  onToggleWidthMode: () => void;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
 }
@@ -22,12 +25,15 @@ export function TopBar({
   progressPercent,
   tocOpen,
   appearanceOpen,
+  widthMode,
   onBack,
   onToggleToc,
   onToggleAppearance,
+  onToggleWidthMode,
   onMouseEnter,
   onMouseLeave,
 }: TopBarProps) {
+  const isFitWidth = widthMode === 'fit-width';
   return (
     <header
       className={`${styles.bar} ${visible ? styles.visible : ''}`}
@@ -76,6 +82,16 @@ export function TopBar({
 
       <div className={styles.group}>
         <span className={styles.progressPill}>{progressPercent}%</span>
+        <button
+          type="button"
+          className={`${styles.iconBtn} ${isFitWidth ? styles.iconBtnActive : ''}`}
+          onClick={onToggleWidthMode}
+          title={isFitWidth ? 'Switch to Fixed Width (W)' : 'Fit to Screen Width (W)'}
+          aria-pressed={isFitWidth}
+        >
+          {isFitWidth ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          <span>{isFitWidth ? 'Fit' : 'Fixed'}</span>
+        </button>
         <button
           type="button"
           className={`${styles.iconBtn} ${appearanceOpen ? styles.iconBtnActive : ''}`}

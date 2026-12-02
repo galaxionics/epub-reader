@@ -8,16 +8,18 @@ import type {
 import type { ReaderSettings, ReadingLocation, TocItem } from '../types/reader';
 import {
   attachIframeEventBridge,
+  type ForwardedImageClick,
   type ForwardedKeyEvent,
   type ForwardedPointerPosition,
 } from './eventBridge';
 import { ProgressTracker, type SaveProgressFn } from './progressTracker';
-import { applyFontScale, injectBaseStyles } from './styleInjector';
+import { applyFontScale, injectBaseStyles, updateViewportImageBound } from './styleInjector';
 import { applyTechBookGuards } from './techBookGuards';
 import { applyThemeToDocument } from './darkModeAdapter';
 
-const SCROLLED_MARGIN_PX = 48;
-const DEFAULT_MAX_WIDTH_PX = 760;
+const SCROLLED_MARGIN_PX = 24;
+const DEFAULT_MAX_WIDTH_PX = 720;
+const LINE_SCROLL_STEP_PX = 84;
 
 export interface SectionNavigationState {
   sectionIndex: number;
@@ -44,6 +46,7 @@ export interface ReaderEngineOptions {
   onApplySettings?: (settings: ReaderSettings, docs: LoadedSectionDocument[]) => void;
   onKeyDown?: (event: ForwardedKeyEvent) => void;
   onMouseMove?: (pos: ForwardedPointerPosition) => void;
+  onImageClick?: (image: ForwardedImageClick) => void;
   onScrollStateChange?: (state: { scrolledDown: boolean; nearSectionEnd: boolean }) => void;
   onSaveProgress?: SaveProgressFn;
   progressDebounceMs?: number;
@@ -59,10 +62,16 @@ export function normalizeToc(
 ): TocItem[] {
   if (!Array.isArray(rawItems) || rawItems.length === 0) return [];
   return rawItems.map((item, idx) => {
-    const id = item.id?.trim() || `${prefix}-${idx}`;
-    const label = (item.label ?? '').replace(/\s+/g, ' ').trim() || `Section ${idx + 1}`;
-    const href = item.href?.trim() ?? '';
-    const subitems = normalizeToc(item.subitems, id);
+    // foliate-js TOCProgress mutates toc items to assign numeric IDs (0, 1, 2, ...)
+    const rawId =
+      item?.id !== undefined && item?.id !== null ? String(item.id).trim() : '';
+    const id = rawId ? `${prefix}-${rawId}` : `${prefix}-${idx}`;
+    const label =
+      typeof item?.label === 'string'
+        ? item.label.replace(/\s+/g, ' ').trim() || `Section ${idx + 1}`
+        : `Section ${idx + 1}`;
+    const href = typeof item?.href === 'string' ? item.href.trim() : '';
+    const subitems = normalizeToc(item?.subitems, id);
     return { id, label, href, subitems };
   });
 }
@@ -125,8 +134,17 @@ export class ReaderEngine {
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     this.resizeTimer = setTimeout(() => {
       this.resizeTimer = null;
-      for (const { doc } of this.getLoadedDocuments()) {
+      if ((this.currentSettings?.epubWidthMode ?? 'fixed') === 'fit-width') {
+        this.applyRendererWidth(this.currentSettings);
+      }
+      const viewportHeight = this.container.clientHeight || window.innerHeight || 0;
+      const docs = this.getLoadedDocuments();
+      for (const { doc } of docs) {
+        updateViewportImageBound(doc, viewportHeight);
         applyTechBookGuards(doc);
+      }
+      if (docs.length > 0 && this.view?.renderer) {
+        this.view.renderer.setStyles('');
       }
     }, 150);
   };
@@ -141,6 +159,7 @@ export class ReaderEngine {
     );
 
     window.addEventListener('beforeunload', this.handleBeforeUnload);
+    window.addEventListener('pagehide', this.handleBeforeUnload);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
     window.addEventListener('resize', this.handleWindowResize, { passive: true });
   }
@@ -197,11 +216,9 @@ export class ReaderEngine {
     await view.open(file);
 
     // v1 non-negotiable default: continuous vertical scrolled chapters
-    const maxWidthPx = this.currentSettings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
     view.renderer.setAttribute('flow', 'scrolled');
-    view.renderer.setAttribute('max-inline-size', `${maxWidthPx}px`);
     view.renderer.setAttribute('margin', `${SCROLLED_MARGIN_PX}px`);
-    view.renderer.setAttribute('gap', '4%');
+    this.applyRendererWidth(this.currentSettings);
 
     this.lastScrollStart = 0;
     let lastScrollEmit = 0;
@@ -259,14 +276,37 @@ export class ReaderEngine {
     await this.view.renderer.prevSection();
   }
 
+  async scrollLineDown(distance = LINE_SCROLL_STEP_PX, _smooth = true): Promise<void> {
+    const renderer = this.view?.renderer;
+    if (!this.view || !renderer) return;
+    const viewSize = Number(renderer.viewSize) || 0;
+    const end = Number(renderer.end) || 0;
+    // Stay strictly within current chapter so holding ArrowDown never teleports across chapters
+    if (viewSize - end <= 2) return;
+    await this.view.next(Math.max(16, Math.round(distance)));
+  }
+
+  async scrollLineUp(distance = LINE_SCROLL_STEP_PX, _smooth = true): Promise<void> {
+    const renderer = this.view?.renderer;
+    if (!this.view || !renderer) return;
+    const start = Number(renderer.start) || 0;
+    // Stay strictly within current chapter so holding ArrowUp never teleports across chapters
+    if (start <= 0) return;
+    await this.view.prev(Math.max(16, Math.round(distance)));
+  }
+
   async scrollPageDown(distance?: number): Promise<void> {
     if (!this.view) return;
-    await this.view.next(distance);
+    const viewportHeight = Number(this.view.renderer?.size) || window.innerHeight || 600;
+    const step = distance ?? Math.max(120, Math.round(viewportHeight * 0.86));
+    await this.view.next(step);
   }
 
   async scrollPageUp(distance?: number): Promise<void> {
     if (!this.view) return;
-    await this.view.prev(distance);
+    const viewportHeight = Number(this.view.renderer?.size) || window.innerHeight || 600;
+    const step = distance ?? Math.max(120, Math.round(viewportHeight * 0.86));
+    await this.view.prev(step);
   }
 
   async scrollToSectionTop(): Promise<void> {
@@ -281,9 +321,7 @@ export class ReaderEngine {
 
   applySettings(settings: ReaderSettings): void {
     this.currentSettings = settings;
-    if (this.view?.renderer) {
-      this.view.renderer.setAttribute('max-inline-size', `${settings.maxWidthPx}px`);
-    }
+    this.applyRendererWidth(settings);
 
     const docs = this.getLoadedDocuments();
     for (const { doc } of docs) {
@@ -359,6 +397,7 @@ export class ReaderEngine {
       this.resizeTimer = null;
     }
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
+    window.removeEventListener('pagehide', this.handleBeforeUnload);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     window.removeEventListener('resize', this.handleWindowResize);
     await this.closeBook();
@@ -376,14 +415,33 @@ export class ReaderEngine {
     return viewSize - end <= 160;
   }
 
+  private applyRendererWidth(settings: ReaderSettings | null): void {
+    if (!this.view?.renderer) return;
+    const isFitWidth = (settings?.epubWidthMode ?? 'fixed') === 'fit-width';
+    if (isFitWidth) {
+      const viewportWidth = this.container.clientWidth || window.innerWidth || 1200;
+      const targetInline = Math.max(560, Math.floor(viewportWidth - 16));
+      // Set `gap` BEFORE `max-inline-size` because foliate-paginator triggers `render()` on `max-inline-size`
+      this.view.renderer.setAttribute('gap', '1%');
+      this.view.renderer.setAttribute('max-inline-size', `${targetInline}px`);
+    } else {
+      const maxWidthPx = settings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
+      this.view.renderer.setAttribute('gap', '4%');
+      this.view.renderer.setAttribute('max-inline-size', `${maxWidthPx}px`);
+    }
+  }
+
   private applyFidelityPipeline(doc: Document, settings: ReaderSettings | null): void {
-    injectBaseStyles(doc, settings);
+    const viewportHeight = this.container.clientHeight || window.innerHeight || 0;
+    injectBaseStyles(doc, settings, viewportHeight);
     applyFontScale(doc, settings?.fontScale ?? 100);
     applyTechBookGuards(doc);
     applyThemeToDocument(doc, settings);
   }
 
   private handleSectionLoad(doc: Document, index: number): void {
+    this.lastScrollStart = 0;
+
     if (this.detachIframeBridge) {
       this.detachIframeBridge();
       this.detachIframeBridge = null;
@@ -402,6 +460,7 @@ export class ReaderEngine {
       {
         onKeyDown: this.options.onKeyDown,
         onMouseMove: this.options.onMouseMove,
+        onImageClick: this.options.onImageClick,
       },
     );
 
@@ -410,6 +469,26 @@ export class ReaderEngine {
     // Sync outer paginator background div with theme canvas color
     if (this.view?.renderer) {
       this.view.renderer.setStyles('');
+    }
+
+    // Re-classify images once unloaded images finish decoding natural dimensions
+    if (doc.body) {
+      const imgs = doc.body.querySelectorAll('img');
+      for (let i = 0; i < imgs.length; i++) {
+        const img = imgs[i] as HTMLImageElement;
+        if (!img.complete) {
+          img.addEventListener(
+            'load',
+            () => {
+              if (!this.destroyed) {
+                applyTechBookGuards(doc);
+                this.view?.renderer?.setStyles('');
+              }
+            },
+            { once: true },
+          );
+        }
+      }
     }
 
     // Re-check wide tables after embedded fonts finish loading
@@ -436,8 +515,12 @@ export class ReaderEngine {
       cfi,
       fraction,
       sectionIndex,
-      tocLabel: detail.tocItem?.label?.replace(/\s+/g, ' ').trim() || null,
-      tocHref: detail.tocItem?.href?.trim() || null,
+      tocLabel:
+        typeof detail.tocItem?.label === 'string'
+          ? detail.tocItem.label.replace(/\s+/g, ' ').trim() || null
+          : null,
+      tocHref:
+        typeof detail.tocItem?.href === 'string' ? detail.tocItem.href.trim() || null : null,
     };
 
     const nav: SectionNavigationState = {

@@ -3,7 +3,7 @@ declare module '*vendor/foliate-js/view.js' {
   export interface FoliateRawTocItem {
     label?: string;
     href?: string;
-    id?: string;
+    id?: string | number;
     subitems?: FoliateRawTocItem[] | null;
   }
 
@@ -32,7 +32,7 @@ declare module '*vendor/foliate-js/view.js' {
     fraction?: number;
     section?: { current: number; total: number };
     location?: { current: number; next: number; total: number };
-    tocItem?: { label?: string; href?: string; id?: string } | null;
+    tocItem?: { label?: string; href?: string; id?: string | number } | null;
     cfi?: string;
     range?: Range;
   }

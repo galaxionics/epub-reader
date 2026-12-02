@@ -4,15 +4,39 @@ import type {
   PDFPageProxy,
   RenderTask,
 } from 'pdfjs-dist/types/src/display/api';
-import type { ReaderSettings, ReadingLocation, TocItem } from '../types/reader';
+import type { ReaderSettings, ReadingLocation, TocItem, WidthMode } from '../types/reader';
 import type { OpenBookResult, ReaderEngineOptions, SectionNavigationState } from './ReaderEngine';
 import { ProgressTracker } from './progressTracker';
 import { resolveThemePalette } from './darkModeAdapter';
 import './pdfReader.css';
 
-const DEFAULT_MAX_WIDTH_PX = 760;
+const DEFAULT_MAX_WIDTH_PX = 720;
+const FIT_WIDTH_HORIZONTAL_GUTTER_PX = 24; // 12px left + 12px right padding
+const MIN_PDF_PAGE_WIDTH_PX = 320;
 const PDF_ANCHOR_PREFIX = 'pdf:';
 const EVICT_DISTANCE_PAGES = 10;
+
+export interface PdfWidthCalcInput {
+  widthMode: WidthMode;
+  maxWidthPx: number;
+  fontScale: number;
+  viewportWidth: number;
+}
+
+/**
+ * Pure page CSS width calculator for PDF rendering.
+ * - `fit-width` (Scheme A): 100% fills viewport width cleanly (minus minimal 24px gutter);
+ *   `fontScale` (75..200%) proportionally multiplies that full-width baseline.
+ * - `fixed`: `maxWidthPx * (fontScale / 100)`.
+ */
+export function computePdfPageWidth(input: PdfWidthCalcInput): number {
+  const scale = Math.max(75, Math.min(200, input.fontScale)) / 100;
+  const baseWidth =
+    input.widthMode === 'fit-width' && input.viewportWidth > MIN_PDF_PAGE_WIDTH_PX
+      ? Math.max(MIN_PDF_PAGE_WIDTH_PX, Math.floor(input.viewportWidth - FIT_WIDTH_HORIZONTAL_GUTTER_PX))
+      : input.maxWidthPx;
+  return Math.max(MIN_PDF_PAGE_WIDTH_PX, Math.round(baseWidth * scale));
+}
 
 export interface PdfAnchor {
   page: number; // 1-based page number
@@ -58,7 +82,7 @@ interface PageSlot {
   renderedWidth: number;
   renderedDpr: number;
   renderTask: RenderTask | null;
-  rendering: boolean;
+  renderToken: number;
 }
 
 let pdfjsModulePromise: Promise<typeof import('pdfjs-dist')> | null = null;
@@ -90,6 +114,8 @@ export class PdfReaderEngine {
   private pdfDoc: PDFDocumentProxy | null = null;
   private scrollEl: HTMLDivElement | null = null;
   private observer: IntersectionObserver | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private lastAppliedWidth = 0;
 
   private slots: PageSlot[] = [];
   private visiblePages = new Set<number>();
@@ -124,6 +150,7 @@ export class PdfReaderEngine {
     );
 
     window.addEventListener('beforeunload', this.handleBeforeUnload);
+    window.addEventListener('pagehide', this.handleBeforeUnload);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
@@ -194,6 +221,7 @@ export class PdfReaderEngine {
     this.applyThemeVisuals();
 
     const targetWidth = this.computePageCssWidth();
+    this.lastAppliedWidth = targetWidth;
     this.slots = [];
     for (let pageNumber = 1; pageNumber <= pdfDoc.numPages; pageNumber++) {
       const slotEl = document.createElement('div');
@@ -221,7 +249,7 @@ export class PdfReaderEngine {
         renderedWidth: 0,
         renderedDpr: 0,
         renderTask: null,
-        rendering: false,
+        renderToken: 0,
       });
     }
 
@@ -252,6 +280,17 @@ export class PdfReaderEngine {
     }
 
     scrollEl.addEventListener('scroll', this.handleScroll, { passive: true });
+
+    // Dynamically adapt page widths when window is resized or maximized in `fit-width` mode
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.destroyed || !this.pdfDoc) return;
+        const mode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'fit-width';
+        if (mode !== 'fit-width') return;
+        this.relayoutPagesForCurrentWidth();
+      });
+      this.resizeObserver.observe(scrollEl);
+    }
 
     // Extract Chinese/English PDF outline bookmarks into standard TocItem[]
     const toc = await this.buildOutlineToc(pdfDoc);
@@ -331,6 +370,22 @@ export class PdfReaderEngine {
     }
   }
 
+  async scrollLineDown(distance = 84, smooth = true): Promise<void> {
+    if (!this.scrollEl) return;
+    this.scrollEl.scrollBy({
+      top: Math.max(16, Math.round(distance)),
+      behavior: smooth ? 'smooth' : 'auto',
+    });
+  }
+
+  async scrollLineUp(distance = 84, smooth = true): Promise<void> {
+    if (!this.scrollEl) return;
+    this.scrollEl.scrollBy({
+      top: -Math.max(16, Math.round(distance)),
+      behavior: smooth ? 'smooth' : 'auto',
+    });
+  }
+
   async scrollPageDown(distance?: number): Promise<void> {
     if (!this.scrollEl) return;
     const step = distance ?? Math.max(120, Math.round(this.scrollEl.clientHeight * 0.86));
@@ -354,30 +409,40 @@ export class PdfReaderEngine {
   }
 
   applySettings(settings: ReaderSettings): void {
-    const prevWidth = this.computePageCssWidth();
     this.currentSettings = settings;
     this.applyThemeVisuals();
+    this.relayoutPagesForCurrentWidth();
+  }
 
+  private relayoutPagesForCurrentWidth(): void {
+    if (this.slots.length === 0) return;
     const nextWidth = this.computePageCssWidth();
-    if (Math.abs(nextWidth - prevWidth) >= 1 && this.slots.length > 0) {
-      const anchorPage = this.currentPage;
-      const anchorY = this.computeCurrentPageYRatio(anchorPage);
-
-      for (const slot of this.slots) {
-        slot.el.style.width = `${nextWidth}px`;
-        slot.el.style.height = `${Math.round(nextWidth * slot.aspectRatio)}px`;
-      }
-
-      this.scrollToPageImmediate(anchorPage, anchorY);
-
-      if (this.rerenderTimer) clearTimeout(this.rerenderTimer);
-      this.rerenderTimer = setTimeout(() => {
-        this.rerenderTimer = null;
-        for (const pageNum of this.visiblePages) {
-          void this.renderPageSlot(pageNum, true);
-        }
-      }, 120);
+    if (Math.abs(nextWidth - this.lastAppliedWidth) < 2) {
+      return;
     }
+    this.lastAppliedWidth = nextWidth;
+
+    const anchorPage = this.currentPage;
+    const anchorY = this.computeCurrentPageYRatio(anchorPage);
+
+    for (const slot of this.slots) {
+      slot.el.style.width = `${nextWidth}px`;
+      slot.el.style.height = `${Math.round(nextWidth * slot.aspectRatio)}px`;
+    }
+
+    this.scrollToPageImmediate(anchorPage, anchorY);
+
+    if (this.rerenderTimer) clearTimeout(this.rerenderTimer);
+    this.rerenderTimer = setTimeout(() => {
+      this.rerenderTimer = null;
+      const toRender = new Set<number>(this.visiblePages);
+      toRender.add(this.currentPage);
+      if (this.currentPage > 1) toRender.add(this.currentPage - 1);
+      if (this.pdfDoc && this.currentPage < this.pdfDoc.numPages) toRender.add(this.currentPage + 1);
+      for (const pageNum of toRender) {
+        void this.renderPageSlot(pageNum, true);
+      }
+    }, 140);
   }
 
   async flushProgress(): Promise<void> {
@@ -404,6 +469,11 @@ export class PdfReaderEngine {
       this.observer.disconnect();
       this.observer = null;
     }
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+    this.lastAppliedWidth = 0;
 
     for (const slot of this.slots) {
       try {
@@ -447,18 +517,28 @@ export class PdfReaderEngine {
     if (this.destroyed) return;
     this.destroyed = true;
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
+    window.removeEventListener('pagehide', this.handleBeforeUnload);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     await this.closeBook();
   }
 
   private computePageCssWidth(): number {
-    const baseMaxWidth = this.currentSettings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
-    const scale = (this.currentSettings?.fontScale ?? 100) / 100;
-    return Math.max(320, Math.round(baseMaxWidth * scale));
+    const widthMode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'fit-width';
+    const maxWidthPx = this.currentSettings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
+    const fontScale = this.currentSettings?.fontScale ?? 100;
+    const viewportWidth = this.scrollEl?.clientWidth || this.container.clientWidth || 0;
+    return computePdfPageWidth({
+      widthMode,
+      maxWidthPx,
+      fontScale,
+      viewportWidth,
+    });
   }
 
   private applyThemeVisuals(): void {
     if (!this.scrollEl) return;
+    const widthMode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'fit-width';
+    this.scrollEl.setAttribute('data-pdf-width-mode', widthMode);
     const palette = resolveThemePalette(this.currentSettings);
 
     if (palette.isDefault) {
@@ -553,8 +633,13 @@ export class PdfReaderEngine {
     const total = this.pdfDoc.numPages;
     const yRatio = this.computeCurrentPageYRatio(this.currentPage);
     const cfi = encodePdfAnchor(this.currentPage, yRatio);
-    const fraction =
-      total <= 1
+    const atVeryBottom =
+      this.scrollEl !== null &&
+      this.scrollEl.scrollHeight > this.scrollEl.clientHeight &&
+      this.scrollEl.scrollHeight - (this.scrollEl.scrollTop + this.scrollEl.clientHeight) <= 4;
+    const fraction = atVeryBottom
+      ? 1
+      : total <= 1
         ? yRatio
         : Math.max(0, Math.min(1, (this.currentPage - 1 + yRatio) / total));
 
@@ -600,19 +685,24 @@ export class PdfReaderEngine {
       return;
     }
 
+    const token = ++slot.renderToken;
+
+    // Wait for any previous in-flight canvas render task to fully release the canvas
     if (slot.renderTask) {
+      const prevTask = slot.renderTask;
+      slot.renderTask = null;
       try {
-        slot.renderTask.cancel();
+        prevTask.cancel();
       } catch {
         // Ignore
       }
-      slot.renderTask = null;
+      await prevTask.promise.catch(() => {});
+      if (this.destroyed || slot.renderToken !== token) return;
     }
 
-    slot.rendering = true;
     try {
       const page: PDFPageProxy = await this.pdfDoc.getPage(pageNumber);
-      if (this.destroyed || !this.pdfDoc) return;
+      if (this.destroyed || !this.pdfDoc || slot.renderToken !== token) return;
 
       const baseVp = page.getViewport({ scale: 1 });
       if (baseVp.width > 0 && baseVp.height > 0) {
@@ -630,8 +720,6 @@ export class PdfReaderEngine {
       const canvas = slot.canvas;
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
       canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
-      canvas.style.width = `${cssWidth}px`;
-      canvas.style.height = `${cssHeight}px`;
 
       const ctx = canvas.getContext('2d', { alpha: false });
       if (!ctx) return;
@@ -645,7 +733,7 @@ export class PdfReaderEngine {
       slot.renderTask = renderTask;
 
       await renderTask.promise;
-      if (this.destroyed) return;
+      if (this.destroyed || slot.renderToken !== token) return;
 
       slot.renderedWidth = targetWidth;
       slot.renderedDpr = dpr;
@@ -656,7 +744,7 @@ export class PdfReaderEngine {
       slot.textLayerEl.style.setProperty('--scale-factor', String(viewport.scale));
       try {
         const textContent = await page.getTextContent();
-        if (this.destroyed || slot.renderedWidth !== targetWidth) return;
+        if (this.destroyed || slot.renderToken !== token) return;
         const textLayer = new this.pdfjs.TextLayer({
           textContentSource: textContent,
           container: slot.textLayerEl,
@@ -673,11 +761,9 @@ export class PdfReaderEngine {
       ) {
         return;
       }
-      if (!this.destroyed) {
+      if (!this.destroyed && slot.renderToken === token) {
         console.warn(`[PdfReaderEngine] Failed rendering page ${pageNumber}:`, err);
       }
-    } finally {
-      slot.rendering = false;
     }
   }
 

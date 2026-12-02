@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { AlertTriangle, FolderSearch, Trash2 } from 'lucide-react';
 import type { BookRecord } from '../../types/library';
@@ -15,6 +15,10 @@ interface BookCardProps {
 export function BookCard({ book, onOpen, onRelocate, onRemove }: BookCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [book.coverPath]);
 
   const isMissing = book.status === 'missing';
   const pct = Math.round(Math.max(0, Math.min(1, book.progress)) * 100);

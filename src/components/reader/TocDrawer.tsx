@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import type { TocItem } from '../../types/reader';
 import styles from './TocDrawer.module.css';
@@ -40,6 +41,7 @@ function TocBranch({
             <button
               type="button"
               className={`${styles.itemBtn} ${active ? styles.itemActive : ''}`}
+              data-toc-active={active ? 'true' : undefined}
               style={{ paddingLeft: `${12 + Math.min(depth, 4) * 16}px` }}
               disabled={!item.href}
               onClick={() => item.href && onSelect(item.href)}
@@ -62,6 +64,14 @@ function TocBranch({
 }
 
 export function TocDrawer({ open, items, activeHref, onSelect, onClose }: TocDrawerProps) {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open || !bodyRef.current) return;
+    const activeEl = bodyRef.current.querySelector<HTMLElement>('[data-toc-active="true"]');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeHref]);
+
   return (
     <>
       <div
@@ -87,7 +97,7 @@ export function TocDrawer({ open, items, activeHref, onSelect, onClose }: TocDra
           </button>
         </div>
 
-        <div className={styles.body}>
+        <div ref={bodyRef} className={styles.body}>
           {items.length > 0 ? (
             <TocBranch items={items} activeHref={activeHref} depth={0} onSelect={onSelect} />
           ) : (

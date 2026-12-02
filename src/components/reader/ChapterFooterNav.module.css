@@ -16,14 +16,17 @@
   box-shadow: var(--chrome-shadow-md);
   color: var(--chrome-fg);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 200ms ease, transform 200ms var(--ease-out);
+  transition: opacity 200ms ease, transform 200ms var(--ease-out), visibility 0s linear 200ms;
 }
 
 .visible {
   opacity: 1;
+  visibility: visible;
   transform: translate(-50%, 0);
   pointer-events: auto;
+  transition: opacity 200ms ease, transform 200ms var(--ease-out), visibility 0s linear 0s;
 }
 
 .navBtn {

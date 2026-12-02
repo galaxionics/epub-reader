@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ipc } from './types/ipc';
-import { resolveThemePalette } from './engine/darkModeAdapter';
+import { parseCssColor, resolveThemePalette } from './engine/darkModeAdapter';
 import { useSettingsStore } from './stores/useSettingsStore';
 import { useReaderStore } from './stores/useReaderStore';
 import { useLibraryStore } from './stores/useLibraryStore';
@@ -27,7 +28,7 @@ export default function App() {
     void loadSettings();
   }, [loadSettings]);
 
-  // Keep host UI chrome palette synchronized with active global theme
+  // Keep host UI chrome palette, scrollbars, and native window titlebar synced with theme
   useEffect(() => {
     const palette = resolveThemePalette(settings);
     const root = document.documentElement;
@@ -37,10 +38,31 @@ export default function App() {
     root.style.setProperty('--chrome-fg', palette.chromeFg);
     root.style.setProperty('--chrome-fg-muted', palette.chromeFgMuted);
     root.style.setProperty('--reader-bg', palette.readerBg);
+    root.style.setProperty('color-scheme', palette.isDark ? 'dark' : 'light');
     root.style.setProperty(
       '--chrome-overlay',
       palette.isDark ? 'rgba(0, 0, 0, 0.56)' : 'rgba(15, 18, 24, 0.34)',
     );
+
+    const mutedRgb = parseCssColor(palette.chromeFgMuted) ?? { r: 120, g: 126, b: 136, a: 1 };
+    const thumbAlpha = palette.isDark ? 0.3 : 0.26;
+    const thumbHoverAlpha = palette.isDark ? 0.5 : 0.46;
+    root.style.setProperty(
+      '--chrome-scrollbar-thumb',
+      `rgba(${mutedRgb.r}, ${mutedRgb.g}, ${mutedRgb.b}, ${thumbAlpha})`,
+    );
+    root.style.setProperty(
+      '--chrome-scrollbar-thumb-hover',
+      `rgba(${mutedRgb.r}, ${mutedRgb.g}, ${mutedRgb.b}, ${thumbHoverAlpha})`,
+    );
+
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      void getCurrentWindow()
+        .setTheme(palette.isDark ? 'dark' : 'light')
+        .catch((err) => {
+          console.warn('[App] Failed to sync window titlebar theme:', err);
+        });
+    }
   }, [settings]);
 
   if (currentBook) {

@@ -48,7 +48,7 @@ export function FolderManagerModal({
     const selected = await openDialog({
       directory: true,
       multiple: false,
-      title: 'Select EPUB Library Folder',
+      title: 'Select Book Library Folder',
     });
     if (typeof selected === 'string' && selected.trim()) {
       await onAddFolder(selected);

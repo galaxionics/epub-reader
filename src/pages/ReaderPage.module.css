@@ -12,6 +12,52 @@
   height: 100%;
 }
 
+/* Inherit sleek transparent-track themed scrollbar into foliate-paginator's closed shadow container */
+.viewport :global(foliate-view) {
+  scrollbar-color: var(--chrome-scrollbar-thumb, rgba(120, 126, 136, 0.28)) transparent;
+}
+
+/* Soft 24px top edge fade so scrolled text dissolves gently instead of colliding with window chrome */
+.topFadeMask {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 10px;
+  height: 24px;
+  z-index: 12;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--viewport-fade-bg, var(--reader-bg)) 0%,
+    transparent 100%
+  );
+}
+
+/* Low-distraction bottom-right reading progress micro-badge */
+.progressMicroBadge {
+  position: fixed;
+  right: 20px;
+  bottom: 10px;
+  z-index: 14;
+  max-width: min(320px, 55vw);
+  font-size: 11px;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  color: var(--chrome-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.progressMicroBadgeVisible {
+  opacity: 0.42;
+}
+
 .popoverBackdrop {
   position: fixed;
   top: var(--topbar-height);

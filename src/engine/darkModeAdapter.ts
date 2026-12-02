@@ -485,6 +485,7 @@ export function restorePublisherStyles(doc: Document): void {
   const html = doc.documentElement;
   if (html) {
     html.removeAttribute('data-reader-theme-active');
+    html.removeAttribute('data-reader-theme-mode');
     html.style.removeProperty('--reader-bg');
     html.style.removeProperty('--reader-fg');
     html.style.removeProperty('color-scheme');
@@ -502,7 +503,14 @@ function hasDirectNonWhitespaceText(el: HTMLElement): boolean {
 
 function isPlainWhiteProseContainer(el: HTMLElement, computed: CSSStyleDeclaration): boolean {
   const tag = el.tagName.toUpperCase();
-  if (tag !== 'BODY' && tag !== 'DIV' && tag !== 'SECTION' && tag !== 'ARTICLE' && tag !== 'MAIN') {
+  if (
+    tag !== 'BODY' &&
+    tag !== 'DIV' &&
+    tag !== 'SECTION' &&
+    tag !== 'ARTICLE' &&
+    tag !== 'MAIN' &&
+    tag !== 'FIGURE'
+  ) {
     return false;
   }
   const bg = parseCssColor(computed.backgroundColor);
@@ -524,8 +532,10 @@ function isPlainWhiteProseContainer(el: HTMLElement, computed: CSSStyleDeclarati
  * Apply the Gentle Fidelity theme system (docs/03-RENDERING-SPEC.md §4) to a chapter document:
  * - Always calls `restorePublisherStyles(doc)` first so theme switches never compound.
  * - `default`: 100% publisher original CSS, zero injected colors.
- * - `sepia` / `soft-gray` / light `custom`: sets canvas & fallback text color, gently makes
- *   hardcoded pure-white plain prose wrappers transparent while preserving Callouts & `<pre>`.
+ * - `sepia` / `soft-gray` / light `custom`: sets canvas & fallback text color, enables warm-paper
+ *   `mix-blend-mode: multiply` for white-backed diagrams via `data-reader-theme-mode="light-tint"`,
+ *   and gently makes hardcoded pure-white plain prose/figure wrappers transparent while preserving
+ *   Callouts & `<pre>`.
  * - `dark` / dark `custom`: softens glaring light surfaces (`L > 0.55` -> 14%–22%), rescues
  *   low-contrast text (`WCAG < 4.5` -> `>= 4.8` preserving hue), and strictly exempts all
  *   images, SVGs, videos, and canvases (NEVER `filter: invert`).
@@ -544,6 +554,7 @@ export function applyThemeToDocument(doc: Document, settings: ReaderSettings | n
   if (!html || !body) return;
 
   html.setAttribute('data-reader-theme-active', 'true');
+  html.setAttribute('data-reader-theme-mode', palette.isDark ? 'dark' : 'light-tint');
   html.style.setProperty('--reader-bg', palette.readerBg);
   html.style.setProperty('--reader-fg', palette.readerFg);
   html.style.setProperty('color-scheme', palette.isDark ? 'dark' : 'light');
@@ -558,7 +569,7 @@ export function applyThemeToDocument(doc: Document, settings: ReaderSettings | n
 
   // Light themes (sepia / soft-gray / light custom): gentle canvas only
   if (!palette.isDark) {
-    const wrappers = body.querySelectorAll<HTMLElement>('div, section, article, main');
+    const wrappers = body.querySelectorAll<HTMLElement>('div, section, article, main, figure');
     if (isPlainWhiteProseContainer(body, win.getComputedStyle(body))) {
       setReversibleStyle(docCache, body, 'background-color', palette.readerBg);
     }

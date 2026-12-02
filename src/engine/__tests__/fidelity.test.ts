@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   BASE_READER_CSS,
+  computeMaxImageHeightPx,
   computeScaledPx,
 } from '../styleInjector';
-import { shouldWrapTable } from '../techBookGuards';
+import { classifyFigureMedia, shouldWrapTable } from '../techBookGuards';
 import {
   contrastRatio,
   hslToRgb,
@@ -16,6 +17,7 @@ import {
   softenBorderForDarkMode,
   softenLightSurfaceForDarkMode,
 } from '../darkModeAdapter';
+import { useSettingsStore } from '../../stores/useSettingsStore';
 import type { ReaderSettings } from '../../types/reader';
 
 function makeSettings(overrides: Partial<ReaderSettings> = {}): ReaderSettings {
@@ -24,20 +26,48 @@ function makeSettings(overrides: Partial<ReaderSettings> = {}): ReaderSettings {
     theme: 'default',
     customBgColor: '#FAF8F5',
     fontScale: 100,
-    maxWidthPx: 760,
+    maxWidthPx: 720,
+    widthMode: 'fit-width',
+    epubWidthMode: 'fixed',
+    pdfWidthMode: 'fit-width',
+    lineHeight: 1.65,
+    paragraphSpacingEm: 0.45,
     updatedAt: 0,
     ...overrides,
   };
 }
 
-describe('styleInjector invariants & proportional scaling', () => {
+describe('styleInjector invariants, editorial baseline & proportional scaling', () => {
   it('never contains destructive CSS overrides or image inversion filters', () => {
     expect(BASE_READER_CSS).not.toMatch(/font-family\s*:/i);
-    expect(BASE_READER_CSS).not.toMatch(/line-height\s*:/i);
+    expect(BASE_READER_CSS).not.toMatch(/line-height\s*:[^;]*!important/i);
     expect(BASE_READER_CSS).not.toMatch(/white-space\s*:\s*pre-wrap/i);
     expect(BASE_READER_CSS).not.toMatch(/invert\s*\(/i);
+
+    // Non-destructive editorial baseline & tech-book safety
+    expect(BASE_READER_CSS).toMatch(/line-height\s*:\s*var\(--reader-line-height,\s*1\.65\)/i);
+    expect(BASE_READER_CSS).toMatch(/sup,\s*sub\s*\{[^}]*line-height\s*:\s*0\s*;/i);
     expect(BASE_READER_CSS).toMatch(/white-space\s*:\s*pre\s*;/i);
     expect(BASE_READER_CSS).toMatch(/overflow-x\s*:\s*auto\s*;/i);
+
+    // Figure proportion governance & light-tint melt-into-paper
+    expect(BASE_READER_CSS).toMatch(
+      /max-height\s*:\s*var\(--reader-max-image-height,\s*min\(65vh,\s*580px\)\)\s*!important/i,
+    );
+    expect(BASE_READER_CSS).toMatch(
+      /html\[data-reader-theme-mode="light-tint"\]\s+img[\s\S]*mix-blend-mode\s*:\s*multiply/i,
+    );
+    expect(BASE_READER_CSS).toMatch(
+      /html\[data-reader-theme-mode="dark"\]\s+img\[data-reader-figure="block"\][\s\S]*brightness\(0\.88\)/i,
+    );
+  });
+
+  it('computes viewport-aware max image height within min(65vh, 580px)', () => {
+    expect(computeMaxImageHeightPx(1080)).toBe(580);
+    expect(computeMaxImageHeightPx(800)).toBe(520);
+    expect(computeMaxImageHeightPx(640)).toBe(416);
+    expect(computeMaxImageHeightPx(300)).toBe(240);
+    expect(computeMaxImageHeightPx(0)).toBe(580);
   });
 
   it('preserves exact relative proportions across h1, body, code, and footnote when scaling', () => {
@@ -66,13 +96,119 @@ describe('styleInjector invariants & proportional scaling', () => {
   });
 });
 
-describe('techBookGuards wide table predicate', () => {
+describe('techBookGuards wide table predicate & figure classification', () => {
   it('wraps only when table exceeds container width beyond tolerance', () => {
     expect(shouldWrapTable(920, 760)).toBe(true);
     expect(shouldWrapTable(761, 760)).toBe(false);
     expect(shouldWrapTable(762, 760)).toBe(true);
     expect(shouldWrapTable(600, 760)).toBe(false);
     expect(shouldWrapTable(600, 0)).toBe(false);
+  });
+
+  it('constrains standalone charts (like img.w100 inside figure) while exempting inline icons', () => {
+    // Atomic Habits pattern: <figure><div class="w100"><img class="w100"/></div></figure>
+    expect(
+      classifyFigureMedia({
+        tagName: 'IMG',
+        className: 'w100',
+        inFigure: true,
+        hasInlineSiblingText: false,
+        isSoleBlockContent: true,
+        computedDisplay: 'inline',
+        computedFontSizePx: 16,
+        renderedHeightPx: 900,
+        renderedWidthPx: 1200,
+        naturalWidthPx: 1200,
+        naturalHeightPx: 900,
+      }),
+    ).toBe('block');
+
+    // Publisher inline ornament class `img.h1em` must always remain exempt
+    expect(
+      classifyFigureMedia({
+        tagName: 'IMG',
+        className: 'h1em',
+        inFigure: false,
+        hasInlineSiblingText: false,
+        isSoleBlockContent: true,
+        computedDisplay: 'inline',
+        computedFontSizePx: 16,
+        renderedHeightPx: 16,
+        renderedWidthPx: 16,
+        naturalWidthPx: 32,
+        naturalHeightPx: 32,
+      }),
+    ).toBe('inline');
+
+    // Inline math / icon mixed with text inside a paragraph
+    expect(
+      classifyFigureMedia({
+        tagName: 'IMG',
+        className: '',
+        inFigure: false,
+        hasInlineSiblingText: true,
+        isSoleBlockContent: false,
+        computedDisplay: 'inline',
+        computedFontSizePx: 16,
+        renderedHeightPx: 18,
+        renderedWidthPx: 42,
+        naturalWidthPx: 42,
+        naturalHeightPx: 18,
+      }),
+    ).toBe('inline');
+
+    // Standalone diagram inside div without <figure>
+    expect(
+      classifyFigureMedia({
+        tagName: 'SVG',
+        className: '',
+        inFigure: false,
+        hasInlineSiblingText: false,
+        isSoleBlockContent: true,
+        computedDisplay: 'inline',
+        computedFontSizePx: 16,
+        renderedHeightPx: 420,
+        renderedWidthPx: 640,
+        naturalWidthPx: 640,
+        naturalHeightPx: 420,
+      }),
+    ).toBe('block');
+  });
+});
+
+describe('useSettingsStore format-aware width & typography defaults', () => {
+  it('isolates EPUB and PDF width modes and clamps editorial typography settings', async () => {
+    const store = useSettingsStore.getState();
+    await store.resetToPublisherDefault();
+
+    expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fixed');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fit-width');
+    expect(useSettingsStore.getState().settings.maxWidthPx).toBe(720);
+    expect(useSettingsStore.getState().settings.lineHeight).toBe(1.65);
+    expect(useSettingsStore.getState().settings.paragraphSpacingEm).toBe(0.45);
+
+    // Toggling EPUB width must NOT affect PDF width
+    await useSettingsStore.getState().toggleWidthModeForFormat('epub');
+    expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fit-width');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fit-width');
+
+    // Toggling PDF width must NOT affect EPUB width
+    await useSettingsStore.getState().toggleWidthModeForFormat('pdf');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fixed');
+    expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fit-width');
+
+    // Clamps line height & paragraph spacing safely
+    await useSettingsStore.getState().setLineHeight(9.9);
+    expect(useSettingsStore.getState().settings.lineHeight).toBe(2.1);
+    await useSettingsStore.getState().setParagraphSpacingEm(-2);
+    expect(useSettingsStore.getState().settings.paragraphSpacingEm).toBe(0);
+
+    // Reset restores both format defaults and editorial typography baseline
+    await useSettingsStore.getState().resetToPublisherDefault();
+    expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fixed');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fit-width');
+    expect(useSettingsStore.getState().settings.lineHeight).toBe(1.65);
+    expect(useSettingsStore.getState().settings.paragraphSpacingEm).toBe(0.45);
   });
 });
 

@@ -17,14 +17,17 @@
   z-index: 30;
   transform: translateY(-100%);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: transform 200ms var(--ease-out), opacity 180ms ease;
+  transition: transform 200ms var(--ease-out), opacity 180ms ease, visibility 0s linear 200ms;
 }
 
 .visible {
   transform: translateY(0);
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
+  transition: transform 200ms var(--ease-out), opacity 180ms ease, visibility 0s linear 0s;
 }
 
 .group {

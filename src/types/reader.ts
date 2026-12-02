@@ -1,4 +1,5 @@
 export type ThemePreset = 'default' | 'sepia' | 'soft-gray' | 'dark' | 'custom';
+export type WidthMode = 'fixed' | 'fit-width';
 
 export interface ReaderSettings {
   scope: string;
@@ -6,11 +7,28 @@ export interface ReaderSettings {
   customBgColor: string;
   fontScale: number;
   maxWidthPx: number;
+  widthMode: WidthMode;
+  epubWidthMode: WidthMode;
+  pdfWidthMode: WidthMode;
+  lineHeight: number;
+  paragraphSpacingEm: number;
   updatedAt: number;
 }
 
 export type ReaderSettingsPatch = Partial<
-  Pick<ReaderSettings, 'scope' | 'theme' | 'customBgColor' | 'fontScale' | 'maxWidthPx'>
+  Pick<
+    ReaderSettings,
+    | 'scope'
+    | 'theme'
+    | 'customBgColor'
+    | 'fontScale'
+    | 'maxWidthPx'
+    | 'widthMode'
+    | 'epubWidthMode'
+    | 'pdfWidthMode'
+    | 'lineHeight'
+    | 'paragraphSpacingEm'
+  >
 >;
 
 export interface TocItem {

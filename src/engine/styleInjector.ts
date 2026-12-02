@@ -1,6 +1,11 @@
 import type { ReaderSettings } from '../types/reader';
 
 export const BASE_STYLE_ID = 'reader-base-style';
+export const DEFAULT_EPUB_MAX_WIDTH_PX = 720;
+export const DEFAULT_BASELINE_LINE_HEIGHT = 1.65;
+export const DEFAULT_PARAGRAPH_GAP_EM = 0.45;
+export const MAX_FIGURE_HEIGHT_PX = 580;
+export const MIN_FIGURE_HEIGHT_PX = 240;
 
 const ABSOLUTE_FONT_SIZE_RE = /^-?\d*\.?\d+(px|pt|pc|mm|cm|in|q)$/i;
 
@@ -22,6 +27,7 @@ interface FontBaseline {
 }
 
 const baselineCache = new WeakMap<Document, FontBaseline>();
+const paragraphGapScannedDocs = new WeakSet<Document>();
 
 /**
  * Compute target scaled pixel size for a baseline pixel value and integer percentage scale (75..200).
@@ -32,12 +38,28 @@ export function computeScaledPx(basePx: number, fontScalePercent: number): numbe
 }
 
 /**
- * Low-specificity, non-destructive base stylesheet strictly adhering to
- * docs/03-RENDERING-SPEC.md §1.2.
- * - NEVER overrides font-family, line-height, paragraph indent, or wraps <pre> lines.
- * - NEVER applies filter: invert() to media.
- * - Theme background/foreground only apply when `data-reader-theme-active="true"` so
- *   `default` theme leaves publisher colors 100% untouched.
+ * Compute maximum standalone figure height (`min(65vh, 580px)`) using the real host
+ * viewport height so scrolled iframes (whose own height expands to the full chapter)
+ * still constrain diagrams to at most 65% of the visible screen height.
+ */
+export function computeMaxImageHeightPx(viewportHeightPx: number): number {
+  if (!Number.isFinite(viewportHeightPx) || viewportHeightPx <= 0) {
+    return MAX_FIGURE_HEIGHT_PX;
+  }
+  return Math.max(
+    MIN_FIGURE_HEIGHT_PX,
+    Math.min(Math.round(viewportHeightPx * 0.65), MAX_FIGURE_HEIGHT_PX),
+  );
+}
+
+/**
+ * Low-specificity, non-destructive editorial base stylesheet strictly adhering to
+ * docs/03-RENDERING-SPEC.md §1.2 and docs/06-V1.2-TYPOGRAPHY-AND-UX-PRD.md M6–M7.
+ * - NEVER overrides font-family, NEVER uses `!important` on line-height, NEVER wraps <pre>.
+ * - NEVER applies `filter: invert()` to media.
+ * - Provides an editorial reading baseline (line-height 1.65, gentle paragraph gap,
+ *   superscript/subscript line-box protection, figure proportion governance, and
+ *   warm-paper `mix-blend-mode: multiply` melt-in on light tinted themes).
  */
 export const BASE_READER_CSS = `
 html {
@@ -48,9 +70,59 @@ html {
 body {
   margin-left: auto !important;
   margin-right: auto !important;
-  max-width: var(--reader-max-width, 760px);
+  max-width: var(--reader-max-width, 720px);
+  padding-top: 32px;
+  padding-bottom: 72px;
   padding-left: 24px;
   padding-right: 24px;
+  line-height: var(--reader-line-height, 1.65);
+  text-rendering: optimizeLegibility;
+  font-kerning: normal;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* User-adjusted line-height: gently applied to prose while exempting <pre>, headings, drop-caps, sup/sub */
+html[data-reader-custom-lh="true"] body p,
+html[data-reader-custom-lh="true"] body li,
+html[data-reader-custom-lh="true"] body dd,
+html[data-reader-custom-lh="true"] body blockquote {
+  line-height: var(--reader-line-height, 1.65);
+}
+
+/* Gentle paragraph breathing room for consecutive prose paragraphs without shrinking scene breaks */
+html[data-reader-paragraph-gap="true"] :is(body, div, section, article, main, blockquote) > p + p:not([data-reader-preserve-gap="true"]) {
+  margin-top: var(--reader-paragraph-gap, 0.45em);
+}
+
+/* Micro-typography: protect line-box uniformity against footnote markers & exponents */
+sup, sub {
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+sup {
+  top: -0.38em;
+}
+
+sub {
+  bottom: -0.2em;
+}
+
+html[lang^="en"] :where(p, li, dd, blockquote) {
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  hyphenate-limit-chars: 6 3 3;
+}
+
+pre, code, kbd, samp, h1, h2, h3, h4, h5, h6 {
+  hyphens: none;
+  -webkit-hyphens: none;
+}
+
+a {
+  text-underline-offset: 0.16em;
+  text-decoration-thickness: 1px;
 }
 
 html[data-reader-theme-active="true"] {
@@ -62,9 +134,49 @@ html[data-reader-theme-active="true"] body {
   color: var(--reader-fg, inherit);
 }
 
+/* Media baseline safety: never stretch or overflow reading column */
 img, svg, video, canvas {
   max-width: 100%;
   height: auto;
+}
+
+/* Standalone figures & diagrams: balanced editorial proportions within viewport */
+figure {
+  margin: 1.75em auto;
+  max-width: 100%;
+  text-align: center;
+}
+
+figcaption {
+  margin-top: 0.65em;
+  font-size: 0.88em;
+  opacity: 0.78;
+  text-align: center;
+}
+
+img[data-reader-figure="block"],
+svg[data-reader-figure="block"] {
+  width: auto !important;
+  height: auto !important;
+  max-width: 100% !important;
+  max-height: var(--reader-max-image-height, min(65vh, 580px)) !important;
+  object-fit: contain !important;
+  display: block !important;
+  margin: 1.5em auto !important;
+  cursor: zoom-in;
+}
+
+/* Light tinted themes (sepia / soft-gray / light custom): melt white diagram plates into paper */
+html[data-reader-theme-mode="light-tint"] img,
+html[data-reader-theme-mode="light-tint"] svg {
+  mix-blend-mode: multiply;
+}
+
+/* Dark themes: NEVER invert media; gently soften bright plates with rounded edges */
+html[data-reader-theme-mode="dark"] img[data-reader-figure="block"],
+html[data-reader-theme-mode="dark"] svg[data-reader-figure="block"] {
+  border-radius: 6px;
+  filter: brightness(0.88) contrast(0.96);
 }
 
 :not(pre) > code, kbd, samp, :not(pre) a {
@@ -87,13 +199,80 @@ pre {
   box-sizing: border-box;
   margin: 0.5em 0;
 }
+
+pre::-webkit-scrollbar,
+.reader-table-scroll::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+
+pre::-webkit-scrollbar-track,
+.reader-table-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+pre::-webkit-scrollbar-thumb,
+.reader-table-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 134, 145, 0.34);
+  border-radius: 999px;
+}
+
+pre::-webkit-scrollbar-thumb:hover,
+.reader-table-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 134, 145, 0.56);
+}
 `.trim();
 
 /**
- * Ensure the non-destructive base stylesheet is mounted in the chapter document
- * and update `--reader-max-width`.
+ * Scan consecutive `<p>` elements once before paragraph-gap styling is applied so
+ * publisher scene breaks (with explicit large `margin-top`, e.g. `1.2em+`) are
+ * never shrunk by the gentle paragraph-gap rule.
  */
-export function injectBaseStyles(doc: Document, settings: ReaderSettings | null): void {
+function markPreservedParagraphGaps(doc: Document): void {
+  if (paragraphGapScannedDocs.has(doc)) return;
+  paragraphGapScannedDocs.add(doc);
+
+  const win = doc.defaultView;
+  if (!win || !doc.body) return;
+
+  const paragraphs = doc.body.querySelectorAll('p + p');
+  for (let i = 0; i < paragraphs.length; i++) {
+    const p = paragraphs[i];
+    const computed = win.getComputedStyle(p);
+    const marginTop = parseFloat(computed.marginTop);
+    const fontSize = parseFloat(computed.fontSize) || 16;
+    if (Number.isFinite(marginTop) && marginTop > fontSize * 0.85) {
+      p.setAttribute('data-reader-preserve-gap', 'true');
+    }
+  }
+}
+
+/**
+ * Update `--reader-max-image-height` on a chapter document to reflect the real
+ * host viewport height (`min(65vh, 580px)`).
+ */
+export function updateViewportImageBound(doc: Document, viewportHeightPx?: number): void {
+  const html = doc.documentElement;
+  if (!html) return;
+  if (viewportHeightPx !== undefined && Number.isFinite(viewportHeightPx) && viewportHeightPx > 0) {
+    html.style.setProperty(
+      '--reader-max-image-height',
+      `${computeMaxImageHeightPx(viewportHeightPx)}px`,
+    );
+  } else {
+    html.style.removeProperty('--reader-max-image-height');
+  }
+}
+
+/**
+ * Ensure the non-destructive base stylesheet is mounted in the chapter document
+ * and synchronize EPUB width, baseline line-height, paragraph spacing, and viewport image cap.
+ */
+export function injectBaseStyles(
+  doc: Document,
+  settings: ReaderSettings | null,
+  viewportHeightPx?: number,
+): void {
   const head = doc.head || doc.documentElement;
   if (!head) return;
 
@@ -105,8 +284,44 @@ export function injectBaseStyles(doc: Document, settings: ReaderSettings | null)
     head.appendChild(styleEl);
   }
 
-  const maxWidth = settings?.maxWidthPx ?? 760;
-  doc.documentElement.style.setProperty('--reader-max-width', `${maxWidth}px`);
+  const html = doc.documentElement;
+
+  // Preserve publisher scene-break margins before enabling gentle paragraph spacing
+  markPreservedParagraphGaps(doc);
+
+  // Format-aware EPUB reading column width (default: centered 720px)
+  const isFitWidth = (settings?.epubWidthMode ?? 'fixed') === 'fit-width';
+  const maxWidthValue = isFitWidth
+    ? 'none'
+    : `${settings?.maxWidthPx ?? DEFAULT_EPUB_MAX_WIDTH_PX}px`;
+  html.style.setProperty('--reader-max-width', maxWidthValue);
+
+  // Editorial baseline line-height (default 1.65; custom override gently targets prose only)
+  const rawLineHeight = settings?.lineHeight ?? DEFAULT_BASELINE_LINE_HEIGHT;
+  const lineHeight = Number.isFinite(rawLineHeight)
+    ? Math.max(1.35, Math.min(2.1, rawLineHeight))
+    : DEFAULT_BASELINE_LINE_HEIGHT;
+  html.style.setProperty('--reader-line-height', String(Number(lineHeight.toFixed(2))));
+  if (Math.abs(lineHeight - DEFAULT_BASELINE_LINE_HEIGHT) >= 0.005) {
+    html.setAttribute('data-reader-custom-lh', 'true');
+  } else {
+    html.removeAttribute('data-reader-custom-lh');
+  }
+
+  // Gentle paragraph spacing (0em = 100% publisher tight spacing; default 0.45em)
+  const rawGap = settings?.paragraphSpacingEm ?? DEFAULT_PARAGRAPH_GAP_EM;
+  const paragraphGap = Number.isFinite(rawGap)
+    ? Math.max(0, Math.min(1.2, rawGap))
+    : DEFAULT_PARAGRAPH_GAP_EM;
+  html.style.setProperty('--reader-paragraph-gap', `${Number(paragraphGap.toFixed(2))}em`);
+  if (paragraphGap > 0.001) {
+    html.setAttribute('data-reader-paragraph-gap', 'true');
+  } else {
+    html.removeAttribute('data-reader-paragraph-gap');
+  }
+
+  // Viewport-bounded figure height (`min(65vh, 580px)` using real host viewport height)
+  updateViewportImageBound(doc, viewportHeightPx);
 }
 
 function collectRuleMatchedAbsoluteElements(doc: Document): Set<HTMLElement> {
@@ -141,7 +356,8 @@ function collectRuleMatchedAbsoluteElements(doc: Document): Set<HTMLElement> {
 
   for (let i = 0; i < doc.styleSheets.length; i++) {
     const sheet = doc.styleSheets[i];
-    if (sheet.ownerNode instanceof Element && sheet.ownerNode.id === BASE_STYLE_ID) {
+    const ownerNode = sheet.ownerNode as { id?: string } | null;
+    if (ownerNode?.id === BASE_STYLE_ID) {
       continue;
     }
     try {

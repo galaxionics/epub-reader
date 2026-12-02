@@ -26,12 +26,15 @@
   border-right: 1px solid var(--chrome-border);
   box-shadow: var(--chrome-shadow-lg);
   transform: translateX(-100%);
-  transition: transform 220ms var(--ease-out);
+  visibility: hidden;
+  transition: transform 220ms var(--ease-out), visibility 0s linear 220ms;
   pointer-events: none;
 }
 
 .drawerOpen {
   transform: translateX(0);
+  visibility: visible;
+  transition: transform 220ms var(--ease-out), visibility 0s linear 0s;
   pointer-events: auto;
 }
 
