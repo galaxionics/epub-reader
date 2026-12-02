@@ -1,0 +1,223 @@
+.page {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--chrome-bg);
+  color: var(--chrome-fg);
+}
+
+.header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 32px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.brandTitle {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bookCount {
+  font-size: 12.5px;
+  color: var(--chrome-fg-muted);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.toolbarBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-surface);
+  color: var(--chrome-fg);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.toolbarBtn:hover:not(:disabled) {
+  border-color: var(--chrome-fg-muted);
+}
+
+.toolbarBtn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.primaryToolbarBtn {
+  background: var(--chrome-accent);
+  border-color: var(--chrome-accent);
+  color: #fff;
+}
+
+.primaryToolbarBtn:hover:not(:disabled) {
+  opacity: 0.92;
+  border-color: var(--chrome-accent);
+}
+
+.badgeCount {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--chrome-bg);
+  color: var(--chrome-fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.spin {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.content {
+  flex: 1;
+  width: 100%;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 28px 32px 48px;
+}
+
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-surface);
+  font-size: 13px;
+}
+
+.bannerError {
+  border-color: rgba(198, 40, 40, 0.35);
+  color: var(--chrome-danger);
+}
+
+.dismissBtn {
+  border: none;
+  background: transparent;
+  color: var(--chrome-fg-muted);
+  cursor: pointer;
+  padding: 2px;
+  display: inline-flex;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(172px, 1fr));
+  gap: 28px 22px;
+}
+
+.emptyState {
+  max-width: 460px;
+  margin: 72px auto 0;
+  padding: 36px 28px;
+  text-align: center;
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--chrome-border);
+  background: var(--chrome-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.emptyIcon {
+  color: var(--chrome-fg-muted);
+}
+
+.emptyTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.emptyDesc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--chrome-fg-muted);
+}
+
+.emptyActions {
+  margin-top: 8px;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.dropOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--chrome-overlay);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  pointer-events: none;
+}
+
+.dropCard {
+  padding: 36px 48px;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--chrome-accent);
+  background: var(--chrome-surface);
+  color: var(--chrome-fg);
+  box-shadow: var(--chrome-shadow-lg);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.dropTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.dropSub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--chrome-fg-muted);
+}

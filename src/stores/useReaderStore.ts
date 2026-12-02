@@ -1,0 +1,126 @@
+import { create } from 'zustand';
+import type { BookRecord } from '../types/library';
+import type { ReadingLocation, TocItem } from '../types/reader';
+import type { SectionNavigationState } from '../engine/ReaderEngine';
+
+export interface ReaderState {
+  currentBook: BookRecord | null;
+  loading: boolean;
+  error: string | null;
+  toc: TocItem[];
+  location: ReadingLocation | null;
+  nav: SectionNavigationState;
+  tocOpen: boolean;
+  appearanceOpen: boolean;
+  topBarVisible: boolean;
+
+  startOpeningBook: (book: BookRecord) => void;
+  setBookReady: (toc: TocItem[], totalSections: number) => void;
+  setBookError: (message: string) => void;
+  setLocation: (location: ReadingLocation, nav: SectionNavigationState) => void;
+  setNearSectionEnd: (nearEnd: boolean) => void;
+  setTocOpen: (open: boolean) => void;
+  toggleToc: () => void;
+  setAppearanceOpen: (open: boolean) => void;
+  toggleAppearance: () => void;
+  setTopBarVisible: (visible: boolean) => void;
+  closeBookSession: () => void;
+}
+
+const INITIAL_NAV: SectionNavigationState = {
+  sectionIndex: 0,
+  totalSections: 0,
+  hasPrevSection: false,
+  hasNextSection: false,
+  nearSectionEnd: false,
+};
+
+export const useReaderStore = create<ReaderState>((set) => ({
+  currentBook: null,
+  loading: false,
+  error: null,
+  toc: [],
+  location: null,
+  nav: INITIAL_NAV,
+  tocOpen: false,
+  appearanceOpen: false,
+  topBarVisible: false,
+
+  startOpeningBook: (book) =>
+    set({
+      currentBook: book,
+      loading: true,
+      error: null,
+      toc: [],
+      location: null,
+      nav: INITIAL_NAV,
+      tocOpen: false,
+      appearanceOpen: false,
+    }),
+
+  setBookReady: (toc, totalSections) =>
+    set((state) => ({
+      loading: false,
+      error: null,
+      toc,
+      nav: { ...state.nav, totalSections },
+    })),
+
+  setBookError: (message) =>
+    set({
+      loading: false,
+      error: message,
+    }),
+
+  setLocation: (location, nav) =>
+    set({
+      location,
+      nav,
+    }),
+
+  setNearSectionEnd: (nearEnd) =>
+    set((state) =>
+      state.nav.nearSectionEnd === nearEnd
+        ? state
+        : { nav: { ...state.nav, nearSectionEnd: nearEnd } },
+    ),
+
+  setTocOpen: (open) =>
+    set((state) => ({
+      tocOpen: open,
+      appearanceOpen: open ? false : state.appearanceOpen,
+    })),
+
+  toggleToc: () =>
+    set((state) => ({
+      tocOpen: !state.tocOpen,
+      appearanceOpen: !state.tocOpen ? false : state.appearanceOpen,
+    })),
+
+  setAppearanceOpen: (open) =>
+    set((state) => ({
+      appearanceOpen: open,
+      tocOpen: open ? false : state.tocOpen,
+    })),
+
+  toggleAppearance: () =>
+    set((state) => ({
+      appearanceOpen: !state.appearanceOpen,
+      tocOpen: !state.appearanceOpen ? false : state.tocOpen,
+    })),
+
+  setTopBarVisible: (visible) => set({ topBarVisible: visible }),
+
+  closeBookSession: () =>
+    set({
+      currentBook: null,
+      loading: false,
+      error: null,
+      toc: [],
+      location: null,
+      nav: INITIAL_NAV,
+      tocOpen: false,
+      appearanceOpen: false,
+      topBarVisible: false,
+    }),
+}));

@@ -1,0 +1,745 @@
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+
+pub const DEFAULT_SCOPE: &str = "global";
+pub const DEFAULT_THEME: &str = "default";
+pub const DEFAULT_CUSTOM_BG_COLOR: &str = "#FAF8F5";
+pub const DEFAULT_FONT_SCALE: i64 = 100;
+pub const DEFAULT_MAX_WIDTH_PX: i64 = 760;
+
+pub const MIN_FONT_SCALE: i64 = 75;
+pub const MAX_FONT_SCALE: i64 = 200;
+pub const MIN_MAX_WIDTH_PX: i64 = 560;
+pub const MAX_MAX_WIDTH_PX: i64 = 1000;
+
+const VALID_THEMES: &[&str] = &["default", "sepia", "soft-gray", "dark", "custom"];
+
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BookRecord {
+    pub id: String,
+    pub format: String,
+    pub file_path: String,
+    pub title: String,
+    pub author: String,
+    pub cover_path: Option<String>,
+    pub status: String,
+    pub last_cfi: Option<String>,
+    pub progress: f64,
+    pub added_at: i64,
+    pub last_opened_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredBook {
+    pub record: BookRecord,
+    pub file_size: i64,
+    pub file_mtime: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedFolder {
+    pub id: String,
+    pub path: String,
+    pub added_at: i64,
+    pub last_scanned_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub marked_missing: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderSettings {
+    pub scope: String,
+    pub theme: String,
+    pub custom_bg_color: String,
+    pub font_scale: i64,
+    pub max_width_px: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub scope: Option<String>,
+    pub theme: Option<String>,
+    pub custom_bg_color: Option<String>,
+    pub font_scale: Option<i64>,
+    pub max_width_px: Option<i64>,
+}
+
+pub struct NewBookInput {
+    pub id: String,
+    pub format: String,
+    pub file_path: String,
+    pub file_size: i64,
+    pub file_mtime: i64,
+    pub title: String,
+    pub author: String,
+    pub cover_path: Option<String>,
+    pub added_at: i64,
+}
+
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> AppResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> AppResult<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS watched_folders (
+                id              TEXT PRIMARY KEY,
+                path            TEXT NOT NULL UNIQUE,
+                added_at        INTEGER NOT NULL,
+                last_scanned_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS books (
+                id              TEXT PRIMARY KEY,
+                format          TEXT NOT NULL DEFAULT 'epub',
+                file_path       TEXT NOT NULL UNIQUE,
+                file_size       INTEGER NOT NULL DEFAULT 0,
+                file_mtime      INTEGER NOT NULL DEFAULT 0,
+                title           TEXT NOT NULL,
+                author          TEXT NOT NULL DEFAULT '',
+                cover_path      TEXT,
+                status          TEXT NOT NULL DEFAULT 'ok',
+                last_cfi        TEXT,
+                progress        REAL NOT NULL DEFAULT 0.0,
+                added_at        INTEGER NOT NULL,
+                last_opened_at  INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_books_last_opened
+                ON books (last_opened_at DESC, added_at DESC);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                scope           TEXT PRIMARY KEY,
+                theme           TEXT NOT NULL DEFAULT 'default',
+                custom_bg_color TEXT NOT NULL DEFAULT '#FAF8F5',
+                font_scale      INTEGER NOT NULL DEFAULT 100,
+                max_width_px    INTEGER NOT NULL DEFAULT 760,
+                updated_at      INTEGER NOT NULL
+            );
+
+            INSERT OR IGNORE INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, updated_at)
+            VALUES ('global', 'default', '#FAF8F5', 100, 760, strftime('%s', 'now') * 1000);
+            ",
+        )?;
+
+        // Backward-compatible migration for v1.0 databases created before `books.format` existed
+        let has_format_col: bool = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(books)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "format")
+        };
+        if !has_format_col {
+            self.conn.execute(
+                "ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'epub'",
+                [],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Watched Folders CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn list_watched_folders(&self) -> AppResult<Vec<WatchedFolder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, added_at, last_scanned_at
+             FROM watched_folders
+             ORDER BY added_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(WatchedFolder {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    added_at: row.get(2)?,
+                    last_scanned_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_watched_folder_by_path(&self, path: &str) -> AppResult<Option<WatchedFolder>> {
+        let sql = if cfg!(windows) {
+            "SELECT id, path, added_at, last_scanned_at FROM watched_folders WHERE LOWER(path) = LOWER(?1)"
+        } else {
+            "SELECT id, path, added_at, last_scanned_at FROM watched_folders WHERE path = ?1"
+        };
+        let row = self
+            .conn
+            .query_row(sql, params![path], |row| {
+                Ok(WatchedFolder {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    added_at: row.get(2)?,
+                    last_scanned_at: row.get(3)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn insert_watched_folder(&self, id: &str, path: &str, added_at: i64) -> AppResult<WatchedFolder> {
+        self.conn.execute(
+            "INSERT INTO watched_folders (id, path, added_at, last_scanned_at)
+             VALUES (?1, ?2, ?3, NULL)",
+            params![id, path, added_at],
+        )?;
+        Ok(WatchedFolder {
+            id: id.to_string(),
+            path: path.to_string(),
+            added_at,
+            last_scanned_at: None,
+        })
+    }
+
+    pub fn update_folder_last_scanned(&self, id: &str, scanned_at: i64) -> AppResult<()> {
+        self.conn.execute(
+            "UPDATE watched_folders SET last_scanned_at = ?1 WHERE id = ?2",
+            params![scanned_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_watched_folder(&self, id: &str) -> AppResult<()> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM watched_folders WHERE id = ?1", params![id])?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("Watched folder {id} not found")));
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Books CRUD
+    // -------------------------------------------------------------------------
+
+    fn row_to_stored_book(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBook> {
+        Ok(StoredBook {
+            record: BookRecord {
+                id: row.get(0)?,
+                format: row.get(1)?,
+                file_path: row.get(2)?,
+                title: row.get(5)?,
+                author: row.get(6)?,
+                cover_path: row.get(7)?,
+                status: row.get(8)?,
+                last_cfi: row.get(9)?,
+                progress: row.get(10)?,
+                added_at: row.get(11)?,
+                last_opened_at: row.get(12)?,
+            },
+            file_size: row.get(3)?,
+            file_mtime: row.get(4)?,
+        })
+    }
+
+    pub fn list_books(&self) -> AppResult<Vec<BookRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                    status, last_cfi, progress, added_at, last_opened_at
+             FROM books
+             ORDER BY COALESCE(last_opened_at, 0) DESC, added_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::row_to_stored_book)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().map(|s| s.record).collect())
+    }
+
+    pub fn list_stored_books(&self) -> AppResult<Vec<StoredBook>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                    status, last_cfi, progress, added_at, last_opened_at
+             FROM books",
+        )?;
+        let rows = stmt
+            .query_map([], Self::row_to_stored_book)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_book(&self, book_id: &str) -> AppResult<Option<StoredBook>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                        status, last_cfi, progress, added_at, last_opened_at
+                 FROM books
+                 WHERE id = ?1",
+                params![book_id],
+                Self::row_to_stored_book,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn find_book_by_path(&self, path: &str) -> AppResult<Option<StoredBook>> {
+        let sql = if cfg!(windows) {
+            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                    status, last_cfi, progress, added_at, last_opened_at
+             FROM books
+             WHERE LOWER(file_path) = LOWER(?1)"
+        } else {
+            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                    status, last_cfi, progress, added_at, last_opened_at
+             FROM books
+             WHERE file_path = ?1"
+        };
+        let row = self
+            .conn
+            .query_row(sql, params![path], Self::row_to_stored_book)
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn insert_book(&self, input: &NewBookInput) -> AppResult<BookRecord> {
+        self.conn.execute(
+            "INSERT INTO books (
+                id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                status, last_cfi, progress, added_at, last_opened_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', NULL, 0.0, ?9, NULL)",
+            params![
+                input.id,
+                input.format,
+                input.file_path,
+                input.file_size,
+                input.file_mtime,
+                input.title,
+                input.author,
+                input.cover_path,
+                input.added_at,
+            ],
+        )?;
+        Ok(BookRecord {
+            id: input.id.clone(),
+            format: input.format.clone(),
+            file_path: input.file_path.clone(),
+            title: input.title.clone(),
+            author: input.author.clone(),
+            cover_path: input.cover_path.clone(),
+            status: "ok".to_string(),
+            last_cfi: None,
+            progress: 0.0,
+            added_at: input.added_at,
+            last_opened_at: None,
+        })
+    }
+
+    pub fn update_book_metadata(
+        &self,
+        book_id: &str,
+        format: &str,
+        file_path: &str,
+        file_size: i64,
+        file_mtime: i64,
+        title: &str,
+        author: &str,
+        cover_path: Option<&str>,
+        status: &str,
+    ) -> AppResult<BookRecord> {
+        let affected = self.conn.execute(
+            "UPDATE books
+             SET format = ?1,
+                 file_path = ?2,
+                 file_size = ?3,
+                 file_mtime = ?4,
+                 title = ?5,
+                 author = ?6,
+                 cover_path = ?7,
+                 status = ?8
+             WHERE id = ?9",
+            params![
+                format,
+                file_path,
+                file_size,
+                file_mtime,
+                title,
+                author,
+                cover_path,
+                status,
+                book_id
+            ],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        }
+        self.get_book(book_id)?
+            .map(|b| b.record)
+            .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))
+    }
+
+    pub fn set_book_status(&self, book_id: &str, status: &str) -> AppResult<()> {
+        let affected = self.conn.execute(
+            "UPDATE books SET status = ?1 WHERE id = ?2",
+            params![status, book_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn touch_book_opened(&self, book_id: &str, opened_at: i64) -> AppResult<()> {
+        let affected = self.conn.execute(
+            "UPDATE books SET last_opened_at = ?1, status = 'ok' WHERE id = ?2",
+            params![opened_at, book_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn save_reading_progress(
+        &self,
+        book_id: &str,
+        cfi: &str,
+        progress: f64,
+        opened_at: i64,
+    ) -> AppResult<()> {
+        let clamped_progress = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let affected = self.conn.execute(
+            "UPDATE books
+             SET last_cfi = ?1, progress = ?2, last_opened_at = ?3
+             WHERE id = ?4",
+            params![cfi, clamped_progress, opened_at, book_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_book(&self, book_id: &str) -> AppResult<Option<String>> {
+        let existing = self.get_book(book_id)?;
+        let Some(book) = existing else {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        };
+        self.conn
+            .execute("DELETE FROM books WHERE id = ?1", params![book_id])?;
+        Ok(book.record.cover_path)
+    }
+
+    pub fn count_books(&self) -> AppResult<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM books", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn get_settings(&self, scope: Option<&str>) -> AppResult<ReaderSettings> {
+        let scope_key = normalize_scope(scope);
+        let row = self
+            .conn
+            .query_row(
+                "SELECT scope, theme, custom_bg_color, font_scale, max_width_px, updated_at
+                 FROM settings
+                 WHERE scope = ?1",
+                params![scope_key],
+                |row| {
+                    Ok(ReaderSettings {
+                        scope: row.get(0)?,
+                        theme: row.get(1)?,
+                        custom_bg_color: row.get(2)?,
+                        font_scale: row.get(3)?,
+                        max_width_px: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(settings) = row {
+            return Ok(settings);
+        }
+
+        // Fall back to 'global' if a non-existent scope was requested (v2 forward-compatible)
+        if scope_key != DEFAULT_SCOPE {
+            return self.get_settings(Some(DEFAULT_SCOPE));
+        }
+
+        // Recreate default global row if somehow deleted
+        self.reset_settings(Some(DEFAULT_SCOPE))
+    }
+
+    pub fn update_settings(&self, patch: &SettingsPatch) -> AppResult<ReaderSettings> {
+        let scope_key = normalize_scope(patch.scope.as_deref());
+        let current = self.get_settings(Some(&scope_key))?;
+
+        let theme = match patch.theme.as_deref() {
+            Some(t) => validate_theme(t)?.to_string(),
+            None => current.theme,
+        };
+
+        let custom_bg_color = match patch.custom_bg_color.as_deref() {
+            Some(c) => normalize_hex_color(c)?,
+            None => current.custom_bg_color,
+        };
+
+        let font_scale = patch
+            .font_scale
+            .unwrap_or(current.font_scale)
+            .clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
+
+        let max_width_px = patch
+            .max_width_px
+            .unwrap_or(current.max_width_px)
+            .clamp(MIN_MAX_WIDTH_PX, MAX_MAX_WIDTH_PX);
+
+        let updated_at = now_millis();
+
+        self.conn.execute(
+            "INSERT INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope) DO UPDATE SET
+                 theme = excluded.theme,
+                 custom_bg_color = excluded.custom_bg_color,
+                 font_scale = excluded.font_scale,
+                 max_width_px = excluded.max_width_px,
+                 updated_at = excluded.updated_at",
+            params![
+                scope_key,
+                theme,
+                custom_bg_color,
+                font_scale,
+                max_width_px,
+                updated_at
+            ],
+        )?;
+
+        Ok(ReaderSettings {
+            scope: scope_key,
+            theme,
+            custom_bg_color,
+            font_scale,
+            max_width_px,
+            updated_at,
+        })
+    }
+
+    pub fn reset_settings(&self, scope: Option<&str>) -> AppResult<ReaderSettings> {
+        let scope_key = normalize_scope(scope);
+        let updated_at = now_millis();
+        self.conn.execute(
+            "INSERT INTO settings (scope, theme, custom_bg_color, font_scale, max_width_px, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope) DO UPDATE SET
+                 theme = excluded.theme,
+                 custom_bg_color = excluded.custom_bg_color,
+                 font_scale = excluded.font_scale,
+                 max_width_px = excluded.max_width_px,
+                 updated_at = excluded.updated_at",
+            params![
+                scope_key,
+                DEFAULT_THEME,
+                DEFAULT_CUSTOM_BG_COLOR,
+                DEFAULT_FONT_SCALE,
+                DEFAULT_MAX_WIDTH_PX,
+                updated_at
+            ],
+        )?;
+        Ok(ReaderSettings {
+            scope: scope_key,
+            theme: DEFAULT_THEME.to_string(),
+            custom_bg_color: DEFAULT_CUSTOM_BG_COLOR.to_string(),
+            font_scale: DEFAULT_FONT_SCALE,
+            max_width_px: DEFAULT_MAX_WIDTH_PX,
+            updated_at,
+        })
+    }
+}
+
+fn normalize_scope(scope: Option<&str>) -> String {
+    match scope.map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => DEFAULT_SCOPE.to_string(),
+    }
+}
+
+fn validate_theme(theme: &str) -> AppResult<&str> {
+    if VALID_THEMES.contains(&theme) {
+        Ok(theme)
+    } else {
+        Err(AppError::InvalidInput(format!(
+            "Unsupported theme '{theme}'. Expected one of: {}",
+            VALID_THEMES.join(", ")
+        )))
+    }
+}
+
+fn normalize_hex_color(color: &str) -> AppResult<String> {
+    let trimmed = color.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(trimmed.to_ascii_uppercase())
+    } else {
+        Err(AppError::InvalidInput(format!(
+            "Invalid hex color '{color}'. Expected #RRGGBB"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_default_clamp_and_reset() {
+        let db = Database::open_in_memory().unwrap();
+        let initial = db.get_settings(None).unwrap();
+        assert_eq!(initial.scope, "global");
+        assert_eq!(initial.theme, "default");
+        assert_eq!(initial.custom_bg_color, "#FAF8F5");
+        assert_eq!(initial.font_scale, 100);
+        assert_eq!(initial.max_width_px, 760);
+
+        let updated = db
+            .update_settings(&SettingsPatch {
+                scope: None,
+                theme: Some("dark".into()),
+                custom_bg_color: Some("#1a2b3c".into()),
+                font_scale: Some(999),
+                max_width_px: Some(200),
+            })
+            .unwrap();
+        assert_eq!(updated.theme, "dark");
+        assert_eq!(updated.custom_bg_color, "#1A2B3C");
+        assert_eq!(updated.font_scale, MAX_FONT_SCALE);
+        assert_eq!(updated.max_width_px, MIN_MAX_WIDTH_PX);
+
+        let clamped_low = db
+            .update_settings(&SettingsPatch {
+                font_scale: Some(10),
+                max_width_px: Some(5000),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(clamped_low.font_scale, MIN_FONT_SCALE);
+        assert_eq!(clamped_low.max_width_px, MAX_MAX_WIDTH_PX);
+
+        // Invalid theme and color must be rejected
+        assert!(db
+            .update_settings(&SettingsPatch {
+                theme: Some("neon-rainbow".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(db
+            .update_settings(&SettingsPatch {
+                custom_bg_color: Some("white".into()),
+                ..Default::default()
+            })
+            .is_err());
+
+        let reset = db.reset_settings(None).unwrap();
+        assert_eq!(reset.theme, "default");
+        assert_eq!(reset.custom_bg_color, "#FAF8F5");
+        assert_eq!(reset.font_scale, 100);
+        assert_eq!(reset.max_width_px, 760);
+    }
+
+    #[test]
+    fn books_ordering_and_progress_clamping() {
+        let db = Database::open_in_memory().unwrap();
+        db.insert_book(&NewBookInput {
+            id: "b1".into(),
+            format: "epub".into(),
+            file_path: "C:\\Books\\One.epub".into(),
+            file_size: 100,
+            file_mtime: 1000,
+            title: "Book One".into(),
+            author: "Author A".into(),
+            cover_path: None,
+            added_at: 100,
+        })
+        .unwrap();
+        db.insert_book(&NewBookInput {
+            id: "b2".into(),
+            format: "pdf".into(),
+            file_path: "C:\\Books\\Two.pdf".into(),
+            file_size: 200,
+            file_mtime: 2000,
+            title: "Book Two".into(),
+            author: "Author B".into(),
+            cover_path: None,
+            added_at: 200,
+        })
+        .unwrap();
+
+        // Unread books ordered by added_at DESC
+        let list = db.list_books().unwrap();
+        assert_eq!(list[0].id, "b2");
+        assert_eq!(list[1].id, "b1");
+
+        // Opening b1 moves it to top and clamps progress
+        db.save_reading_progress("b1", "epubcfi(/6/4!/4/2)", 1.5, 500)
+            .unwrap();
+        let list = db.list_books().unwrap();
+        assert_eq!(list[0].id, "b1");
+        assert_eq!(list[0].last_cfi.as_deref(), Some("epubcfi(/6/4!/4/2)"));
+        assert!((list[0].progress - 1.0).abs() < f64::EPSILON);
+    }
+}

@@ -1,0 +1,28 @@
+:root {
+  /* Dynamic theme tokens synchronized with active ReaderSettings palette */
+  --chrome-bg: #f7f7f7;
+  --chrome-surface: #ffffff;
+  --chrome-border: #e4e6ea;
+  --chrome-fg: #1f2328;
+  --chrome-fg-muted: #59636e;
+  --chrome-accent: #2563eb;
+  --chrome-danger: #c62828;
+  --chrome-warning: #b45309;
+  --chrome-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --chrome-shadow-md: 0 8px 28px rgba(0, 0, 0, 0.12);
+  --chrome-shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.18);
+  --chrome-overlay: rgba(15, 18, 24, 0.36);
+  --reader-bg: #ffffff;
+
+  /* UI shell typography (strictly isolated from chapter iframe CSS) */
+  --chrome-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --chrome-font-serif: Georgia, "Times New Roman", Cambria, serif;
+  --chrome-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Motion & geometry */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --topbar-height: 48px;
+}
