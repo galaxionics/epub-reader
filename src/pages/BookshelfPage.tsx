@@ -1,16 +1,41 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { BookOpen, FolderOpen, Plus, RefreshCw, Upload, X } from 'lucide-react';
+import { AnimatePresence, m } from 'motion/react';
+import {
+  ArrowUpDown,
+  BookOpen,
+  FolderOpen,
+  Plus,
+  RefreshCw,
+  Search,
+  Upload,
+  X,
+} from 'lucide-react';
 import type { BookRecord } from '../types/library';
 import { useLibraryStore } from '../stores/useLibraryStore';
+import { SPRING_SMOOTH, SPRING_SNAPPY, TWEEN_EXIT, TWEEN_FADE } from '../styles/motion';
+import { WindowControls, startWindowDragIfEligible } from '../components/chrome/WindowControls';
 import { BookCard } from '../components/bookshelf/BookCard';
+import { ContinueReadingCard } from '../components/bookshelf/ContinueReadingCard';
 import { FolderManagerModal } from '../components/bookshelf/FolderManagerModal';
+import {
+  type BookshelfFormatFilter,
+  type BookshelfSort,
+  filterAndSortBooks,
+  pickContinueReadingBook,
+} from '../components/bookshelf/bookshelfUtils';
 import styles from './BookshelfPage.module.css';
 
 interface BookshelfPageProps {
   onOpenBook: (book: BookRecord) => void;
 }
+
+const FORMAT_TABS: Array<{ id: BookshelfFormatFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'epub', label: 'EPUB' },
+  { id: 'pdf', label: 'PDF' },
+];
 
 export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -35,10 +60,51 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const clearScanSummary = useLibraryStore((s) => s.clearScanSummary);
 
   const [draggingOver, setDraggingOver] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [formatFilter, setFormatFilter] = useState<BookshelfFormatFilter>('all');
+  const [sortBy, setSortBy] = useState<BookshelfSort>('recent');
+
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     void loadLibrary();
   }, [loadLibrary]);
+
+  // Auto-dismiss non-error scan summary toast cleanly after 4.5s
+  useEffect(() => {
+    if (!lastScanSummary) return;
+    const timer = setTimeout(() => {
+      clearScanSummary();
+    }, 4500);
+    return () => clearTimeout(timer);
+  }, [lastScanSummary, clearScanSummary]);
+
+  // Keyboard shortcuts: `/` or `Ctrl+F` focuses library search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (folderModalOpen) return;
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if (!isEditing && e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [folderModalOpen]);
 
   // Native Tauri window drag-and-drop: receives real local file paths (zero-copy)
   useEffect(() => {
@@ -82,7 +148,7 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     };
   }, [isTauri, importBookFiles]);
 
-  const handleAddBooks = async () => {
+  const handleAddBooks = useCallback(async () => {
     const selected = await openDialog({
       multiple: true,
       title: 'Import Books (EPUB / PDF)',
@@ -93,25 +159,61 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     if (paths.length > 0) {
       await importBookFiles(paths);
     }
-  };
+  }, [importBookFiles]);
 
-  const handleRelocate = async (book: BookRecord) => {
-    const selected = await openDialog({
-      multiple: false,
-      title: `Relocate "${book.title}"`,
-      filters: [{ name: 'Books (EPUB, PDF)', extensions: ['epub', 'pdf'] }],
-    });
-    if (typeof selected === 'string' && selected.trim()) {
-      await relocateBook(book.id, selected);
-    }
-  };
+  const handleRelocate = useCallback(
+    async (book: BookRecord) => {
+      const selected = await openDialog({
+        multiple: false,
+        title: `Relocate "${book.title}"`,
+        filters: [{ name: 'Books (EPUB, PDF)', extensions: ['epub', 'pdf'] }],
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        await relocateBook(book.id, selected);
+      }
+    },
+    [relocateBook],
+  );
+
+  const handleRelocateBook = useCallback(
+    (book: BookRecord) => {
+      void handleRelocate(book);
+    },
+    [handleRelocate],
+  );
+
+  const handleRemove = useCallback(
+    (book: BookRecord) => {
+      void removeBook(book.id);
+    },
+    [removeBook],
+  );
+
+  const continueBook = useMemo(() => pickContinueReadingBook(books), [books]);
+  const visibleBooks = useMemo(
+    () => filterAndSortBooks(books, searchQuery, formatFilter, sortBy),
+    [books, searchQuery, formatFilter, sortBy],
+  );
+
+  const isFiltered = searchQuery.trim().length > 0 || formatFilter !== 'all';
+  const showContinueHero = Boolean(continueBook) && !isFiltered;
 
   return (
-    <div className={styles.page}>
-      <header className={styles.header}>
+    <div
+      ref={pageRef}
+      className={styles.page}
+      onScroll={(e) => {
+        const next = e.currentTarget.scrollTop > 8;
+        if (next !== scrolled) setScrolled(next);
+      }}
+    >
+      <header
+        className={`${styles.header} ${scrolled ? styles.headerScrolled : ''}`}
+        onMouseDown={startWindowDragIfEligible}
+      >
         <div className={styles.brand}>
           <h1 className={styles.brandTitle}>
-            <BookOpen size={19} strokeWidth={1.75} />
+            <BookOpen size={18} strokeWidth={1.8} />
             Library
           </h1>
           <span className={styles.bookCount}>
@@ -119,14 +221,88 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
           </span>
         </div>
 
+        {books.length > 0 && (
+          <div className={styles.centerControls}>
+            <div className={styles.searchWrap}>
+              <Search size={13} className={styles.searchIcon} aria-hidden="true" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && searchQuery) {
+                    e.stopPropagation();
+                    setSearchQuery('');
+                  }
+                }}
+                placeholder="Search title or author..."
+                aria-label="Search library"
+                className={styles.searchInput}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className={styles.searchClear}
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+
+            <div className={styles.segmented} role="tablist" aria-label="Filter by format">
+              {FORMAT_TABS.map((tab) => {
+                const active = formatFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`${styles.segmentBtn} ${active ? styles.segmentBtnActive : ''}`}
+                    onClick={() => setFormatFilter(tab.id)}
+                  >
+                    {active && (
+                      <m.span
+                        layoutId="bookshelf-format-pill"
+                        className={styles.segmentPill}
+                        transition={SPRING_SNAPPY}
+                      />
+                    )}
+                    <span className={styles.segmentLabel}>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className={styles.sortSelectWrap}>
+              <ArrowUpDown size={12} className={styles.sortIcon} aria-hidden="true" />
+              <select
+                className={styles.sortSelect}
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as BookshelfSort)}
+                aria-label="Sort books"
+              >
+                <option value="recent">Recent</option>
+                <option value="added">Added</option>
+                <option value="title">Title</option>
+              </select>
+            </div>
+          </div>
+        )}
+
         <div className={styles.actions}>
           <button
             type="button"
             className={`${styles.toolbarBtn} ${styles.primaryToolbarBtn}`}
             disabled={!isTauri || scanning}
             onClick={() => void handleAddBooks()}
+            title="Import EPUB or PDF books"
           >
-            <Plus size={15} /> Add Book
+            <Plus size={14} />
+            <span className={styles.btnLabel}>Add</span>
           </button>
 
           <button
@@ -134,52 +310,29 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             className={styles.toolbarBtn}
             disabled={!isTauri}
             onClick={() => setFolderModalOpen(true)}
+            title="Manage watched library folders"
           >
-            <FolderOpen size={15} />
-            Folders
+            <FolderOpen size={14} />
+            <span className={styles.btnLabel}>Folders</span>
             {folders.length > 0 && <span className={styles.badgeCount}>{folders.length}</span>}
           </button>
 
           <button
             type="button"
-            className={styles.toolbarBtn}
+            className={`${styles.toolbarBtn} ${styles.iconOnlyBtn}`}
             disabled={!isTauri || scanning}
             onClick={() => void refreshLibrary()}
             title="Scan watched folders and verify book paths"
+            aria-label="Refresh library"
           >
             <RefreshCw size={14} className={scanning ? styles.spin : undefined} />
-            Refresh
           </button>
+
+          <WindowControls />
         </div>
       </header>
 
       <main className={styles.content}>
-        {error && (
-          <div className={`${styles.banner} ${styles.bannerError}`} role="alert">
-            <span>{error}</span>
-            <button type="button" className={styles.dismissBtn} onClick={clearError} aria-label="Dismiss">
-              <X size={15} />
-            </button>
-          </div>
-        )}
-
-        {lastScanSummary && (
-          <div className={styles.banner}>
-            <span>
-              Library refreshed · {lastScanSummary.added} added · {lastScanSummary.updated} updated
-              {lastScanSummary.markedMissing > 0 ? ` · ${lastScanSummary.markedMissing} missing` : ''}
-            </span>
-            <button
-              type="button"
-              className={styles.dismissBtn}
-              onClick={clearScanSummary}
-              aria-label="Dismiss"
-            >
-              <X size={15} />
-            </button>
-          </div>
-        )}
-
         {books.length === 0 && !loading ? (
           <section className={styles.emptyState}>
             <BookOpen size={36} strokeWidth={1.3} className={styles.emptyIcon} />
@@ -208,17 +361,52 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             </div>
           </section>
         ) : (
-          <section className={styles.grid} aria-label="Bookshelf">
-            {books.map((book) => (
-              <BookCard
-                key={book.id}
-                book={book}
-                onOpen={onOpenBook}
-                onRelocate={(b) => void handleRelocate(b)}
-                onRemove={(b) => void removeBook(b.id)}
-              />
-            ))}
-          </section>
+          <>
+            {showContinueHero && continueBook && (
+              <ContinueReadingCard book={continueBook} onOpen={onOpenBook} />
+            )}
+
+            {visibleBooks.length === 0 ? (
+              <section className={styles.emptyState}>
+                <Search size={30} strokeWidth={1.4} className={styles.emptyIcon} />
+                <h2 className={styles.emptyTitle}>No matching books</h2>
+                <p className={styles.emptyDesc}>
+                  Try another keyword or reset the format filter to view all {books.length} books.
+                </p>
+                <div className={styles.emptyActions}>
+                  <button
+                    type="button"
+                    className={styles.toolbarBtn}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setFormatFilter('all');
+                    }}
+                  >
+                    Clear Filters
+                  </button>
+                </div>
+              </section>
+            ) : (
+              <>
+                {showContinueHero && (
+                  <div className={styles.sectionHeader}>
+                    <h2 className={styles.sectionTitle}>All Books</h2>
+                  </div>
+                )}
+                <section className={styles.grid} aria-label="Bookshelf">
+                  {visibleBooks.map((book) => (
+                    <BookCard
+                      key={book.id}
+                      book={book}
+                      onOpen={onOpenBook}
+                      onRelocate={handleRelocateBook}
+                      onRemove={handleRemove}
+                    />
+                  ))}
+                </section>
+              </>
+            )}
+          </>
         )}
       </main>
 
@@ -235,15 +423,80 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
         onClose={() => setFolderModalOpen(false)}
       />
 
-      {draggingOver && (
-        <div className={styles.dropOverlay} aria-hidden="true">
-          <div className={styles.dropCard}>
-            <Upload size={28} strokeWidth={1.6} />
-            <p className={styles.dropTitle}>Drop EPUB or PDF files to add to library</p>
-            <p className={styles.dropSub}>Indexed in place — zero copy, non-destructive</p>
-          </div>
-        </div>
-      )}
+      <div className={styles.toastStack}>
+        <AnimatePresence>
+          {error && (
+            <m.div
+              key="library-error"
+              className={`${styles.toast} ${styles.toastError}`}
+              role="alert"
+              initial={{ opacity: 0, y: 12, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_SMOOTH }}
+              exit={{ opacity: 0, y: 8, scale: 0.96, transition: TWEEN_EXIT }}
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                className={styles.dismissBtn}
+                onClick={clearError}
+                aria-label="Dismiss"
+              >
+                <X size={14} />
+              </button>
+            </m.div>
+          )}
+
+          {lastScanSummary && (
+            <m.div
+              key="library-scan-summary"
+              className={styles.toast}
+              role="status"
+              initial={{ opacity: 0, y: 12, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_SMOOTH }}
+              exit={{ opacity: 0, y: 8, scale: 0.96, transition: TWEEN_EXIT }}
+            >
+              <span>
+                Library refreshed · {lastScanSummary.added} added · {lastScanSummary.updated}{' '}
+                updated
+                {lastScanSummary.markedMissing > 0
+                  ? ` · ${lastScanSummary.markedMissing} missing`
+                  : ''}
+              </span>
+              <button
+                type="button"
+                className={styles.dismissBtn}
+                onClick={clearScanSummary}
+                aria-label="Dismiss"
+              >
+                <X size={14} />
+              </button>
+            </m.div>
+          )}
+        </AnimatePresence>
+      </div>
+
+      <AnimatePresence>
+        {draggingOver && (
+          <m.div
+            className={styles.dropOverlay}
+            aria-hidden="true"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1, transition: TWEEN_FADE }}
+            exit={{ opacity: 0, transition: TWEEN_EXIT }}
+          >
+            <m.div
+              className={styles.dropCard}
+              initial={{ opacity: 0, scale: 0.94, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0, transition: SPRING_SMOOTH }}
+              exit={{ opacity: 0, scale: 0.96, y: 6, transition: TWEEN_EXIT }}
+            >
+              <Upload size={28} strokeWidth={1.6} />
+              <p className={styles.dropTitle}>Drop EPUB or PDF files to add to library</p>
+              <p className={styles.dropSub}>Indexed in place — zero copy, non-destructive</p>
+            </m.div>
+          </m.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

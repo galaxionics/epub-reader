@@ -26,6 +26,21 @@ export interface ThemePalette {
   readerFg: string;
 }
 
+export interface OpticalTokens {
+  glassBg: string;
+  glassBgStrong: string;
+  glassBgSubtle: string;
+  glassBorder: string;
+  glassRimTop: string;
+  glassShadowSm: string;
+  glassShadowMd: string;
+  glassShadowLg: string;
+  hoverSurface: string;
+  activeSurface: string;
+  accentSoft: string;
+  accentRing: string;
+}
+
 type TrackedCssProp =
   | 'color'
   | 'background-color'
@@ -331,6 +346,50 @@ export function resolveThemePalette(settings: ReaderSettings | null): ThemePalet
       };
     }
   }
+}
+
+/**
+ * Derives theme-temperature-matched optical glass material tokens (Tinted Soft Glass).
+ * Keeps light/sepia surfaces luminous & warm and dark surfaces deep & crisp with specular rims.
+ */
+export function resolveOpticalTokens(palette: ThemePalette): OpticalTokens {
+  if (palette.isDark) {
+    return {
+      glassBg: `color-mix(in oklch, ${palette.chromeSurface} 76%, transparent)`,
+      glassBgStrong: `color-mix(in oklch, ${palette.chromeSurface} 88%, transparent)`,
+      glassBgSubtle: `color-mix(in oklch, ${palette.chromeSurface} 58%, transparent)`,
+      glassBorder: 'rgba(255, 255, 255, 0.10)',
+      glassRimTop: 'rgba(255, 255, 255, 0.14)',
+      glassShadowSm:
+        '0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
+      glassShadowMd:
+        '0 2px 6px rgba(0, 0, 0, 0.34), 0 14px 36px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.12)',
+      glassShadowLg:
+        '0 4px 12px rgba(0, 0, 0, 0.40), 0 24px 60px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.14)',
+      hoverSurface: 'rgba(255, 255, 255, 0.075)',
+      activeSurface: 'rgba(255, 255, 255, 0.12)',
+      accentSoft: 'color-mix(in oklch, var(--chrome-accent) 22%, transparent)',
+      accentRing: 'color-mix(in oklch, var(--chrome-accent) 42%, transparent)',
+    };
+  }
+
+  const isWarm = palette.theme === 'sepia';
+  const shadowRgb = isWarm ? '54, 40, 22' : '15, 23, 42';
+
+  return {
+    glassBg: `color-mix(in oklch, ${palette.chromeSurface} 80%, transparent)`,
+    glassBgStrong: `color-mix(in oklch, ${palette.chromeSurface} 91%, transparent)`,
+    glassBgSubtle: `color-mix(in oklch, ${palette.chromeSurface} 64%, transparent)`,
+    glassBorder: isWarm ? 'rgba(92, 72, 44, 0.15)' : 'rgba(15, 23, 42, 0.10)',
+    glassRimTop: 'rgba(255, 255, 255, 0.78)',
+    glassShadowSm: `0 1px 2px rgba(${shadowRgb}, 0.05), 0 4px 12px rgba(${shadowRgb}, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72)`,
+    glassShadowMd: `0 2px 6px rgba(${shadowRgb}, 0.07), 0 14px 34px rgba(${shadowRgb}, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.78)`,
+    glassShadowLg: `0 4px 14px rgba(${shadowRgb}, 0.09), 0 24px 56px rgba(${shadowRgb}, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.84)`,
+    hoverSurface: `rgba(${shadowRgb}, 0.055)`,
+    activeSurface: `rgba(${shadowRgb}, 0.095)`,
+    accentSoft: 'color-mix(in oklch, var(--chrome-accent) 13%, transparent)',
+    accentRing: 'color-mix(in oklch, var(--chrome-accent) 30%, transparent)',
+  };
 }
 
 /**

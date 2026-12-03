@@ -2,6 +2,44 @@
 
 All notable changes to this project are documented in this file.
 
+## [v2.0.0] - 2026-12-03
+
+### Added
+- **静谧光学设计系统与物理动效基座（Calm Optical Craft）**：
+  - 引入 `motion`（`motion/react` `LazyMotion` + `MotionConfig reducedMotion="user"`）统一驱动全应用可中断弹簧动效与 `AnimatePresence` 进出场，并结合原生 **View Transitions API** 实现书架 ↔ 阅读页的无缝交叉过渡。
+  - 升级 `tokens.css`、`global.css` 与 `darkModeAdapter.ts` 为 **OKLCH 感知均匀色彩派生** + 三层材质体系（哑光纸面画布 / 实体表面 / Tinted Soft Glass 悬浮光学材质），自动为 `Default`、`Sepia`、`Soft Gray`、`Dark` 及自定义底色生成匹配色温的半透明底、顶部镜面高光描边（Specular Rim）与双层环境影；通过 CSS `@property` 支持主题平滑溶变。
+- **无边框一体化桌面窗口框架**：
+  - 在 `tauri.conf.json` 中启用 `decorations: false` + `shadow: true`（保留 Windows 11 原生圆角、阴影与缩放），并在 `capabilities/default.json` 补齐最小权限窗口控制。
+  - 新增 `WindowControls` 组件融入书架吸顶栏与阅读悬浮岛顶栏：阅读静置时实现全视口纯净纸面，悬停顶部浮现圆角悬浮岛顶栏，拖动顶栏空白区移动窗口、双击最大化，绝不占用正文顶部选区。
+- **编辑级现代书架焕新**：
+  - 书架顶栏升级为滚动感知单行光学吸顶栏，内置实时搜索（`/` 或 `Ctrl+F` 快捷聚焦）、`All / EPUB / PDF` 液态滑动分段筛选与排序（`Recent` / `Added` / `Title`）。
+  - 新增紧凑 **Continue Reading** 氛围聚焦条，呈现最近阅读书籍的立体封面、氛围色晕、进度条与一键续读入口。
+  - `BookCard` 升级为精装书脊光影、异步解码淡入与悬浮光学 `...` 操作菜单（零布局抖动确认移除），同步升级 `DefaultCover` 精装布面视觉与 `FolderManagerModal` 光学模态框、底部光学 Toast 与拖拽接纳遮罩。
+- **阅读器悬浮光学界面全面升级**：
+  - `TopBar` 升级为圆角悬浮岛顶栏；`TocDrawer` 升级为左侧悬浮圆角光学卡片并新增**实时章节目录搜索**（按 `Esc` 优先清空搜索词）。
+  - `AppearancePopover` 升级为光学浮卡，配备弹簧主题选择环、`layoutId` 液态分段滑块与定制光学 Range Slider。
+  - 新增视口顶部 `2px` 自动隐匿阅读进度发丝（GPU `scaleX` 驱动）、呼吸书徽加载态，并全面统一 `ChapterFooterNav`、`ImageLightbox` 与 `PdfSelectionToolbar` 的光学材质与弹簧动效。
+- **PDF 精准文字层选区与快捷复制体系**：
+  - 新增 `src/engine/pdfTextCopy.ts` 与悬浮复制条 `PdfSelectionToolbar`：支持一键 **Copy**（`Ctrl+C`）与中英文智能去换行 **Join Lines**（`Ctrl+Shift+C`，自动衔接中文断行、合并英文行尾连字符断词并保留段落/列表/缩进代码），提供带选区保护的 `execCommand('copy')` 剪贴板回退机制。
+  - 新增设计文档 `docs/07-V2.0-UI-MOTION-AND-PERFORMANCE-PRD.md` 与 `src/engine/__tests__/ui-v2.test.ts`。
+
+### Fixed
+- **彻底修复 `pdfjs-dist` v6 PDF 文本选区错位、高度偏小与字符断层问题**：
+  - 补齐 `pdfjs-dist` v6 `TextLayer` 必需的 `--total-scale-factor`、`--text-scale-factor`、`--min-font-size-inv`、`--font-height`、`--scale-x`、`--rotate`、`display: contents` 与 `[data-main-rotation]` 样式及 DOM 属性同步。
+  - 切换为 `page.streamTextContent({ includeMarkedContent: true, disableNormalization: true })` 流式渲染并完善 `TextLayer` 取消生命周期；补全 `.endOfContent` + `.selecting` + `selectionchange` 选区防跳变稳定机制，保护持有选区的页面不被远距内存回收清空，并在 `copy` 事件中统一处理单页与跨页文本规范化。
+- 按 `Esc` 时若当前存在 PDF 文本选区，优先清除选区而非直接退出阅读器。
+
+### Performance
+- `BookCard` 启用 `content-visibility: auto`（搭配 `overflow-clip-margin` 保护悬停与浮层）、封面 `decoding="async"` 与 `React.memo` 稳定回调。
+- 在 `vite.config.ts` 配置 `manualChunks` 拆分 `motion-vendor` 与 `react-vendor`，主业务代码 chunk 控制在 `45.55 kB` gzip，消除构建体积告警。
+
+### Verification
+- 前端单元测试（`pnpm test`）：48 passed（4 test files，含 PDF 选区/复制清洗、v2.0 光学令牌、书架筛选排序、目录搜索与架构契约测试）
+- Rust 后端单元测试（`cargo test`）：16 passed
+- TypeScript 类型检查（`pnpm exec tsc --noEmit`）、Vite 生产构建（`pnpm build`）与 Windows 正式版主程序/安装包构建（`pnpm tauri build`）全部零错误通过
+
+---
+
 ## [v1.2.0] - 2026-12-02
 
 ### Added

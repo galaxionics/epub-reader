@@ -4,6 +4,18 @@
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: 176px 324px;
+  overflow-clip-margin: 28px;
+}
+
+.cardMenuOpen {
+  content-visibility: visible;
+  z-index: 20;
+}
+
+.coverStage {
+  position: relative;
 }
 
 .coverButton {
@@ -12,23 +24,52 @@
   width: 100%;
   aspect-ratio: 2 / 3;
   padding: 0;
-  border: 1px solid var(--chrome-border);
+  border: none;
   border-radius: var(--radius-md);
   background: var(--chrome-surface);
   overflow: hidden;
   cursor: pointer;
-  box-shadow: var(--chrome-shadow-sm);
-  transition: transform 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08), 0 8px 22px rgba(15, 23, 42, 0.1),
+    inset 0 0 0 1px var(--glass-border);
+  transition: transform 240ms var(--ease-spring), box-shadow 240ms var(--ease-out);
   text-align: left;
+  will-change: transform;
+}
+
+/* Tactile hardcover spine crease + luminous edge */
+.coverButton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.2) 0%,
+    rgba(255, 255, 255, 0.18) 2.5%,
+    rgba(0, 0, 0, 0.05) 5.5%,
+    transparent 12%
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 1px rgba(15, 23, 42, 0.08);
+  pointer-events: none;
+  z-index: 2;
 }
 
 .coverButton:hover:not(:disabled) {
-  transform: translateY(-3px);
-  box-shadow: var(--chrome-shadow-md);
+  transform: translateY(-5px) scale(1.012);
+  box-shadow: 0 6px 14px rgba(15, 23, 42, 0.12), 0 18px 36px rgba(15, 23, 42, 0.18);
+}
+
+.coverButton:active:not(:disabled) {
+  transform: translateY(-2px) scale(0.988);
 }
 
 .coverButton:disabled {
   cursor: default;
+}
+
+.coverMedia {
+  width: 100%;
+  height: 100%;
 }
 
 .coverImage {
@@ -36,69 +77,184 @@
   height: 100%;
   object-fit: cover;
   display: block;
+  opacity: 0;
+  transition: opacity 220ms var(--ease-out);
+}
+
+.coverImageLoaded {
+  opacity: 1;
 }
 
 .missingDim {
-  opacity: 0.55;
-  filter: grayscale(40%);
+  opacity: 0.52;
+  filter: grayscale(42%);
 }
 
 .missingBadge {
   position: absolute;
   top: 10px;
   left: 10px;
+  z-index: 3;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(180, 83, 9, 0.92);
+  background: rgba(180, 83, 9, 0.9);
+  backdrop-filter: blur(8px);
   color: #fff;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.01em;
 }
 
 .progressTrack {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  left: 10px;
+  right: 10px;
+  bottom: 9px;
+  z-index: 3;
   height: 3px;
-  background: rgba(0, 0, 0, 0.16);
+  border-radius: 999px;
+  background: rgba(15, 18, 24, 0.34);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
 }
 
 .progressFill {
   height: 100%;
-  background: var(--chrome-accent);
-  transition: width 200ms var(--ease-out);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.45);
+  transition: width 260ms var(--ease-out);
 }
 
-.quickRemoveBtn {
+.menuTrigger {
   position: absolute;
   top: 8px;
   right: 8px;
+  z-index: 4;
   width: 28px;
   height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: none;
-  border-radius: 50%;
-  background: rgba(15, 18, 24, 0.68);
-  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
+  background: rgba(18, 20, 26, 0.56);
+  backdrop-filter: blur(10px) saturate(160%);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  color: rgba(255, 255, 255, 0.94);
   cursor: pointer;
   opacity: 0;
-  transition: opacity 150ms ease, background-color 150ms ease;
+  transform: scale(0.92);
+  transition: opacity 160ms ease, transform 160ms var(--ease-spring), background-color 140ms ease;
 }
 
-.card:hover .quickRemoveBtn,
-.quickRemoveBtn:focus-visible {
+.card:hover .menuTrigger,
+.menuTrigger:focus-visible,
+.menuTriggerOpen {
   opacity: 1;
+  transform: scale(1);
 }
 
-.quickRemoveBtn:hover {
+.menuTrigger:hover {
+  background: rgba(18, 20, 26, 0.78);
+}
+
+.menuTrigger:active {
+  transform: scale(0.92);
+}
+
+.popoverMenu {
+  position: absolute;
+  top: 40px;
+  right: 6px;
+  z-index: 16;
+  min-width: 158px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow-md);
+  color: var(--chrome-fg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transform-origin: top right;
+}
+
+.menuItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--chrome-fg);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.menuItem:hover {
+  background: var(--chrome-hover);
+}
+
+.menuItemDanger {
+  color: var(--chrome-danger);
+}
+
+.menuItemDanger:hover {
+  background: rgba(198, 40, 40, 0.1);
+}
+
+.menuConfirmWrap {
+  padding: 6px 6px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.menuConfirmText {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--chrome-fg-muted);
+}
+
+.menuConfirmActions {
+  display: flex;
+  gap: 5px;
+}
+
+.confirmBtn {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-xs);
+  background: var(--chrome-hover);
+  color: var(--chrome-fg);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 120ms ease, transform 120ms var(--ease-spring);
+}
+
+.confirmBtn:active {
+  transform: scale(0.96);
+}
+
+.confirmBtnDanger {
+  border-color: rgba(198, 40, 40, 0.35);
   background: rgba(198, 40, 40, 0.9);
+  color: #ffffff;
 }
 
 .meta {
@@ -113,6 +269,7 @@
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.32;
+  letter-spacing: -0.01em;
   color: var(--chrome-fg);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -140,66 +297,7 @@
 .progressLabel {
   flex-shrink: 0;
   font-size: 11px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--chrome-fg-muted);
-}
-
-.missingActions,
-.confirmBox {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 4px;
-  padding: 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--chrome-border);
-  background: var(--chrome-surface);
-  font-size: 11.5px;
-}
-
-.missingHint,
-.confirmHint {
-  margin: 0;
-  color: var(--chrome-fg-muted);
-  line-height: 1.35;
-}
-
-.actionRow {
-  display: flex;
-  gap: 6px;
-}
-
-.actionBtn {
-  flex: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 5px 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--chrome-border);
-  background: var(--chrome-bg);
-  color: var(--chrome-fg);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.actionBtn:hover {
-  border-color: var(--chrome-fg-muted);
-}
-
-.primaryBtn {
-  background: var(--chrome-accent);
-  border-color: var(--chrome-accent);
-  color: #fff;
-}
-
-.primaryBtn:hover {
-  opacity: 0.92;
-  border-color: var(--chrome-accent);
-}
-
-.dangerBtn {
-  color: var(--chrome-danger);
 }

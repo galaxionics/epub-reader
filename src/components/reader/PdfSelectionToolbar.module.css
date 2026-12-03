@@ -1,0 +1,82 @@
+.toolbar {
+  position: fixed;
+  z-index: 34;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow-md);
+  color: var(--chrome-fg);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.actionBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chrome-fg);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, transform 120ms var(--ease-spring);
+}
+
+.actionBtn:hover {
+  background: var(--chrome-hover);
+}
+
+.actionBtn:active {
+  transform: scale(0.95);
+  background: var(--chrome-active);
+}
+
+.actionBtnSuccess {
+  color: var(--chrome-accent);
+}
+
+.divider {
+  width: 1px;
+  height: 15px;
+  background: var(--glass-border);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  z-index: 34;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow-md);
+  color: var(--chrome-fg);
+  font-size: 12px;
+  font-weight: 550;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.toastIcon {
+  color: var(--chrome-accent);
+}

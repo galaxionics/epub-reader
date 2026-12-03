@@ -1,12 +1,18 @@
 import type { CSSProperties } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { ArrowLeft, FolderSearch } from 'lucide-react';
+import { AnimatePresence, m } from 'motion/react';
+import { ArrowLeft, BookOpen, FolderSearch } from 'lucide-react';
 import { ipc, isIpcError } from '../types/ipc';
 import type { BookFormat, BookRecord } from '../types/library';
 import type { WidthMode } from '../types/reader';
+import { SPRING_SMOOTH, TWEEN_EXIT, TWEEN_FADE } from '../styles/motion';
 import { ReaderEngine, type ReaderEngineOptions } from '../engine/ReaderEngine';
-import { PdfReaderEngine } from '../engine/PdfReaderEngine';
+import {
+  PdfReaderEngine,
+  type PdfReaderEngineOptions,
+  type PdfTextSelection,
+} from '../engine/PdfReaderEngine';
 import type { ForwardedImageClick, ForwardedKeyEvent } from '../engine/eventBridge';
 import { useReaderStore } from '../stores/useReaderStore';
 import { useSettingsStore } from '../stores/useSettingsStore';
@@ -16,6 +22,7 @@ import { TocDrawer } from '../components/reader/TocDrawer';
 import { AppearancePopover } from '../components/reader/AppearancePopover';
 import { ChapterFooterNav } from '../components/reader/ChapterFooterNav';
 import { ImageLightbox } from '../components/reader/ImageLightbox';
+import { PdfSelectionToolbar } from '../components/reader/PdfSelectionToolbar';
 import styles from './ReaderPage.module.css';
 
 function getFileName(path: string): string {
@@ -57,15 +64,49 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const [isFileMissingError, setIsFileMissingError] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<ForwardedImageClick | null>(null);
   const [bottomHover, setBottomHover] = useState(false);
+  const [pdfSelection, setPdfSelection] = useState<PdfTextSelection | null>(null);
+  const [pdfCopiedMode, setPdfCopiedMode] = useState<'standard' | 'unwrap' | null>(null);
+  const [scrollActive, setScrollActive] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ReaderEngine | PdfReaderEngine | null>(null);
   const hideBarTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoveringTopBarRef = useRef(false);
   const lightboxImageRef = useRef<ForwardedImageClick | null>(null);
   const bottomHoverRef = useRef(false);
 
   lightboxImageRef.current = lightboxImage;
+
+  const pulseScrollHairline = useCallback(() => {
+    setScrollActive(true);
+    if (scrollPulseTimerRef.current) {
+      clearTimeout(scrollPulseTimerRef.current);
+    }
+    scrollPulseTimerRef.current = setTimeout(() => {
+      scrollPulseTimerRef.current = null;
+      setScrollActive(false);
+    }, 1500);
+  }, []);
+
+  const showPdfCopyFeedback = useCallback((mode: 'standard' | 'unwrap') => {
+    if (copyFeedbackTimerRef.current) {
+      clearTimeout(copyFeedbackTimerRef.current);
+    }
+    setPdfCopiedMode(mode);
+    copyFeedbackTimerRef.current = setTimeout(() => {
+      copyFeedbackTimerRef.current = null;
+      setPdfCopiedMode(null);
+    }, 1300);
+  }, []);
+
+  const handlePdfCopy = useCallback((mode: 'standard' | 'unwrap') => {
+    const engine = engineRef.current;
+    if (engine instanceof PdfReaderEngine) {
+      void engine.copySelection(mode);
+    }
+  }, []);
 
   const clearHideTimer = useCallback(() => {
     if (hideBarTimerRef.current) {
@@ -90,14 +131,13 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     if (engineRef.current) {
       await engineRef.current.closeBook();
     }
-    useReaderStore.getState().closeBookSession();
     onExit();
   }, [clearHideTimer, onExit]);
 
   const handlePointerY = useCallback(
     (clientY: number) => {
       const store = useReaderStore.getState();
-      if (clientY <= 48) {
+      if (clientY <= 52) {
         clearHideTimer();
         if (!store.topBarVisible) {
           store.setTopBarVisible(true);
@@ -136,6 +176,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           store.setAppearanceOpen(false);
         } else if (store.tocOpen) {
           store.setTocOpen(false);
+        } else if (engine instanceof PdfReaderEngine && engine.clearSelection()) {
+          setPdfSelection(null);
         } else {
           void handleExit();
         }
@@ -145,6 +187,16 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       if (lightboxImageRef.current) return;
 
       if (e.ctrlKey || e.metaKey) {
+        if (
+          e.shiftKey &&
+          (e.key === 'c' || e.key === 'C') &&
+          engine instanceof PdfReaderEngine &&
+          engine.hasActiveSelection()
+        ) {
+          e.preventDefault();
+          void engine.copySelection('unwrap');
+          return;
+        }
         if (e.key === '=' || e.key === '+') {
           e.preventDefault();
           void useSettingsStore.getState().stepFontScale(10);
@@ -246,6 +298,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   // Host window keyboard + top-edge pointer listeners
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -299,6 +352,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       },
       onScrollStateChange: ({ scrolledDown, nearSectionEnd }) => {
         if (cancelled) return;
+        pulseScrollHairline();
         const store = useReaderStore.getState();
         store.setNearSectionEnd(nearSectionEnd);
         if (scrolledDown && !store.tocOpen && !store.appearanceOpen && !hoveringTopBarRef.current) {
@@ -324,8 +378,21 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
     const isPdf =
       book.format === 'pdf' || book.filePath.toLowerCase().endsWith('.pdf');
+    const pdfOptions: PdfReaderEngineOptions = {
+      ...engineOptions,
+      onTextSelectionChange: (sel) => {
+        if (!cancelled) {
+          setPdfSelection(sel);
+        }
+      },
+      onTextCopied: (mode) => {
+        if (!cancelled) {
+          showPdfCopyFeedback(mode);
+        }
+      },
+    };
     const engine: ReaderEngine | PdfReaderEngine = isPdf
-      ? new PdfReaderEngine(viewportRef.current, engineOptions)
+      ? new PdfReaderEngine(viewportRef.current, pdfOptions)
       : new ReaderEngine(viewportRef.current, engineOptions);
     engineRef.current = engine;
 
@@ -364,6 +431,17 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     return () => {
       cancelled = true;
       engineRef.current = null;
+      setPdfSelection(null);
+      if (copyFeedbackTimerRef.current) {
+        clearTimeout(copyFeedbackTimerRef.current);
+        copyFeedbackTimerRef.current = null;
+      }
+      if (scrollPulseTimerRef.current) {
+        clearTimeout(scrollPulseTimerRef.current);
+        scrollPulseTimerRef.current = null;
+      }
+      setPdfCopiedMode(null);
+      setScrollActive(false);
       void engine.destroy();
     };
   }, [
@@ -375,6 +453,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     clearHideTimer,
     handlePointerY,
     handleShortcut,
+    showPdfCopyFeedback,
+    pulseScrollHairline,
   ]);
 
   const handleRelocateFromError = async () => {
@@ -407,9 +487,10 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     !appearanceOpen &&
     !lightboxImage &&
     !showFooterNav;
-  const progressPercent = Math.round(
-    Math.max(0, Math.min(1, location?.fraction ?? book.progress ?? 0)) * 100,
-  );
+  const progressFraction = Math.max(0, Math.min(1, location?.fraction ?? book.progress ?? 0));
+  const progressPercent = Math.round(progressFraction * 100);
+  const showProgressHairline =
+    !loading && !readerError && !showTopBar && !lightboxImage && progressFraction > 0.002;
   const activeWidthMode: WidthMode =
     bookFormat === 'pdf' ? settings.pdfWidthMode : settings.epubWidthMode;
   const topFadeStyle = {
@@ -426,6 +507,21 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     <div className={styles.root}>
       <div ref={viewportRef} className={styles.viewport} />
       <div className={styles.topFadeMask} style={topFadeStyle} aria-hidden="true" />
+      <div
+        className={`${styles.progressHairlineTrack} ${
+          showProgressHairline
+            ? scrollActive
+              ? styles.progressHairlineActive
+              : styles.progressHairlineIdle
+            : ''
+        }`}
+        aria-hidden="true"
+      >
+        <div
+          className={styles.progressHairlineFill}
+          style={{ transform: `scaleX(${progressFraction.toFixed(4)})` }}
+        />
+      </div>
 
       <TopBar
         visible={showTopBar}
@@ -504,36 +600,78 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
 
-      {loading && (
-        <div className={styles.centerOverlay} role="status">
-          <span className={styles.loadingText}>Opening &ldquo;{book.title}&rdquo;...</span>
-        </div>
-      )}
+      {bookFormat === 'pdf' &&
+        !loading &&
+        !readerError &&
+        !tocOpen &&
+        !appearanceOpen &&
+        !lightboxImage && (
+          <PdfSelectionToolbar
+            selection={pdfSelection}
+            copiedMode={pdfCopiedMode}
+            onCopy={handlePdfCopy}
+          />
+        )}
 
-      {readerError && (
-        <div className={styles.centerOverlay} role="alert">
-          <div className={styles.errorCard}>
-            <h2 className={styles.errorTitle}>
-              {isFileMissingError ? 'File Moved or Missing' : 'Unable to Open Book'}
-            </h2>
-            <p className={styles.errorMessage}>{readerError}</p>
-            <div className={styles.errorActions}>
-              {isFileMissingError && (
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnPrimary}`}
-                  onClick={() => void handleRelocateFromError()}
-                >
-                  <FolderSearch size={15} /> Relocate File
-                </button>
-              )}
-              <button type="button" className={styles.btn} onClick={() => void handleExit()}>
-                <ArrowLeft size={15} /> Back to Library
-              </button>
+      <AnimatePresence>
+        {loading && (
+          <m.div
+            key="reader-loading"
+            className={styles.centerOverlay}
+            role="status"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1, transition: TWEEN_FADE }}
+            exit={{ opacity: 0, transition: TWEEN_EXIT }}
+          >
+            <div className={styles.loadingCard}>
+              <div className={styles.loadingBookEmblem} aria-hidden="true">
+                <BookOpen size={20} strokeWidth={1.6} />
+              </div>
+              <p className={styles.loadingTitle}>{book.title}</p>
+              <p className={styles.loadingSub}>Preparing pages...</p>
             </div>
-          </div>
-        </div>
-      )}
+          </m.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {readerError && (
+          <m.div
+            key="reader-error"
+            className={styles.centerOverlay}
+            role="alert"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1, transition: TWEEN_FADE }}
+            exit={{ opacity: 0, transition: TWEEN_EXIT }}
+          >
+            <m.div
+              className={styles.errorCard}
+              initial={{ opacity: 0, scale: 0.95, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0, transition: SPRING_SMOOTH }}
+              exit={{ opacity: 0, scale: 0.96, transition: TWEEN_EXIT }}
+            >
+              <h2 className={styles.errorTitle}>
+                {isFileMissingError ? 'File Moved or Missing' : 'Unable to Open Book'}
+              </h2>
+              <p className={styles.errorMessage}>{readerError}</p>
+              <div className={styles.errorActions}>
+                {isFileMissingError && (
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnPrimary}`}
+                    onClick={() => void handleRelocateFromError()}
+                  >
+                    <FolderSearch size={15} /> Relocate File
+                  </button>
+                )}
+                <button type="button" className={styles.btn} onClick={() => void handleExit()}>
+                  <ArrowLeft size={15} /> Back to Library
+                </button>
+              </div>
+            </m.div>
+          </m.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

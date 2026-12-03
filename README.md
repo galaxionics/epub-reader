@@ -1,26 +1,29 @@
 # Local EPUB & PDF Reader
 
-一款面向英文计算机技术书、小说与社科书的轻量级本地高保真 Windows 桌面阅读器，基于 **Tauri v2 + React 19 + TypeScript + Rust** 构建。
+一款面向英文计算机技术书、小说、社科书与中文技术教材的轻量级本地高保真 Windows 桌面阅读器，基于 **Tauri v2 + React 19 + TypeScript + Rust** 构建。
 
-> 最新版本：**v1.2.0** — 详见 [CHANGELOG.md](./CHANGELOG.md)
+> 最新版本：**v2.0.0** — 详见 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 核心特性
 
-- **原书排版高保真（EPUB）**：基于 `foliate-js`，完整保留出版商 CSS、嵌入式 `@font-face`（含 IDPF / Adobe 字体反混淆）、字体层级与代码缩进；提供出版级默认基线行高（`1.65`）与温和段距（`0.45em`）、上标行盒保护，并对超宽 `<pre>` 代码块与 `<table>` 自动启用局部横向滚动。
-- **插图比例治理与全屏灯箱**：自动豁免行内小图，独立插图/图表受控于 `min(65vh, 580px)` 等比居中展示；`Sepia` / `Soft Gray` 浅色主题下白底图表无缝融纸（深色模式绝不反色）；单击插图可呼出全屏高清灯箱（支持滚轮缩放与拖拽/方向键平移）。
-- **高清晰度 PDF 阅读**：基于 `pdfjs-dist`，支持连续滚动、HiDPI 渲染、离线 CJK CMap 与标准字体、可选中文本层（TextLayer）、多级目录大纲以及页码与滚动位置精确续读。
-- **格式差异化版面宽度**：EPUB 默认居中黄金列宽（`720px`），PDF 默认自适应满屏宽度（`fit-width`），按格式独立记忆、互不干扰，随时通过 `W` 键或面板切换。
-- **零复制无损导入**：仅在本地 SQLite 中索引磁盘原路径与封面缓存，绝不拷贝或修改原 `.epub` / `.pdf` 文件；支持文件夹递归扫描、单文件导入与拖拽打开。
-- **温和保真自定义与沉浸式质感**：等比字号缩放（`75%`–`200%`）、行高/段距调节、4 套预设主题（`default` / `sepia` / `soft-gray` / `dark`）及自定义底色，支持一键恢复原书默认；Windows 标题栏随主题明暗同步、极细主题化滚动条、顶部柔和防切边渐隐与底部极轻进度微标。
+- **静谧光学界面与无边框融合窗口（v2.0）**：采用三层光学材质体系（纯哑光实体纸面画布 + 主题感知 OKLCH 半透明磨砂浮层 + 顶部镜面高光描边），搭配 `motion/react` 可中断弹簧物理动效与原生 View Transitions 视图转场；Windows 无边框窗口保留原生圆角、阴影与边缘缩放，书架页单层吸顶融合，阅读静置时实现 100% 全视口纯净纸面，悬停顶部浮现圆角悬浮岛顶栏。
+- **编辑级现代书架**：吸顶光学工具栏内置实时搜索（`/` 或 `Ctrl+F`）、`All / EPUB / PDF` 液态分段筛选与多维排序；新增紧凑 **Continue Reading** 氛围聚焦条、精装书脊立体质感卡片与悬浮光学操作菜单；启用 `content-visibility: auto`、`decoding="async"` 与 `React.memo` 保障大书库满帧滚动。
+- **高保真 EPUB 排版与插图治理**：基于 `foliate-js`，完整保留出版商 CSS、嵌入式 `@font-face`（含 IDPF / Adobe 字体反混淆）、字体层级与代码缩进；提供出版级默认基线行高（`1.65`）与温和段距（`0.45em`）、上标行盒保护，并对超宽 `<pre>` 代码块与 `<table>` 自动启用局部横向滚动；独立插图受控于 `min(65vh, 580px)` 等比居中、`Sepia` / `Soft Gray` 无缝融纸，单击呼出全屏弹性灯箱。
+- **精准 PDF 阅读与文本复制（v2.0）**：基于 `pdfjs-dist` v6，支持连续滚动、HiDPI 渲染、离线 CJK CMap 与标准字体、像素级对齐的可选中文字层（含 `.endOfContent` 拖拽稳定防跳选）、单页/跨页复制自动连字与控制符清洗，以及悬浮复制条一键 **Copy**（`Ctrl+C`）与中英文智能去换行 **Join Lines**（`Ctrl+Shift+C`）。
+- **阅读器悬浮光学交互**：悬浮圆角目录侧栏支持实时章节过滤；外观面板配备弹簧主题色环、液态分段滑块与定制光学 Range Slider；支持顶部 `2px` 自动隐匿阅读进度发丝、底部悬浮章节胶囊与呼吸书徽加载态，并自动遵循系统 `prefers-reduced-motion` 无障碍降级。
+- **零复制无损导入与格式差异化宽度**：仅在本地 SQLite 中索引磁盘原路径与封面缓存，绝不拷贝或修改原 `.epub` / `.pdf` 文件；EPUB 默认居中黄金列宽（`720px`），PDF 默认自适应满屏宽度（`fit-width`），按格式独立记忆、互不干扰。
 
 ## 快捷键
 
 | 快捷键 | 功能 |
 | :--- | :--- |
-| `T` | 切换目录抽屉（TOC） |
-| `S` | 切换外观设置面板 |
-| `W` | 切换当前格式的宽度模式（`Fixed` / `Fit Width`） |
-| `Esc` | 关闭灯箱/浮层面板，或返回书架 |
+| `/` 或 `Ctrl + F` | 书架页：快速聚焦书库搜索框 |
+| `T` | 阅读页：切换悬浮目录抽屉（支持目录内即时过滤） |
+| `S` | 阅读页：切换外观设置面板 |
+| `W` | 阅读页：切换当前格式的宽度模式（`Fixed` / `Fit Width`） |
+| `Ctrl + C` | PDF 阅读页：复制当前选中文本（自动规范化连字与控制符） |
+| `Ctrl + Shift + C` | PDF 阅读页：智能去换行复制（中英文自动衔接、英文连字符断词合并） |
+| `Esc` | 优先取消 PDF 选区 / 关闭灯箱或浮层面板，否则返回书架 |
 | `Ctrl + =` / `Ctrl + -` / `Ctrl + 0` | 放大 / 缩小 / 重置字号 |
 | `ArrowUp` / `ArrowDown` | 逐行向上 / 向下滚动（灯箱放大态下平移画面） |
 | `ArrowLeft` / `[` · `ArrowRight` / `]` | 上一章 / 下一章 |
@@ -29,8 +32,9 @@
 
 ## 技术栈
 
-- **桌面端与后端**：Tauri v2 (Rust + Edge WebView2) · SQLite (`rusqlite` bundled) · `walkdir` / `zip` / `quick-xml`
-- **前端与渲染**：React 19 · TypeScript · Vite · Zustand · CSS Modules · `foliate-js` (Git Submodule) · `pdfjs-dist`
+- **桌面端与后端**：Tauri v2 (Rust + Edge WebView2 无边框融合窗口) · SQLite (`rusqlite` bundled) · `walkdir` / `zip` / `quick-xml`
+- **前端与视觉动效**：React 19 · TypeScript · Vite 7 · Zustand · CSS Modules + OKLCH / `@property` · `motion/react` (`LazyMotion`) · Web View Transitions API
+- **渲染内核**：`foliate-js` (Git Submodule) · `pdfjs-dist` v6
 
 ## 快速开始
 
@@ -62,11 +66,11 @@ pnpm tauri dev
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # 前端类型检查、单元测试与构建
-pnpm tsc --noEmit
+pnpm exec tsc --noEmit
 pnpm test
 pnpm build
 
-# 打包 Windows 安装包 (MSI / NSIS)
+# 打包 Windows 主程序与安装包 (MSI / NSIS)
 pnpm tauri build
 ```
 
@@ -75,12 +79,16 @@ pnpm tauri build
 ```text
 ├── docs/                  # 产品需求、架构设计、渲染规范与验收文档
 ├── src/
-│   ├── components/        # 书架与阅读器 UI 组件（顶栏、目录、外观面板、插图灯箱等）
-│   ├── engine/            # EPUB / PDF 渲染引擎、样式注入、深色适配与进度追踪
+│   ├── components/
+│   │   ├── bookshelf/     # 书架卡片、Continue Reading 聚焦条、布面封面与文件夹弹窗
+│   │   ├── chrome/        # 无边框窗口控制与拖拽交互组件
+│   │   └── reader/        # 悬浮岛顶栏、可搜索目录抽屉、外观面板、PDF 复制条与灯箱
+│   ├── engine/            # EPUB / PDF 渲染引擎、PDF 文本复制清洗、样式注入与深色适配
 │   ├── pages/             # 书架页与阅读页
 │   ├── stores/            # Zustand 状态管理（书库、阅读会话、设置）
+│   ├── styles/            # OKLCH 光学设计令牌、全局过渡样式与弹簧动效预设
 │   └── vendor/foliate-js/ # foliate-js 子模块
-├── src-tauri/             # Rust 后端（SQLite 持久化、书库扫描、元数据解析、IPC）
+├── src-tauri/             # Rust 后端（SQLite 持久化、书库扫描、元数据解析、IPC 与窗口权限）
 └── CHANGELOG.md           # 版本更新日志
 ```
 
@@ -94,3 +102,4 @@ pnpm tauri build
 - [`docs/04-IMPLEMENTATION-PLAN.md`](./docs/04-IMPLEMENTATION-PLAN.md) — 分阶段实施计划
 - [`docs/05-TESTING-AND-ACCEPTANCE.md`](./docs/05-TESTING-AND-ACCEPTANCE.md) — 测试与验收清单
 - [`docs/06-V1.2-TYPOGRAPHY-AND-UX-PRD.md`](./docs/06-V1.2-TYPOGRAPHY-AND-UX-PRD.md) — v1.2 排版美学、插图治理与质感升级规格
+- [`docs/07-V2.0-UI-MOTION-AND-PERFORMANCE-PRD.md`](./docs/07-V2.0-UI-MOTION-AND-PERFORMANCE-PRD.md) — v2.0 静谧光学界面、物理动效与高帧率前端架构需求说明书

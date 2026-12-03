@@ -1,22 +1,6 @@
 import type { BookFormat } from '../../types/library';
+import { pickBookClothColor } from './bookshelfUtils';
 import styles from './DefaultCover.module.css';
-
-const BOOKCLOTH_PALETTE = [
-  '#2C3E50', // Slate Navy
-  '#2E473B', // Deep Forest
-  '#4E2E35', // Muted Burgundy
-  '#5A4634', // Warm Umber
-  '#353A44', // Charcoal Cloth
-  '#363856', // Classic Indigo
-];
-
-function pickCoverColor(title: string): string {
-  let hash = 0;
-  for (let i = 0; i < title.length; i++) {
-    hash = (hash * 31 + title.charCodeAt(i)) >>> 0;
-  }
-  return BOOKCLOTH_PALETTE[hash % BOOKCLOTH_PALETTE.length];
-}
 
 interface DefaultCoverProps {
   title: string;
@@ -25,15 +9,16 @@ interface DefaultCoverProps {
 }
 
 export function DefaultCover({ title, author, format }: DefaultCoverProps) {
-  const backgroundColor = pickCoverColor(title || 'BOOK');
+  const backgroundColor = pickBookClothColor(title);
 
   return (
     <div className={styles.cover} style={{ backgroundColor }}>
+      <span className={styles.clothSheen} aria-hidden="true" />
       <span className={styles.spine} aria-hidden="true" />
-      <div>
+      <div className={styles.topSection}>
         <div className={styles.headerRow}>
           <div className={styles.headerRule} aria-hidden="true" />
-          {format === 'pdf' && <span className={styles.formatTag}>PDF</span>}
+          {format && <span className={styles.formatTag}>{format.toUpperCase()}</span>}
         </div>
         <p className={styles.title}>{title}</p>
       </div>

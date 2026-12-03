@@ -4,11 +4,30 @@ import type {
   PDFPageProxy,
   RenderTask,
 } from 'pdfjs-dist/types/src/display/api';
+import type { TextLayer } from 'pdfjs-dist/types/src/display/text_layer';
 import type { ReaderSettings, ReadingLocation, TocItem, WidthMode } from '../types/reader';
 import type { OpenBookResult, ReaderEngineOptions, SectionNavigationState } from './ReaderEngine';
 import { ProgressTracker } from './progressTracker';
 import { resolveThemePalette } from './darkModeAdapter';
+import {
+  getSelectionBoundingRect,
+  isSelectionInsideContainer,
+  normalizePdfText,
+  unwrapPdfLineBreaks,
+  writeTextToClipboard,
+} from './pdfTextCopy';
 import './pdfReader.css';
+
+export interface PdfTextSelection {
+  text: string;
+  hasLineBreaks: boolean;
+  rect: DOMRect;
+}
+
+export interface PdfReaderEngineOptions extends ReaderEngineOptions {
+  onTextSelectionChange?: (selection: PdfTextSelection | null) => void;
+  onTextCopied?: (mode: 'standard' | 'unwrap') => void;
+}
 
 const DEFAULT_MAX_WIDTH_PX = 720;
 const FIT_WIDTH_HORIZONTAL_GUTTER_PX = 24; // 12px left + 12px right padding
@@ -79,9 +98,11 @@ interface PageSlot {
   canvas: HTMLCanvasElement;
   textLayerEl: HTMLDivElement;
   aspectRatio: number; // height / width
+  baseWidth: number; // viewport width at scale 1
   renderedWidth: number;
   renderedDpr: number;
   renderTask: RenderTask | null;
+  textLayer: TextLayer | null;
   renderToken: number;
 }
 
@@ -106,7 +127,7 @@ async function loadPdfJs(): Promise<typeof import('pdfjs-dist')> {
  */
 export class PdfReaderEngine {
   private readonly container: HTMLElement;
-  private readonly options: ReaderEngineOptions;
+  private readonly options: PdfReaderEngineOptions;
   private readonly progressTracker: ProgressTracker;
 
   private pdfjs: typeof import('pdfjs-dist') | null = null;
@@ -119,6 +140,14 @@ export class PdfReaderEngine {
 
   private slots: PageSlot[] = [];
   private visiblePages = new Set<number>();
+  private activeTextLayers = new Map<HTMLDivElement, HTMLDivElement>();
+  private selectionAc: AbortController | null = null;
+  private isPointerSelecting = false;
+  private prevSelectionRange: Range | null = null;
+  private isModernSelectionEngine: boolean | null = null;
+  private selectionNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private selectionRaf: number | null = null;
+
   private outlineDestMap = new Map<string, string | unknown[] | null>();
   private outlinePageIndex: ResolvedOutlineEntry[] = [];
 
@@ -140,7 +169,7 @@ export class PdfReaderEngine {
     }
   };
 
-  constructor(container: HTMLElement, options: ReaderEngineOptions = {}) {
+  constructor(container: HTMLElement, options: PdfReaderEngineOptions = {}) {
     this.container = container;
     this.options = options;
     this.currentSettings = options.initialSettings ?? null;
@@ -246,12 +275,16 @@ export class PdfReaderEngine {
         canvas,
         textLayerEl,
         aspectRatio: defaultAspect,
+        baseWidth: 0,
         renderedWidth: 0,
         renderedDpr: 0,
         renderTask: null,
+        textLayer: null,
         renderToken: 0,
       });
     }
+
+    this.attachSelectionHandlers(scrollEl);
 
     // Observe page slots entering/leaving the viewport neighborhood
     this.observer = new IntersectionObserver(
@@ -408,6 +441,40 @@ export class PdfReaderEngine {
     this.scrollEl.scrollTo({ top: this.scrollEl.scrollHeight, behavior: 'smooth' });
   }
 
+  async copySelection(mode: 'standard' | 'unwrap' = 'standard'): Promise<boolean> {
+    if (this.destroyed || !this.scrollEl) return false;
+    const selection = document.getSelection();
+    if (!isSelectionInsideContainer(selection, this.scrollEl) || !selection) {
+      return false;
+    }
+    const raw = selection.toString();
+    const formatted = mode === 'unwrap' ? unwrapPdfLineBreaks(raw) : normalizePdfText(raw);
+    if (!formatted) return false;
+
+    const ok = await writeTextToClipboard(formatted);
+    if (ok && !this.destroyed) {
+      this.options.onTextCopied?.(mode);
+    }
+    return ok;
+  }
+
+  hasActiveSelection(): boolean {
+    if (this.destroyed || !this.scrollEl) return false;
+    return isSelectionInsideContainer(document.getSelection(), this.scrollEl);
+  }
+
+  clearSelection(): boolean {
+    if (this.destroyed || !this.scrollEl) return false;
+    const selection = document.getSelection();
+    if (!isSelectionInsideContainer(selection, this.scrollEl) || !selection) {
+      return false;
+    }
+    selection.removeAllRanges();
+    this.resetAllTextLayerSelections();
+    this.options.onTextSelectionChange?.(null);
+    return true;
+  }
+
   applySettings(settings: ReaderSettings): void {
     this.currentSettings = settings;
     this.applyThemeVisuals();
@@ -421,13 +488,17 @@ export class PdfReaderEngine {
       return;
     }
     this.lastAppliedWidth = nextWidth;
+    this.options.onTextSelectionChange?.(null);
 
     const anchorPage = this.currentPage;
     const anchorY = this.computeCurrentPageYRatio(anchorPage);
 
     for (const slot of this.slots) {
       slot.el.style.width = `${nextWidth}px`;
-      slot.el.style.height = `${Math.round(nextWidth * slot.aspectRatio)}px`;
+      slot.el.style.height = `${Math.floor(nextWidth * slot.aspectRatio)}px`;
+      if (slot.baseWidth > 0) {
+        slot.el.style.setProperty('--scale-factor', String(nextWidth / slot.baseWidth));
+      }
     }
 
     this.scrollToPageImmediate(anchorPage, anchorY);
@@ -452,6 +523,9 @@ export class PdfReaderEngine {
   async closeBook(): Promise<void> {
     await this.progressTracker.flush();
     this.progressTracker.reset();
+
+    this.detachSelectionHandlers();
+    this.options.onTextSelectionChange?.(null);
 
     if (this.scrollRaf !== null) {
       cancelAnimationFrame(this.scrollRaf);
@@ -481,13 +555,28 @@ export class PdfReaderEngine {
       } catch {
         // Ignore cancellation errors
       }
+      try {
+        slot.textLayer?.cancel();
+      } catch {
+        // Ignore cancellation errors
+      }
+      slot.renderTask = null;
+      slot.textLayer = null;
       slot.canvas.width = 0;
       slot.canvas.height = 0;
+      slot.textLayerEl.replaceChildren();
     }
     this.slots = [];
     this.visiblePages.clear();
+    this.activeTextLayers.clear();
     this.outlineDestMap.clear();
     this.outlinePageIndex = [];
+
+    try {
+      this.pdfjs?.TextLayer.cleanup();
+    } catch {
+      // Ignore cleanup errors
+    }
 
     if (this.pdfDoc) {
       try {
@@ -575,6 +664,9 @@ export class PdfReaderEngine {
       const nearSectionEnd = this.computeNearBottom();
       this.options.onScrollStateChange?.({ scrolledDown, nearSectionEnd });
       this.emitCurrentLocation(true);
+      if (!this.isPointerSelecting && this.hasActiveSelection()) {
+        this.emitSelectionState();
+      }
     });
   };
 
@@ -687,6 +779,17 @@ export class PdfReaderEngine {
 
     const token = ++slot.renderToken;
 
+    // Cancel any in-flight text layer before starting a new render
+    if (slot.textLayer) {
+      try {
+        slot.textLayer.cancel();
+      } catch {
+        // Ignore
+      }
+      slot.textLayer = null;
+    }
+    this.activeTextLayers.delete(slot.textLayerEl);
+
     // Wait for any previous in-flight canvas render task to fully release the canvas
     if (slot.renderTask) {
       const prevTask = slot.renderTask;
@@ -707,15 +810,21 @@ export class PdfReaderEngine {
       const baseVp = page.getViewport({ scale: 1 });
       if (baseVp.width > 0 && baseVp.height > 0) {
         slot.aspectRatio = baseVp.height / baseVp.width;
+        slot.baseWidth = baseVp.width;
       }
 
       const cssScale = targetWidth / baseVp.width;
       const viewport = page.getViewport({ scale: cssScale });
-      const cssWidth = Math.round(viewport.width);
-      const cssHeight = Math.round(viewport.height);
+      const cssWidth = Math.max(1, Math.floor(viewport.width));
+      const cssHeight = Math.max(1, Math.floor(viewport.height));
 
       slot.el.style.width = `${cssWidth}px`;
       slot.el.style.height = `${cssHeight}px`;
+      // Synchronize pdf.js v6 CSS custom properties so TextLayer spans align pixel-for-pixel
+      slot.el.style.setProperty('--scale-factor', String(viewport.scale));
+      slot.el.style.setProperty('--user-unit', String(viewport.userUnit || 1));
+      slot.el.style.setProperty('--scale-round-x', '1px');
+      slot.el.style.setProperty('--scale-round-y', '1px');
 
       const canvas = slot.canvas;
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
@@ -739,20 +848,37 @@ export class PdfReaderEngine {
       slot.renderedDpr = dpr;
       slot.renderTask = null;
 
-      // Render selectable CJK/Latin text layer
+      // Render selectable CJK/Latin text layer using pdfjs v6 streaming API
       slot.textLayerEl.replaceChildren();
-      slot.textLayerEl.style.setProperty('--scale-factor', String(viewport.scale));
+      slot.textLayerEl.classList.remove('selecting');
+      slot.textLayerEl.removeAttribute('data-main-rotation');
       try {
-        const textContent = await page.getTextContent();
-        if (this.destroyed || slot.renderToken !== token) return;
         const textLayer = new this.pdfjs.TextLayer({
-          textContentSource: textContent,
+          textContentSource: page.streamTextContent({
+            includeMarkedContent: true,
+            disableNormalization: true,
+          }),
           container: slot.textLayerEl,
           viewport,
         });
+        slot.textLayer = textLayer;
         await textLayer.render();
-      } catch {
-        // Non-fatal: canvas remains completely crisp even if a page has no text layer
+        if (this.destroyed || slot.renderToken !== token) {
+          textLayer.cancel();
+          return;
+        }
+        const endOfContent = document.createElement('div');
+        endOfContent.className = 'endOfContent';
+        slot.textLayerEl.append(endOfContent);
+        this.activeTextLayers.set(slot.textLayerEl, endOfContent);
+      } catch (textErr) {
+        if (
+          textErr instanceof Error &&
+          (textErr.name === 'AbortException' || textErr.message.includes('cancelled'))
+        ) {
+          return;
+        }
+        // Non-fatal: canvas remains crisp even if a page has no extractable text layer
       }
     } catch (err) {
       if (
@@ -768,18 +894,30 @@ export class PdfReaderEngine {
   }
 
   private evictDistantPages(): void {
+    const selection = document.getSelection();
     for (const slot of this.slots) {
       if (
         slot.renderedWidth > 0 &&
         !this.visiblePages.has(slot.pageNumber) &&
         Math.abs(slot.pageNumber - this.currentPage) > EVICT_DISTANCE_PAGES
       ) {
+        // Never evict a page while the user holds an active text selection on it
+        if (isSelectionInsideContainer(selection, slot.textLayerEl)) {
+          continue;
+        }
         try {
           slot.renderTask?.cancel();
         } catch {
           // Ignore
         }
+        try {
+          slot.textLayer?.cancel();
+        } catch {
+          // Ignore
+        }
         slot.renderTask = null;
+        slot.textLayer = null;
+        this.activeTextLayers.delete(slot.textLayerEl);
         slot.canvas.width = 0;
         slot.canvas.height = 0;
         slot.textLayerEl.replaceChildren();
@@ -787,6 +925,290 @@ export class PdfReaderEngine {
         slot.renderedDpr = 0;
       }
     }
+  }
+
+  private attachSelectionHandlers(scrollEl: HTMLDivElement): void {
+    this.detachSelectionHandlers();
+    const ac = new AbortController();
+    this.selectionAc = ac;
+    const { signal } = ac;
+
+    scrollEl.addEventListener(
+      'pointerdown',
+      (event: PointerEvent) => {
+        if (event.button !== 0) return;
+        const target = event.target as HTMLElement | null;
+        const textLayerDiv = target?.closest<HTMLDivElement>('.pdf-text-layer') ?? null;
+        if (textLayerDiv && this.activeTextLayers.has(textLayerDiv)) {
+          textLayerDiv.classList.add('selecting');
+        }
+        this.isPointerSelecting = true;
+        this.options.onTextSelectionChange?.(null);
+      },
+      { signal },
+    );
+
+    document.addEventListener(
+      'pointerdown',
+      (event: PointerEvent) => {
+        if (event.button !== 0) return;
+        this.isPointerSelecting = true;
+      },
+      { signal },
+    );
+
+    document.addEventListener(
+      'pointerup',
+      () => {
+        const wasSelecting = this.isPointerSelecting;
+        this.isPointerSelecting = false;
+        this.resetAllTextLayerSelections();
+        if (wasSelecting) {
+          this.scheduleSelectionEmit(0);
+        }
+      },
+      { signal },
+    );
+
+    window.addEventListener(
+      'blur',
+      () => {
+        this.isPointerSelecting = false;
+        this.resetAllTextLayerSelections();
+      },
+      { signal },
+    );
+
+    document.addEventListener(
+      'keyup',
+      () => {
+        if (!this.isPointerSelecting) {
+          this.resetAllTextLayerSelections();
+          this.scheduleSelectionEmit(40);
+        }
+      },
+      { signal },
+    );
+
+    document.addEventListener(
+      'selectionchange',
+      () => {
+        this.handleSelectionChange();
+      },
+      { signal },
+    );
+
+    // Intercept native Ctrl+C / context-menu Copy across single or multiple PDF pages
+    document.addEventListener(
+      'copy',
+      (event: ClipboardEvent) => {
+        if (this.destroyed || !this.scrollEl) return;
+        const selection = document.getSelection();
+        if (!isSelectionInsideContainer(selection, this.scrollEl) || !selection) {
+          return;
+        }
+        const cleaned = normalizePdfText(selection.toString());
+        if (!cleaned) return;
+        if (event.clipboardData) {
+          event.clipboardData.setData('text/plain', cleaned);
+          event.preventDefault();
+          this.options.onTextCopied?.('standard');
+        }
+      },
+      { signal },
+    );
+  }
+
+  private detachSelectionHandlers(): void {
+    if (this.selectionNotifyTimer !== null) {
+      clearTimeout(this.selectionNotifyTimer);
+      this.selectionNotifyTimer = null;
+    }
+    if (this.selectionRaf !== null) {
+      cancelAnimationFrame(this.selectionRaf);
+      this.selectionRaf = null;
+    }
+    this.selectionAc?.abort();
+    this.selectionAc = null;
+    this.isPointerSelecting = false;
+    this.prevSelectionRange = null;
+  }
+
+  private resetTextLayerSelection(endDiv: HTMLDivElement, textLayerDiv: HTMLDivElement): void {
+    if (endDiv.parentNode !== textLayerDiv || textLayerDiv.lastChild !== endDiv) {
+      textLayerDiv.append(endDiv);
+    }
+    endDiv.style.width = '';
+    endDiv.style.height = '';
+    endDiv.style.userSelect = '';
+    textLayerDiv.classList.remove('selecting');
+  }
+
+  private resetAllTextLayerSelections(): void {
+    for (const [textLayerDiv, endDiv] of this.activeTextLayers) {
+      this.resetTextLayerSelection(endDiv, textLayerDiv);
+    }
+  }
+
+  private handleSelectionChange(): void {
+    if (this.destroyed || !this.scrollEl) return;
+    const selection = document.getSelection();
+    if (!selection || selection.rangeCount === 0) {
+      this.resetAllTextLayerSelections();
+      this.prevSelectionRange = null;
+      if (!this.isPointerSelecting) {
+        this.options.onTextSelectionChange?.(null);
+      }
+      return;
+    }
+
+    const intersected = new Set<HTMLDivElement>();
+    for (let i = 0; i < selection.rangeCount; i++) {
+      try {
+        const range = selection.getRangeAt(i);
+        if (range.collapsed && !this.isPointerSelecting) continue;
+        for (const textLayerDiv of this.activeTextLayers.keys()) {
+          if (!intersected.has(textLayerDiv) && range.intersectsNode(textLayerDiv)) {
+            intersected.add(textLayerDiv);
+          }
+        }
+      } catch {
+        // Ignore detached ranges
+      }
+    }
+
+    for (const [textLayerDiv, endDiv] of this.activeTextLayers) {
+      if (intersected.has(textLayerDiv)) {
+        textLayerDiv.classList.add('selecting');
+      } else {
+        this.resetTextLayerSelection(endDiv, textLayerDiv);
+      }
+    }
+
+    if (!this.isPointerSelecting) {
+      this.scheduleSelectionEmit(90);
+    }
+
+    if (intersected.size === 0 || this.activeTextLayers.size === 0) {
+      return;
+    }
+
+    // Reposition endOfContent on Chromium < 148 to prevent drag jumps across blank lines
+    if (this.isModernSelectionEngine === null) {
+      const firstEnd = this.activeTextLayers.values().next().value;
+      const isFirefox = firstEnd
+        ? getComputedStyle(firstEnd).getPropertyValue('-moz-user-select') === 'none'
+        : false;
+      if (isFirefox) {
+        this.isModernSelectionEngine = true;
+      } else {
+        const match = /\bChrome\/(\d+)\b/.exec(navigator.userAgent);
+        this.isModernSelectionEngine = Boolean(match && Number.parseInt(match[1], 10) >= 148);
+      }
+    }
+    if (this.isModernSelectionEngine) {
+      return;
+    }
+
+    try {
+      const range = selection.getRangeAt(0);
+      let modifyStart = false;
+      if (this.prevSelectionRange) {
+        try {
+          modifyStart =
+            range.compareBoundaryPoints(Range.END_TO_END, this.prevSelectionRange) === 0 ||
+            range.compareBoundaryPoints(Range.START_TO_END, this.prevSelectionRange) === 0;
+        } catch {
+          this.prevSelectionRange = null;
+        }
+      }
+
+      let anchor: Node | null = modifyStart ? range.startContainer : range.endContainer;
+      if (anchor && anchor.nodeType === Node.TEXT_NODE) {
+        anchor = anchor.parentNode;
+      }
+      if (anchor instanceof HTMLElement && anchor.classList.contains('highlight')) {
+        anchor = anchor.parentNode;
+      }
+      if (anchor && !modifyStart && range.endOffset === 0) {
+        let guard = 0;
+        while (anchor && guard++ < 64) {
+          while (anchor && !anchor.previousSibling) {
+            anchor = anchor.parentNode;
+          }
+          anchor = anchor?.previousSibling ?? null;
+          if (!anchor || anchor.childNodes.length > 0) break;
+        }
+      }
+
+      const anchorEl = anchor instanceof Element ? anchor : anchor?.parentElement ?? null;
+      const parentTextLayer = anchorEl?.closest<HTMLDivElement>('.pdf-text-layer') ?? null;
+      const endDiv = parentTextLayer ? this.activeTextLayers.get(parentTextLayer) : undefined;
+      if (
+        endDiv &&
+        parentTextLayer &&
+        anchor &&
+        anchor !== endDiv &&
+        anchor.parentNode &&
+        parentTextLayer.contains(anchor)
+      ) {
+        endDiv.style.width = parentTextLayer.style.width;
+        endDiv.style.height = parentTextLayer.style.height;
+        endDiv.style.userSelect = 'text';
+        anchor.parentNode.insertBefore(endDiv, modifyStart ? anchor : anchor.nextSibling);
+      }
+      this.prevSelectionRange = range.cloneRange();
+    } catch {
+      // Defensive guard: never allow selection stabilization to throw during rapid DOM changes
+    }
+  }
+
+  private scheduleSelectionEmit(delayMs: number): void {
+    if (this.selectionNotifyTimer !== null) {
+      clearTimeout(this.selectionNotifyTimer);
+      this.selectionNotifyTimer = null;
+    }
+    if (this.selectionRaf !== null) {
+      cancelAnimationFrame(this.selectionRaf);
+      this.selectionRaf = null;
+    }
+    if (delayMs <= 0) {
+      this.selectionRaf = requestAnimationFrame(() => {
+        this.selectionRaf = null;
+        this.emitSelectionState();
+      });
+    } else {
+      this.selectionNotifyTimer = setTimeout(() => {
+        this.selectionNotifyTimer = null;
+        this.emitSelectionState();
+      }, delayMs);
+    }
+  }
+
+  private emitSelectionState(): void {
+    if (this.destroyed || !this.scrollEl || this.isPointerSelecting) {
+      return;
+    }
+    const selection = document.getSelection();
+    if (!isSelectionInsideContainer(selection, this.scrollEl) || !selection) {
+      this.options.onTextSelectionChange?.(null);
+      return;
+    }
+    const cleaned = normalizePdfText(selection.toString());
+    if (!cleaned.trim()) {
+      this.options.onTextSelectionChange?.(null);
+      return;
+    }
+    const rect = getSelectionBoundingRect(selection, this.scrollEl);
+    if (!rect) {
+      this.options.onTextSelectionChange?.(null);
+      return;
+    }
+    this.options.onTextSelectionChange?.({
+      text: cleaned,
+      hasLineBreaks: cleaned.includes('\n'),
+      rect,
+    });
   }
 
   private async buildOutlineToc(pdfDoc: PDFDocumentProxy): Promise<TocItem[]> {

@@ -1,7 +1,9 @@
 import { useEffect } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { AnimatePresence, m } from 'motion/react';
 import { FolderPlus, Trash2, X } from 'lucide-react';
 import type { WatchedFolder } from '../../types/library';
+import { SPRING_SMOOTH, TWEEN_EXIT, TWEEN_FADE } from '../../styles/motion';
 import styles from './FolderManagerModal.module.css';
 
 interface FolderManagerModalProps {
@@ -42,8 +44,6 @@ export function FolderManagerModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
-  if (!open) return null;
-
   const handlePickFolder = async () => {
     const selected = await openDialog({
       directory: true,
@@ -56,77 +56,90 @@ export function FolderManagerModal({
   };
 
   return (
-    <div
-      className={styles.backdrop}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="folder-modal-title"
-    >
-      <div className={styles.modal}>
-        <header className={styles.header}>
-          <h2 id="folder-modal-title" className={styles.title}>
-            Watched Library Folders
-          </h2>
-          <button
-            type="button"
-            className={styles.closeBtn}
-            onClick={onClose}
-            aria-label="Close"
+    <AnimatePresence>
+      {open && (
+        <m.div
+          className={styles.backdrop}
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1, transition: TWEEN_FADE }}
+          exit={{ opacity: 0, transition: TWEEN_EXIT }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onClose();
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="folder-modal-title"
+        >
+          <m.div
+            className={styles.modal}
+            initial={{ opacity: 0, scale: 0.95, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0, transition: SPRING_SMOOTH }}
+            exit={{ opacity: 0, scale: 0.96, y: 6, transition: TWEEN_EXIT }}
           >
-            <X size={16} />
-          </button>
-        </header>
+            <header className={styles.header}>
+              <h2 id="folder-modal-title" className={styles.title}>
+                Watched Library Folders
+              </h2>
+              <button
+                type="button"
+                className={styles.closeBtn}
+                onClick={onClose}
+                aria-label="Close"
+              >
+                <X size={16} />
+              </button>
+            </header>
 
-        <div className={styles.body}>
-          <p className={styles.description}>
-            Folders listed here are scanned recursively for <code>.epub</code> and <code>.pdf</code>{' '}
-            files. Books are indexed in place without copying or modifying original files.
-          </p>
+            <div className={styles.body}>
+              <p className={styles.description}>
+                Folders listed here are scanned recursively for <code>.epub</code> and{' '}
+                <code>.pdf</code> files. Books are indexed in place without copying or modifying
+                original files.
+              </p>
 
-          {folders.length === 0 ? (
-            <div className={styles.empty}>No library folders configured yet.</div>
-          ) : (
-            <ul className={styles.folderList}>
-              {folders.map((folder) => (
-                <li key={folder.id} className={styles.folderItem}>
-                  <div className={styles.folderInfo}>
-                    <span className={styles.folderPath} title={folder.path}>
-                      {folder.path}
-                    </span>
-                    <span className={styles.folderMeta}>
-                      {formatTimestamp(folder.lastScannedAt)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className={styles.removeBtn}
-                    onClick={() => void onRemoveFolder(folder.id)}
-                  >
-                    <Trash2 size={13} /> Remove
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
+              {folders.length === 0 ? (
+                <div className={styles.empty}>No library folders configured yet.</div>
+              ) : (
+                <ul className={styles.folderList}>
+                  {folders.map((folder) => (
+                    <li key={folder.id} className={styles.folderItem}>
+                      <div className={styles.folderInfo}>
+                        <span className={styles.folderPath} title={folder.path}>
+                          {folder.path}
+                        </span>
+                        <span className={styles.folderMeta}>
+                          {formatTimestamp(folder.lastScannedAt)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className={styles.removeBtn}
+                        onClick={() => void onRemoveFolder(folder.id)}
+                      >
+                        <Trash2 size={13} /> Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
 
-        <footer className={styles.footer}>
-          <p className={styles.footnote}>
-            Removing a folder keeps already-imported books and reading progress.
-          </p>
-          <button
-            type="button"
-            className={styles.addBtn}
-            disabled={scanning}
-            onClick={() => void handlePickFolder()}
-          >
-            <FolderPlus size={15} /> {scanning ? 'Scanning...' : 'Add Folder'}
-          </button>
-        </footer>
-      </div>
-    </div>
+            <footer className={styles.footer}>
+              <p className={styles.footnote}>
+                Removing a folder keeps already-imported books and reading progress.
+              </p>
+              <button
+                type="button"
+                className={styles.addBtn}
+                disabled={scanning}
+                onClick={() => void handlePickFolder()}
+              >
+                <FolderPlus size={15} /> {scanning ? 'Scanning...' : 'Add Folder'}
+              </button>
+            </footer>
+          </m.div>
+        </m.div>
+      )}
+    </AnimatePresence>
   );
 }

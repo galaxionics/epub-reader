@@ -1,10 +1,17 @@
 import { useEffect } from 'react';
+import { flushSync } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { domMax, LazyMotion, MotionConfig } from 'motion/react';
 import { ipc } from './types/ipc';
-import { parseCssColor, resolveThemePalette } from './engine/darkModeAdapter';
+import {
+  parseCssColor,
+  resolveOpticalTokens,
+  resolveThemePalette,
+} from './engine/darkModeAdapter';
 import { useSettingsStore } from './stores/useSettingsStore';
 import { useReaderStore } from './stores/useReaderStore';
 import { useLibraryStore } from './stores/useLibraryStore';
+import { runViewTransition } from './styles/motion';
 import { BookshelfPage } from './pages/BookshelfPage';
 import { ReaderPage } from './pages/ReaderPage';
 
@@ -28,10 +35,12 @@ export default function App() {
     void loadSettings();
   }, [loadSettings]);
 
-  // Keep host UI chrome palette, scrollbars, and native window titlebar synced with theme
+  // Keep host UI chrome palette, optical glass tokens, scrollbars, and native window theme synced
   useEffect(() => {
     const palette = resolveThemePalette(settings);
+    const optical = resolveOpticalTokens(palette);
     const root = document.documentElement;
+
     root.style.setProperty('--chrome-bg', palette.chromeBg);
     root.style.setProperty('--chrome-surface', palette.chromeSurface);
     root.style.setProperty('--chrome-border', palette.chromeBorder);
@@ -41,8 +50,22 @@ export default function App() {
     root.style.setProperty('color-scheme', palette.isDark ? 'dark' : 'light');
     root.style.setProperty(
       '--chrome-overlay',
-      palette.isDark ? 'rgba(0, 0, 0, 0.56)' : 'rgba(15, 18, 24, 0.34)',
+      palette.isDark ? 'rgba(0, 0, 0, 0.54)' : 'rgba(15, 18, 24, 0.28)',
     );
+
+    // Layer 2: Tinted Soft Glass optical variables
+    root.style.setProperty('--glass-bg', optical.glassBg);
+    root.style.setProperty('--glass-bg-strong', optical.glassBgStrong);
+    root.style.setProperty('--glass-bg-subtle', optical.glassBgSubtle);
+    root.style.setProperty('--glass-border', optical.glassBorder);
+    root.style.setProperty('--glass-rim-top', optical.glassRimTop);
+    root.style.setProperty('--glass-shadow-sm', optical.glassShadowSm);
+    root.style.setProperty('--glass-shadow-md', optical.glassShadowMd);
+    root.style.setProperty('--glass-shadow-lg', optical.glassShadowLg);
+    root.style.setProperty('--chrome-hover', optical.hoverSurface);
+    root.style.setProperty('--chrome-active', optical.activeSurface);
+    root.style.setProperty('--chrome-accent-soft', optical.accentSoft);
+    root.style.setProperty('--chrome-focus-ring', optical.accentRing);
 
     const mutedRgb = parseCssColor(palette.chromeFgMuted) ?? { r: 120, g: 126, b: 136, a: 1 };
     const thumbAlpha = palette.isDark ? 0.3 : 0.26;
@@ -65,16 +88,33 @@ export default function App() {
     }
   }, [settings]);
 
-  if (currentBook) {
-    return (
-      <ReaderPage
-        book={currentBook}
-        onExit={() => {
-          void loadLibrary();
-        }}
-      />
-    );
-  }
-
-  return <BookshelfPage onOpenBook={(book) => startOpeningBook(book)} />;
+  return (
+    <LazyMotion features={domMax} strict>
+      <MotionConfig reducedMotion="user">
+        {currentBook ? (
+          <ReaderPage
+            book={currentBook}
+            onExit={() => {
+              runViewTransition(() => {
+                flushSync(() => {
+                  useReaderStore.getState().closeBookSession();
+                });
+              });
+              void loadLibrary();
+            }}
+          />
+        ) : (
+          <BookshelfPage
+            onOpenBook={(book) => {
+              runViewTransition(() => {
+                flushSync(() => {
+                  startOpeningBook(book);
+                });
+              });
+            }}
+          />
+        )}
+      </MotionConfig>
+    </LazyMotion>
+  );
 }

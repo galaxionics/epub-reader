@@ -1,5 +1,9 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { computePdfPageWidth, encodePdfAnchor, parsePdfAnchor } from '../PdfReaderEngine';
+import { normalizePdfText, unwrapPdfLineBreaks } from '../pdfTextCopy';
+import { computeSelectionToolbarPosition } from '../../components/reader/PdfSelectionToolbar';
 
 describe('PdfReaderEngine anchor codec', () => {
   it('encodes and parses valid page and scroll offset anchors', () => {
@@ -74,5 +78,87 @@ describe('computePdfPageWidth (Fit Width + Scheme A zoom)', () => {
         viewportWidth: 360,
       }),
     ).toBe(320);
+  });
+});
+
+describe('PDF text copy normalization and line-break joining', () => {
+  it('normalizes PDF ligatures, NBSP, null bytes, soft hyphens, and line endings', () => {
+    const raw = 'ef\ufb01cient\u00a0work\ufb02ow\x00\u00ad  \r\n\tindented\x07line\r\n\r\n\r\nnext';
+    expect(normalizePdfText(raw)).toBe('efficient workflow\n\tindentedline\n\nnext');
+  });
+
+  it('joins wrapped Chinese and mixed CJK/English PDF paragraphs cleanly without stray spaces', () => {
+    const raw =
+      '与此同时，这一领域的知识体系也发生了显著变化。一方面，深度学习在模\n' +
+      '型结构、训练方法和应用范式上不断突破，注意力机制、Transformer、预训练模\n' +
+      '型、扩散模型、大语言模型等技术快速发展。';
+    expect(unwrapPdfLineBreaks(raw)).toBe(
+      '与此同时，这一领域的知识体系也发生了显著变化。一方面，深度学习在模型结构、训练方法和应用范式上不断突破，注意力机制、Transformer、预训练模型、扩散模型、大语言模型等技术快速发展。',
+    );
+  });
+
+  it('joins wrapped English lines with spaces and merges hyphenated word breaks', () => {
+    const raw = 'Neural networks learn represen-\ntations through back-\npropagation across layers.';
+    expect(unwrapPdfLineBreaks(raw)).toBe(
+      'Neural networks learn representations through backpropagation across layers.',
+    );
+  });
+
+  it('preserves explicit paragraph breaks, list items, and indented code lines', () => {
+    const raw =
+      'Intro line one\nline two.\n\n1. First item\n2. Second item\n  const x = 1;';
+    expect(unwrapPdfLineBreaks(raw)).toBe(
+      'Intro line one line two.\n\n1. First item\n2. Second item\nconst x = 1;',
+    );
+  });
+});
+
+describe('computeSelectionToolbarPosition', () => {
+  it('positions centered above normal selections', () => {
+    const pos = computeSelectionToolbarPosition(
+      { left: 400, top: 300, right: 600, bottom: 330, width: 200, height: 30 },
+      1200,
+      800,
+      180,
+      36,
+    );
+    expect(pos).toEqual({ left: 410, top: 254, visible: true });
+  });
+
+  it('flips below the selection when near the top edge and clamps horizontally', () => {
+    const pos = computeSelectionToolbarPosition(
+      { left: 4, top: 20, right: 80, bottom: 48, width: 76, height: 28 },
+      1200,
+      800,
+      180,
+      36,
+    );
+    expect(pos).toEqual({ left: 12, top: 64, visible: true });
+  });
+
+  it('hides cleanly when selection scrolls outside the viewport', () => {
+    const offscreen = computeSelectionToolbarPosition(
+      { left: 200, top: -80, right: 500, bottom: -10, width: 300, height: 70 },
+      1200,
+      800,
+      180,
+      36,
+    );
+    expect(offscreen.visible).toBe(false);
+  });
+});
+
+describe('pdfReader.css pdfjs-dist v6 TextLayer contract', () => {
+  it('defines all required v6 scale, font-height, transform, rotation, and endOfContent rules', () => {
+    const css = readFileSync(resolve(__dirname, '../pdfReader.css'), 'utf8');
+    expect(css).toContain('--total-scale-factor');
+    expect(css).toContain('--text-scale-factor');
+    expect(css).toContain('--min-font-size-inv');
+    expect(css).toContain('font-size: calc(var(--text-scale-factor) * var(--font-height))');
+    expect(css).toContain('scaleX(var(--scale-x))');
+    expect(css).toContain('display: contents');
+    expect(css).toContain("[data-main-rotation='90']");
+    expect(css).toContain('.pdf-text-layer.selecting .endOfContent');
+    expect(css).toContain('br::selection');
   });
 });

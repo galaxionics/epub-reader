@@ -91,6 +91,21 @@ export default defineConfig({
   plugins: [react(), stubFoliatePdfPlugin(), pdfjsAssetsPlugin()],
   clearScreen: false,
   envPrefix: ['VITE_', 'TAURI_ENV_*'],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/motion') || id.includes('node_modules/framer-motion')) {
+            return 'motion-vendor';
+          }
+          if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
+            return 'react-vendor';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

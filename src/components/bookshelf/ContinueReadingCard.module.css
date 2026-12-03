@@ -1,0 +1,192 @@
+.hero {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 16px 20px;
+  margin-bottom: 28px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--glass-border);
+  background: var(--chrome-surface);
+  box-shadow: var(--glass-shadow-sm);
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 220ms var(--ease-spring), box-shadow 220ms var(--ease-out),
+    border-color 180ms ease;
+}
+
+.hero:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--glass-shadow-md);
+}
+
+.hero:active {
+  transform: scale(0.994);
+}
+
+.ambientGlow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.11;
+}
+
+.coverWrap {
+  position: relative;
+  z-index: 1;
+  width: 78px;
+  height: 114px;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2), 0 1px 3px rgba(0, 0, 0, 0.14);
+  background: var(--chrome-bg);
+}
+
+.coverWrap::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.22) 0%,
+    rgba(255, 255, 255, 0.18) 3%,
+    rgba(0, 0, 0, 0.05) 7%,
+    transparent 14%
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+
+.coverImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.info {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.kickerRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kicker {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--chrome-accent);
+}
+
+.formatPill {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--chrome-hover);
+  color: var(--chrome-fg-muted);
+}
+
+.title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.018em;
+  line-height: 1.28;
+  color: var(--chrome-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.author {
+  margin: 0;
+  font-size: 13px;
+  color: var(--chrome-fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progressRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  max-width: 320px;
+}
+
+.progressTrack {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--chrome-hover);
+  overflow: hidden;
+}
+
+.progressFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--chrome-accent);
+  transition: width 320ms var(--ease-out);
+}
+
+.progressPct {
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--chrome-fg-muted);
+}
+
+.ctaBtn {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 999px;
+  background: var(--chrome-accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  box-shadow: 0 4px 14px color-mix(in oklch, var(--chrome-accent) 34%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  transition: filter 150ms ease, transform 140ms var(--ease-spring);
+}
+
+.ctaBtn:hover {
+  filter: brightness(1.06);
+}
+
+.ctaBtn:active {
+  transform: scale(0.96);
+}
+
+@media (max-width: 680px) {
+  .hero {
+    padding: 14px;
+    gap: 14px;
+  }
+
+  .ctaLabel {
+    display: none;
+  }
+}

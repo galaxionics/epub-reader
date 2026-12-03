@@ -5,6 +5,7 @@
   overflow: hidden;
   background: var(--reader-bg);
   color: var(--chrome-fg);
+  transition: background-color 220ms var(--ease-out);
 }
 
 .viewport {
@@ -17,13 +18,13 @@
   scrollbar-color: var(--chrome-scrollbar-thumb, rgba(120, 126, 136, 0.28)) transparent;
 }
 
-/* Soft 24px top edge fade so scrolled text dissolves gently instead of colliding with window chrome */
+/* Soft 26px top edge fade so scrolled text dissolves gently at the borderless top edge */
 .topFadeMask {
   position: fixed;
   top: 0;
   left: 0;
   right: 10px;
-  height: 24px;
+  height: 26px;
   z-index: 12;
   pointer-events: none;
   background: linear-gradient(
@@ -33,11 +34,44 @@
   );
 }
 
+/* 2px auto-dimming reading progress hairline along the top edge (GPU scaleX only) */
+.progressHairlineTrack {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 15;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 420ms var(--ease-out);
+}
+
+.progressHairlineIdle {
+  opacity: 0.16;
+}
+
+.progressHairlineActive {
+  opacity: 0.62;
+}
+
+.progressHairlineFill {
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    color-mix(in oklch, var(--chrome-accent) 70%, transparent) 0%,
+    var(--chrome-accent) 100%
+  );
+  transition: transform 220ms var(--ease-out);
+}
+
 /* Low-distraction bottom-right reading progress micro-badge */
 .progressMicroBadge {
   position: fixed;
   right: 20px;
-  bottom: 10px;
+  bottom: 12px;
   z-index: 14;
   max-width: min(320px, 55vw);
   font-size: 11px;
@@ -51,16 +85,16 @@
   pointer-events: none;
   user-select: none;
   opacity: 0;
-  transition: opacity 180ms ease;
+  transition: opacity 200ms ease;
 }
 
 .progressMicroBadgeVisible {
-  opacity: 0.42;
+  opacity: 0.44;
 }
 
 .popoverBackdrop {
   position: fixed;
-  top: var(--topbar-height);
+  top: 60px;
   left: 0;
   right: 0;
   bottom: 0;
@@ -79,20 +113,71 @@
   background: var(--reader-bg);
 }
 
-.loadingText {
-  font-size: 14px;
+.loadingCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  max-width: 340px;
+  text-align: center;
+}
+
+.loadingBookEmblem {
+  position: relative;
+  width: 48px;
+  height: 64px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border);
+  background: var(--chrome-surface);
+  box-shadow: var(--glass-shadow-md);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--chrome-accent);
+  animation: bookBreathe 1.8s ease-in-out infinite;
+}
+
+@keyframes bookBreathe {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+    opacity: 0.85;
+  }
+  50% {
+    transform: translateY(-3px) scale(1.03);
+    opacity: 1;
+  }
+}
+
+.loadingTitle {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--chrome-fg);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.loadingSub {
+  margin: -8px 0 0;
+  font-size: 12px;
   color: var(--chrome-fg-muted);
 }
 
 .errorCard {
   max-width: 440px;
   width: 100%;
-  padding: 24px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--chrome-border);
-  background: var(--chrome-surface);
+  padding: 26px 24px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   color: var(--chrome-fg);
-  box-shadow: var(--chrome-shadow-md);
+  box-shadow: var(--glass-shadow-lg);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -102,13 +187,14 @@
 .errorTitle {
   margin: 0;
   font-size: 16px;
-  font-weight: 600;
+  font-weight: 650;
+  letter-spacing: -0.015em;
 }
 
 .errorMessage {
   margin: 0;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.55;
   color: var(--chrome-fg-muted);
   word-break: break-word;
 }
@@ -124,18 +210,34 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--chrome-border);
-  background: var(--chrome-bg);
+  padding: 8px 15px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--chrome-hover);
   color: var(--chrome-fg);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 550;
   cursor: pointer;
+  transition: background-color 140ms ease, transform 120ms var(--ease-spring);
+}
+
+.btn:hover {
+  background: var(--chrome-active);
+}
+
+.btn:active {
+  transform: scale(0.96);
 }
 
 .btnPrimary {
   background: var(--chrome-accent);
-  border-color: var(--chrome-accent);
+  border-color: transparent;
   color: #fff;
+  box-shadow: 0 4px 12px color-mix(in oklch, var(--chrome-accent) 30%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.btnPrimary:hover {
+  background: var(--chrome-accent);
+  filter: brightness(1.06);
 }
