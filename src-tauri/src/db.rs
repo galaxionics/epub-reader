@@ -61,6 +61,7 @@ pub struct BookRecord {
 #[derive(Debug, Clone)]
 pub struct StoredBook {
     pub record: BookRecord,
+    pub source_path: Option<String>,
     pub file_size: i64,
     pub file_mtime: i64,
 }
@@ -158,6 +159,7 @@ pub struct NewBookInput {
     pub id: String,
     pub format: String,
     pub file_path: String,
+    pub source_path: Option<String>,
     pub file_size: i64,
     pub file_mtime: i64,
     pub title: String,
@@ -206,6 +208,7 @@ impl Database {
                 id              TEXT PRIMARY KEY,
                 format          TEXT NOT NULL DEFAULT 'epub',
                 file_path       TEXT NOT NULL UNIQUE,
+                source_path     TEXT,
                 file_size       INTEGER NOT NULL DEFAULT 0,
                 file_mtime      INTEGER NOT NULL DEFAULT 0,
                 title           TEXT NOT NULL,
@@ -280,6 +283,10 @@ impl Database {
                 "ALTER TABLE books ADD COLUMN format TEXT NOT NULL DEFAULT 'epub'",
                 [],
             )?;
+        }
+        if !book_cols.iter().any(|c| c == "source_path") {
+            self.conn
+                .execute("ALTER TABLE books ADD COLUMN source_path TEXT", [])?;
         }
 
         let settings_cols = self.table_columns("settings")?;
@@ -462,23 +469,24 @@ impl Database {
                 id: row.get(0)?,
                 format: row.get(1)?,
                 file_path: row.get(2)?,
-                title: row.get(5)?,
-                author: row.get(6)?,
-                cover_path: row.get(7)?,
-                status: row.get(8)?,
-                last_cfi: row.get(9)?,
-                progress: row.get(10)?,
-                added_at: row.get(11)?,
-                last_opened_at: row.get(12)?,
+                title: row.get(6)?,
+                author: row.get(7)?,
+                cover_path: row.get(8)?,
+                status: row.get(9)?,
+                last_cfi: row.get(10)?,
+                progress: row.get(11)?,
+                added_at: row.get(12)?,
+                last_opened_at: row.get(13)?,
             },
-            file_size: row.get(3)?,
-            file_mtime: row.get(4)?,
+            source_path: row.get(3)?,
+            file_size: row.get(4)?,
+            file_mtime: row.get(5)?,
         })
     }
 
     pub fn list_books(&self) -> AppResult<Vec<BookRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+            "SELECT id, format, file_path, source_path, file_size, file_mtime, title, author, cover_path,
                     status, last_cfi, progress, added_at, last_opened_at
              FROM books
              ORDER BY COALESCE(last_opened_at, 0) DESC, added_at DESC",
@@ -491,7 +499,7 @@ impl Database {
 
     pub fn list_stored_books(&self) -> AppResult<Vec<StoredBook>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+            "SELECT id, format, file_path, source_path, file_size, file_mtime, title, author, cover_path,
                     status, last_cfi, progress, added_at, last_opened_at
              FROM books",
         )?;
@@ -505,7 +513,7 @@ impl Database {
         let row = self
             .conn
             .query_row(
-                "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                "SELECT id, format, file_path, source_path, file_size, file_mtime, title, author, cover_path,
                         status, last_cfi, progress, added_at, last_opened_at
                  FROM books
                  WHERE id = ?1",
@@ -518,15 +526,15 @@ impl Database {
 
     pub fn find_book_by_path(&self, path: &str) -> AppResult<Option<StoredBook>> {
         let sql = if cfg!(windows) {
-            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+            "SELECT id, format, file_path, source_path, file_size, file_mtime, title, author, cover_path,
                     status, last_cfi, progress, added_at, last_opened_at
              FROM books
-             WHERE LOWER(file_path) = LOWER(?1)"
+             WHERE LOWER(file_path) = LOWER(?1) OR LOWER(COALESCE(source_path, '')) = LOWER(?1)"
         } else {
-            "SELECT id, format, file_path, file_size, file_mtime, title, author, cover_path,
+            "SELECT id, format, file_path, source_path, file_size, file_mtime, title, author, cover_path,
                     status, last_cfi, progress, added_at, last_opened_at
              FROM books
-             WHERE file_path = ?1"
+             WHERE file_path = ?1 OR source_path = ?1"
         };
         let row = self
             .conn
@@ -538,13 +546,14 @@ impl Database {
     pub fn insert_book(&self, input: &NewBookInput) -> AppResult<BookRecord> {
         self.conn.execute(
             "INSERT INTO books (
-                id, format, file_path, file_size, file_mtime, title, author, cover_path,
+                id, format, file_path, source_path, file_size, file_mtime, title, author, cover_path,
                 status, last_cfi, progress, added_at, last_opened_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'ok', NULL, 0.0, ?9, NULL)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ok', NULL, 0.0, ?10, NULL)",
             params![
                 input.id,
                 input.format,
                 input.file_path,
+                input.source_path,
                 input.file_size,
                 input.file_mtime,
                 input.title,
@@ -568,11 +577,13 @@ impl Database {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_book_metadata(
         &self,
         book_id: &str,
         format: &str,
         file_path: &str,
+        source_path: Option<&str>,
         file_size: i64,
         file_mtime: i64,
         title: &str,
@@ -584,16 +595,18 @@ impl Database {
             "UPDATE books
              SET format = ?1,
                  file_path = ?2,
-                 file_size = ?3,
-                 file_mtime = ?4,
-                 title = ?5,
-                 author = ?6,
-                 cover_path = ?7,
-                 status = ?8
-             WHERE id = ?9",
+                 source_path = COALESCE(?3, source_path),
+                 file_size = ?4,
+                 file_mtime = ?5,
+                 title = ?6,
+                 author = ?7,
+                 cover_path = ?8,
+                 status = ?9
+             WHERE id = ?10",
             params![
                 format,
                 file_path,
+                source_path,
                 file_size,
                 file_mtime,
                 title,
@@ -609,6 +622,26 @@ impl Database {
         self.get_book(book_id)?
             .map(|b| b.record)
             .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))
+    }
+
+    pub fn update_book_storage_path(
+        &self,
+        book_id: &str,
+        managed_file_path: &str,
+        source_path: Option<&str>,
+    ) -> AppResult<()> {
+        let affected = self.conn.execute(
+            "UPDATE books
+             SET file_path = ?1,
+                 source_path = COALESCE(?2, source_path),
+                 status = 'ok'
+             WHERE id = ?3",
+            params![managed_file_path, source_path, book_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        }
+        Ok(())
     }
 
     pub fn set_book_status(&self, book_id: &str, status: &str) -> AppResult<()> {
@@ -668,14 +701,14 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_book(&self, book_id: &str) -> AppResult<Option<String>> {
+    pub fn delete_book(&self, book_id: &str) -> AppResult<(Option<String>, String)> {
         let existing = self.get_book(book_id)?;
         let Some(book) = existing else {
             return Err(AppError::NotFound(format!("Book {book_id} not found")));
         };
         self.conn
             .execute("DELETE FROM books WHERE id = ?1", params![book_id])?;
-        Ok(book.record.cover_path)
+        Ok((book.record.cover_path, book.record.file_path))
     }
 
     pub fn count_books(&self) -> AppResult<usize> {
@@ -1341,6 +1374,7 @@ mod tests {
             id: "b1".into(),
             format: "epub".into(),
             file_path: "C:\\Books\\One.epub".into(),
+            source_path: None,
             file_size: 100,
             file_mtime: 1000,
             title: "Book One".into(),
@@ -1353,6 +1387,7 @@ mod tests {
             id: "b2".into(),
             format: "pdf".into(),
             file_path: "C:\\Books\\Two.pdf".into(),
+            source_path: None,
             file_size: 200,
             file_mtime: 2000,
             title: "Book Two".into(),

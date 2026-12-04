@@ -27,3 +27,11 @@ Thumbs.db
 *.njsproj
 *.sln
 *.sw?
+
+# Local secrets & runtime databases
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+SHA256SUMS.txt

@@ -23,14 +23,16 @@ use crate::scanner;
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
     pub covers_dir: PathBuf,
+    pub library_dir: PathBuf,
     pub ai_streams: Arc<AiStreamRegistry>,
 }
 
 impl AppState {
-    pub fn new(db: Database, covers_dir: PathBuf) -> Self {
+    pub fn new(db: Database, covers_dir: PathBuf, library_dir: PathBuf) -> Self {
         Self {
             db: Arc::new(Mutex::new(db)),
             covers_dir,
+            library_dir,
             ai_streams: Arc::new(AiStreamRegistry::default()),
         }
     }
@@ -247,9 +249,10 @@ pub async fn add_watched_folder(
 ) -> AppResult<WatchedFolder> {
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
+    let library_dir = state.library_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let guard = lock_db(&db)?;
-        scanner::add_watched_folder_and_scan(&guard, &path, &covers_dir)
+        scanner::add_watched_folder_and_scan(&guard, &path, &covers_dir, &library_dir)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -271,9 +274,10 @@ pub fn list_watched_folders(state: State<'_, AppState>) -> AppResult<Vec<Watched
 pub async fn scan_library(state: State<'_, AppState>) -> AppResult<ScanSummary> {
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
+    let library_dir = state.library_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let guard = lock_db(&db)?;
-        scanner::scan_library(&guard, &covers_dir)
+        scanner::scan_library(&guard, &covers_dir, &library_dir)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -286,9 +290,10 @@ pub async fn add_book_files(
 ) -> AppResult<Vec<BookRecord>> {
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
+    let library_dir = state.library_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let guard = lock_db(&db)?;
-        scanner::add_book_files(&guard, &paths, &covers_dir)
+        scanner::add_book_files(&guard, &paths, &covers_dir, &library_dir)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -297,7 +302,7 @@ pub async fn add_book_files(
 #[tauri::command]
 pub fn remove_book(state: State<'_, AppState>, book_id: String) -> AppResult<()> {
     let guard = lock_db(&state.db)?;
-    scanner::remove_book_and_cover(&guard, &book_id, &state.covers_dir)
+    scanner::remove_book_and_cover(&guard, &book_id, &state.covers_dir, &state.library_dir)
 }
 
 #[tauri::command]
@@ -308,9 +313,10 @@ pub async fn relocate_book(
 ) -> AppResult<BookRecord> {
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
+    let library_dir = state.library_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let guard = lock_db(&db)?;
-        scanner::relocate_book(&guard, &book_id, &new_path, &covers_dir)
+        scanner::relocate_book(&guard, &book_id, &new_path, &covers_dir, &library_dir)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -482,10 +488,11 @@ mod tests {
     fn read_epub_bytes_returns_exact_bytes_and_marks_missing_if_deleted() {
         let root = std::env::temp_dir().join(format!("epub_cmd_test_{}", Uuid::new_v4()));
         let covers = root.join("covers");
+        let library = root.join("library");
         let epub = root.join("Sample.epub");
 
         let opf = br#"<?xml version="1.0" encoding="UTF-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<package xmlns="http://www.idpf.org/opf" version="3.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>Systems Performance</dc:title>
     <dc:creator>Brendan Gregg</dc:creator>
@@ -506,20 +513,27 @@ mod tests {
 
         let book = {
             let guard = db.lock().unwrap();
-            scanner::add_book_files(&guard, &[epub.to_string_lossy().into_owned()], &covers)
-                .unwrap()
-                .remove(0)
+            scanner::add_book_files(
+                &guard,
+                &[epub.to_string_lossy().into_owned()],
+                &covers,
+                &library,
+            )
+            .unwrap()
+            .remove(0)
         };
         assert!(book.last_opened_at.is_none());
 
-        // Reading returns exact byte stream and updates last_opened_at
+        // Deleting the ORIGINAL file must NOT affect reading the managed copy!
+        std::fs::remove_file(&epub).unwrap();
         let actual_bytes = read_epub_bytes_core(&db, &book.id).unwrap();
         assert_eq!(actual_bytes, expected_bytes);
         let refreshed = db.lock().unwrap().get_book(&book.id).unwrap().unwrap().record;
         assert!(refreshed.last_opened_at.is_some());
+        assert_eq!(refreshed.status, "ok");
 
-        // Deleting the file on disk -> FILE_NOT_FOUND & status updated to 'missing'
-        std::fs::remove_file(&epub).unwrap();
+        // Deleting the managed library copy -> FILE_NOT_FOUND & status updated to 'missing'
+        std::fs::remove_file(&book.file_path).unwrap();
         let err = read_epub_bytes_core(&db, &book.id).unwrap_err();
         assert_eq!(err.code(), "FILE_NOT_FOUND");
         let missing = db.lock().unwrap().get_book(&book.id).unwrap().unwrap().record;
@@ -533,6 +547,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("epub_e2e_test_{}", Uuid::new_v4()));
         let folder_dir = root.join("books");
         let covers = root.join("covers");
+        let library = root.join("library");
         let epub = folder_dir.join("nested").join("Contract.epub");
 
         let opf = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -560,8 +575,13 @@ mod tests {
         // 1. add_watched_folder + immediate scan
         let folder = {
             let guard = db.lock().unwrap();
-            scanner::add_watched_folder_and_scan(&guard, &folder_dir.to_string_lossy(), &covers)
-                .unwrap()
+            scanner::add_watched_folder_and_scan(
+                &guard,
+                &folder_dir.to_string_lossy(),
+                &covers,
+                &library,
+            )
+            .unwrap()
         };
         let folder_json = serde_json::to_value(&folder).unwrap();
         assert!(folder_json.get("addedAt").is_some());
@@ -570,7 +590,7 @@ mod tests {
         // 2. scan_library
         let summary = {
             let guard = db.lock().unwrap();
-            scanner::scan_library(&guard, &covers).unwrap()
+            scanner::scan_library(&guard, &covers, &library).unwrap()
         };
         let summary_json = serde_json::to_value(&summary).unwrap();
         assert_eq!(summary_json["total"], 1);
@@ -621,6 +641,7 @@ mod tests {
     fn range_read_and_cover_cache_work_without_touching_original_file() {
         let root = std::env::temp_dir().join(format!("epub_range_cover_{}", Uuid::new_v4()));
         let covers = root.join("covers");
+        let library = root.join("library");
         std::fs::create_dir_all(&root).unwrap();
         let pdf_path = root.join("BigPaper.pdf");
         let payload = b"%PDF-1.7\n0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n%%EOF\n";
@@ -629,9 +650,14 @@ mod tests {
         let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
         let book = {
             let guard = db.lock().unwrap();
-            scanner::add_book_files(&guard, &[pdf_path.to_string_lossy().into_owned()], &covers)
-                .unwrap()
-                .remove(0)
+            scanner::add_book_files(
+                &guard,
+                &[pdf_path.to_string_lossy().into_owned()],
+                &covers,
+                &library,
+            )
+            .unwrap()
+            .remove(0)
         };
         assert_eq!(book.format, "pdf");
         assert!(book.cover_path.is_none());
@@ -673,11 +699,12 @@ mod tests {
             .expect("Set EPUB_SAMPLE_PATH to run real sample smoke test");
         let root = std::env::temp_dir().join(format!("epub_real_smoke_{}", Uuid::new_v4()));
         let covers = root.join("covers");
+        let library = root.join("library");
         let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
 
         let imported = {
             let guard = db.lock().unwrap();
-            scanner::add_book_files(&guard, &[sample_path.clone()], &covers).unwrap()
+            scanner::add_book_files(&guard, &[sample_path.clone()], &covers, &library).unwrap()
         };
         assert_eq!(imported.len(), 1);
         let book = &imported[0];

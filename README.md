@@ -1,8 +1,23 @@
 # Local EPUB & PDF Reader
 
-一款面向英文计算机技术书、小说、社科书与中文技术教材的轻量级本地高保真 Windows 桌面阅读器，基于 **Tauri v2 + React 19 + TypeScript + Rust** 构建。
+[![Release](https://img.shields.io/github/v/release/galaxionics/epub-reader?style=flat-square&color=2563eb)](https://github.com/galaxionics/epub-reader/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9?style=flat-square)](https://github.com/galaxionics/epub-reader/releases/latest)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-f59e0b?style=flat-square)](https://v2.tauri.app/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a?style=flat-square)](./LICENSE)
 
-> 最新版本：**v2.3.0** — 详见 [CHANGELOG.md](./CHANGELOG.md)
+一款面向英文计算机技术书、学术论文、小说、社科书与中文技术教材的轻量级本地高保真 Windows 桌面阅读器，基于 **Tauri v2 + React 19 + TypeScript + Rust** 构建。
+
+> 最新版本：**v2.3.1** — 前往 [GitHub Releases](https://github.com/galaxionics/epub-reader/releases/latest) 下载安装，或查看完整 [CHANGELOG.md](./CHANGELOG.md)
+
+## 下载与安装（Windows）
+
+前往 [GitHub Releases](https://github.com/galaxionics/epub-reader/releases/latest) 下载对应安装包：
+
+- **安装版（推荐）**：`EPUB.Reader_2.3.1_x64-setup.exe`（NSIS）或 `EPUB.Reader_2.3.1_x64_en-US.msi`（MSI）
+- **便携单文件版**：`epub-reader-2.3.1-windows-x64-portable.exe`（双击即用，无需安装）
+- **文件校验**：同版本附带 `SHA256SUMS.txt` 可核验完整性
+
+> 运行依赖系统内置 **Microsoft Edge WebView2 Runtime**（Windows 10/11 默认已安装）。导入后的电子书会逐字节原样复制存放在 `%APPDATA%\com.local.epub-reader\library\`，删除原路径文件不影响继续阅读。
 
 ## 核心特性
 
@@ -13,7 +28,14 @@
 - **AI 语境翻译与「AI 问书」（v2.3）**：EPUB 与 PDF 统一划词触发，自动提取书名、章节与前后上下文，流式输出精准中文语境释义/译文与多轮追问（类似微信读书 AI 问书，支持右下角浮卡与右侧伴读抽屉切换）；Rust 后端直连 **DeepSeek 官方 API（默认 `deepseek-flash` 并关闭冗余思考模式）**，内置 SQLite 本地译文缓存（重复查词 0 Token）、固定前缀最大化 DeepSeek 缓存命中、`/user/balance` 零消耗余额查询与本地费用估算面板，亦兼容任意 OpenAI-Compatible 与本地 Ollama 模型。
 - **桌面原生体验与快捷引导**：自动记忆并恢复主窗口尺寸、位置与最大化状态（多显示器越界安全保护）；内置 `?` / `Ctrl+/` 光学快捷键速查浮层。
 - **阅读器悬浮光学交互**：悬浮圆角目录侧栏支持实时章节过滤；外观面板配备弹簧主题色环、液态分段滑块与定制光学 Range Slider；支持顶部 `2px` 自动隐匿阅读进度发丝、底部悬浮章节胶囊与呼吸书徽加载态，并自动遵循系统 `prefers-reduced-motion` 无障碍降级。
-- **零复制无损导入与格式差异化宽度**：仅在本地 SQLite 中索引磁盘原路径与封面缓存，绝不拷贝或修改原 `.epub` / `.pdf` 文件；EPUB 默认居中黄金列宽（`720px`），PDF 默认自适应满屏宽度（`fit-width`），按格式独立记忆、互不干扰。
+- **独立受管拷贝存储与格式差异化宽度（v2.3.1）**：导入 `.epub` / `.pdf` 时自动将原文件逐字节原样复制至 `$APPDATA/library/` 独立存储（绝不修改原文件），导入后删除桌面/下载目录原文件完全不影响阅读，并自动将历史旧书后台无感迁移至受管目录；移除书籍时仅清理受管副本与封面缓存，绝不触碰原文件；EPUB 默认居中黄金列宽（`720px`），PDF 默认自适应满屏宽度（`fit-width`），按格式独立记忆、互不干扰。
+
+## AI 语境翻译与「AI 问书」配置
+
+1. 打开阅读器后，点击书架页或阅读顶栏右上角的 **`✨`（AI Settings）** 图标；
+2. 默认已内置 **DeepSeek Flash** 官方预设（`Base URL: https://api.deepseek.com`，`Model: deepseek-flash`，自动关闭思考模式确保低延迟与极低费用），粘贴你自己的 DeepSeek API Key（仅加密存储在本地 SQLite，绝不上传第三方）；
+3. 点击 **`Test & Check Balance (0 token)`** 即可通过 DeepSeek `/user/balance` 零消耗验证连通性与实时余额；
+4. 在 EPUB 或 PDF 阅读页划选任意单词或句子，点击 **`Translate`**（`Alt+T`）或 **`Ask AI`**（`Alt+A`）即可流式查看语境翻译并继续多轮追问；亦支持切换至任意 OpenAI-Compatible 接口或本地 **Ollama** 模型。
 
 ## 快捷键
 
@@ -114,3 +136,11 @@ pnpm tauri build
 - [`docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md`](./docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md) — v2.1 PDF 精读流畅闭环与视觉质感增强实施计划
 - [`docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md`](./docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md) — v2.2 EPUB/PDF 体验齐平、大 PDF 分片流式读取与窗口状态规格说明
 - [`docs/10-V2.3-AI-CONTEXT-TRANSLATION-SPEC.md`](./docs/10-V2.3-AI-CONTEXT-TRANSLATION-SPEC.md) — v2.3 AI 语境翻译与「AI 问书」（DeepSeek Flash）规格说明
+
+## 开源许可与致谢
+
+本项目基于 [MIT License](./LICENSE) 开源。核心渲染与生态致谢：
+
+- [`foliate-js`](https://github.com/johnfactotum/foliate-js)（MIT）— EPUB 高保真流式渲染与搜索内核
+- [`pdf.js` (`pdfjs-dist`)](https://github.com/mozilla/pdf.js)（Apache-2.0）— PDF Canvas 渲染、文字层与分片流式加载内核
+- [`Tauri v2`](https://v2.tauri.app/) · [`Motion`](https://motion.dev/) · [`Lucide Icons`](https://lucide.dev/)

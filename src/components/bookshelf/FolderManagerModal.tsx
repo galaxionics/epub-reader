@@ -93,8 +93,8 @@ export function FolderManagerModal({
             <div className={styles.body}>
               <p className={styles.description}>
                 Folders listed here are scanned recursively for <code>.epub</code> and{' '}
-                <code>.pdf</code> files. Books are indexed in place without copying or modifying
-                original files.
+                <code>.pdf</code> files. Books are copied into local library storage without modifying
+                original files, so you can delete originals anytime.
               </p>
 
               {folders.length === 0 ? (

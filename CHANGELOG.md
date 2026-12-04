@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [v2.3.1] - 2026-12-04
+
+### Changed
+- **独立受管书库拷贝存储（删原文件不影响阅读）**：
+  - 导入单本 `.epub` / `.pdf`、拖放文件、扫描监听目录或重定位文件时，Rust 后端自动通过临时文件 + 原子重命名将原书**逐字节原样复制**至应用持久数据目录 `$APPDATA/library/<book_id>.<ext>`，绝不改写原文件内容；导入完成后用户可放心删除桌面、下载目录等原路径下的文件，阅读、检索与刷新书库均不受影响。
+  - SQLite `books` 表新增向后兼容字段 `source_path` 用于来源路径去重（重复导入或刷新监听目录不会生成重复副本）。
+  - **旧书无感自动迁移**：应用启动时在后台自动将此前已导入且原路径仍存在的旧书迁移拷贝至受管书库目录（完整保留阅读进度、CFI 与封面）。
+  - **安全移除清理**：从书库移除书籍时，自动清理 `$APPDATA/library/` 内的受管副本与封面缓存（严格路径归属校验），绝不误删书库目录外的用户原始文件。
+
+### Verification
+- Rust 后端单元测试（`cargo test`）：24 passed（新增受管拷贝防删原文件、旧书自动迁移保进度、移除安全清理测试）
+- 前端单元测试（`pnpm test`）：72 passed，TypeScript 检查与 Windows 正式版编译打包（`pnpm tauri build`）全部零错误通过
+
+---
+
 ## [v2.3.0] - 2026-12-04
 
 ### Added
@@ -161,3 +176,10 @@ All notable changes to this project are documented in this file.
 ### Added
 - 初始版本：基于 Tauri v2 + React 19 + TypeScript + Rust + `foliate-js` 构建的本地高保真 EPUB 阅读器。
 - 实现零复制无损导入与本地 SQLite 书库索引、技术书 `<pre>` / `<table>` 防溢出保护、等比字号缩放（`75%–200%`）、4 套预设主题与 WCAG 2.1 温和深色适配、沉浸式极简 UI 以及 EPUB CFI 断点续读。
+
+[v2.3.1]: https://github.com/galaxionics/epub-reader/compare/v2.3.0...v2.3.1
+[v2.3.0]: https://github.com/galaxionics/epub-reader/compare/v2.2.0...v2.3.0
+[v2.2.0]: https://github.com/galaxionics/epub-reader/compare/v2.1.0...v2.2.0
+[v2.1.0]: https://github.com/galaxionics/epub-reader/compare/v2.0.0...v2.1.0
+[v2.0.0]: https://github.com/galaxionics/epub-reader/compare/v1.2.0...v2.0.0
+[v1.2.0]: https://github.com/galaxionics/epub-reader/releases/tag/v1.2.0

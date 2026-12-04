@@ -352,7 +352,8 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             <h2 className={styles.emptyTitle}>Your bookshelf is empty</h2>
             <p className={styles.emptyDesc}>
               Drop <code>.epub</code> or <code>.pdf</code> files anywhere in this window, pick
-              individual books, or link local folders. Original files are never copied or modified.
+              individual books, or link local folders. Books are copied verbatim into app library
+              storage so deleting original files will not affect reading.
             </p>
             <div className={styles.emptyActions}>
               <button
@@ -505,7 +506,7 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             >
               <Upload size={28} strokeWidth={1.6} />
               <p className={styles.dropTitle}>Drop EPUB or PDF files to add to library</p>
-              <p className={styles.dropSub}>Indexed in place — zero copy, non-destructive</p>
+              <p className={styles.dropSub}>Copied into private library storage — safe to delete originals</p>
             </m.div>
           </m.div>
         )}

@@ -168,7 +168,7 @@ export const BookCard = memo(function BookCard({
               ) : (
                 <div className={styles.menuConfirmWrap}>
                   <p className={styles.menuConfirmText}>
-                    Remove from library? Original file stays on disk.
+                    Remove from library? Deletes the app copy only; original file is untouched.
                   </p>
                   <div className={styles.menuConfirmActions}>
                     <button

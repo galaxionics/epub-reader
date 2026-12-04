@@ -34,7 +34,9 @@ pub fn run() {
 
             let db_path = app_data_dir.join("library.db");
             let covers_dir = app_cache_dir.join("covers");
+            let library_dir = app_data_dir.join("library");
             std::fs::create_dir_all(&covers_dir)?;
+            std::fs::create_dir_all(&library_dir)?;
 
             let database = match Database::open(&db_path) {
                 Ok(db) => db,
@@ -45,7 +47,18 @@ pub fn run() {
                 }
             };
 
-            app.manage(AppState::new(database, covers_dir));
+            let app_state = AppState::new(database, covers_dir, library_dir.clone());
+            let migrate_db = Arc::clone(&app_state.db);
+            app.manage(app_state);
+
+            // Quietly copy any previously-indexed legacy books into managed library storage in background
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Ok(guard) = migrate_db.lock() {
+                    if let Err(err) = scanner::migrate_unmanaged_books(&guard, &library_dir) {
+                        eprintln!("[epub-reader] Background library migration warning: {err}");
+                    }
+                }
+            });
 
             // Restore & persist main window geometry/maximized state cleanly
             let state_file = window_state_path(&app_data_dir);
