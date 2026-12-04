@@ -25,6 +25,8 @@ import type { ForwardedImageClick, ForwardedKeyEvent } from '../engine/eventBrid
 import { useReaderStore } from '../stores/useReaderStore';
 import { useSettingsStore } from '../stores/useSettingsStore';
 import { useLibraryStore } from '../stores/useLibraryStore';
+import { useAiStore } from '../stores/useAiStore';
+import type { AiActionMode } from '../engine/aiPrompts';
 import { TopBar } from '../components/reader/TopBar';
 import { TocDrawer } from '../components/reader/TocDrawer';
 import { AppearancePopover } from '../components/reader/AppearancePopover';
@@ -35,6 +37,7 @@ import { PdfPageJumpPopover } from '../components/reader/PdfPageJumpPopover';
 import { PdfSearchBar, type SearchBarMatchItem } from '../components/reader/PdfSearchBar';
 import { FootnotePopover } from '../components/reader/FootnotePopover';
 import { ShortcutsModal } from '../components/reader/ShortcutsModal';
+import { AiTranslatePopover } from '../components/reader/AiTranslatePopover';
 import { SPRING_SNAPPY } from '../styles/motion';
 import styles from './ReaderPage.module.css';
 
@@ -143,6 +146,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const pulseScrollHairlineRef = useRef<() => void>(() => {});
   const flashZoomHudRef = useRef<(nextScale: number) => void>(() => {});
   const flashJumpBackPillRef = useRef<(label: string) => void>(() => {});
+  const textSelectionRef = useRef<PdfTextSelection | null>(null);
+  const triggerAiForSelectionRef = useRef<(sel: PdfTextSelection, mode: AiActionMode) => void>(
+    () => {},
+  );
+  const lastAutoTranslatedKeyRef = useRef<string>('');
 
   lightboxImageRef.current = lightboxImage;
   pageJumpOpenRef.current = pageJumpOpen;
@@ -150,6 +158,25 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   footnotePreviewRef.current = footnotePreview;
   shortcutsOpenRef.current = shortcutsOpen;
   bookCoverPathRef.current = book.coverPath;
+  textSelectionRef.current = pdfSelection;
+
+  const triggerAiForSelection = useCallback(
+    (sel: PdfTextSelection, mode: AiActionMode) => {
+      const loc = useReaderStore.getState().location;
+      void useAiStore.getState().startSelectionAction(
+        {
+          bookId: book.id,
+          bookTitle: book.title,
+          chapterTitle: loc?.tocLabel ?? null,
+          selectedText: sel.text,
+          context: sel.context || sel.text,
+        },
+        mode,
+      );
+    },
+    [book.id, book.title],
+  );
+  triggerAiForSelectionRef.current = triggerAiForSelection;
 
   const flashJumpBackPill = useCallback((label: string) => {
     setJumpBackLabel(label);
@@ -220,6 +247,10 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     const engine = engineRef.current;
     if (engine instanceof PdfReaderEngine) {
       void engine.copySelection(mode);
+    } else if (engine instanceof ReaderEngine) {
+      void engine.copySelection().then((ok) => {
+        if (ok) showPdfCopyFeedbackRef.current('standard');
+      });
     }
   }, []);
 
@@ -301,8 +332,13 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (shortcutsOpenRef.current) {
+        const aiState = useAiStore.getState();
+        if (aiState.settingsOpen) {
+          aiState.setSettingsOpen(false);
+        } else if (shortcutsOpenRef.current) {
           setShortcutsOpen(false);
+        } else if (aiState.panelOpen) {
+          aiState.closePanel();
         } else if (footnotePreviewRef.current) {
           setFootnotePreview(null);
         } else if (searchOpenRef.current) {
@@ -315,7 +351,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           store.setAppearanceOpen(false);
         } else if (store.tocOpen) {
           store.setTocOpen(false);
-        } else if (engine instanceof PdfReaderEngine && engine.clearSelection()) {
+        } else if (engine?.clearSelection()) {
           setPdfSelection(null);
         } else {
           void handleExit();
@@ -389,6 +425,16 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       }
 
       if (e.altKey) {
+        if ((e.key === 't' || e.key === 'T') && textSelectionRef.current) {
+          e.preventDefault();
+          triggerAiForSelectionRef.current(textSelectionRef.current, 'translate');
+          return;
+        }
+        if ((e.key === 'a' || e.key === 'A') && textSelectionRef.current) {
+          e.preventDefault();
+          triggerAiForSelectionRef.current(textSelectionRef.current, 'explain');
+          return;
+        }
         if (engine) {
           if (e.key === 'ArrowLeft') {
             e.preventDefault();
@@ -596,6 +642,17 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           setLightboxImage(img);
         }
       },
+      onTextSelectionChange: (sel) => {
+        if (cancelled) return;
+        setPdfSelection(sel);
+        if (sel && sel.text.length <= 1200 && useAiStore.getState().config.autoTranslate) {
+          const autoKey = `${sel.text}::${sel.context.slice(0, 80)}`;
+          if (lastAutoTranslatedKeyRef.current !== autoKey) {
+            lastAutoTranslatedKeyRef.current = autoKey;
+            triggerAiForSelectionRef.current(sel, 'translate');
+          }
+        }
+      },
       onSaveProgress: async (bookId, cfi, progress) => {
         if (isTauri) {
           await ipc.saveReadingProgress(bookId, cfi, progress);
@@ -638,8 +695,14 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     const pdfOptions: PdfReaderEngineOptions = {
       ...engineOptions,
       onTextSelectionChange: (sel) => {
-        if (!cancelled) {
-          setPdfSelection(sel);
+        if (cancelled) return;
+        setPdfSelection(sel);
+        if (sel && sel.text.length <= 1200 && useAiStore.getState().config.autoTranslate) {
+          const autoKey = `${sel.text}::${sel.context.slice(0, 80)}`;
+          if (lastAutoTranslatedKeyRef.current !== autoKey) {
+            lastAutoTranslatedKeyRef.current = autoKey;
+            triggerAiForSelectionRef.current(sel, 'translate');
+          }
         }
       },
       onTextCopied: (mode) => {
@@ -829,6 +892,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       setShortcutsOpen(false);
       setPdfPageLabels(null);
       setNavHistory({ canGoBack: false, canGoForward: false, backLabel: null });
+      lastAutoTranslatedKeyRef.current = '';
+      useAiStore.getState().closePanel();
       useSettingsStore.getState().restoreGlobalSettings();
       void engine.destroy();
     };
@@ -936,6 +1001,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           }
         }}
         onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
+        onOpenAiSettings={() => useAiStore.getState().setSettingsOpen(true)}
         onOpenPageJump={
           bookFormat === 'pdf' && nav.totalSections > 1
             ? () => {
@@ -1131,18 +1197,26 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
 
-      {bookFormat === 'pdf' &&
-        !loading &&
-        !readerError &&
-        !tocOpen &&
-        !appearanceOpen &&
-        !lightboxImage && (
-          <PdfSelectionToolbar
-            selection={pdfSelection}
-            copiedMode={pdfCopiedMode}
-            onCopy={handlePdfCopy}
-          />
-        )}
+      {!loading && !readerError && !tocOpen && !appearanceOpen && !lightboxImage && (
+        <PdfSelectionToolbar
+          selection={pdfSelection}
+          copiedMode={pdfCopiedMode}
+          showJoinLines={bookFormat === 'pdf'}
+          onCopy={handlePdfCopy}
+          onTranslate={() => {
+            if (pdfSelection) {
+              triggerAiForSelection(pdfSelection, 'translate');
+            }
+          }}
+          onAskAi={() => {
+            if (pdfSelection) {
+              triggerAiForSelection(pdfSelection, 'explain');
+            }
+          }}
+        />
+      )}
+
+      <AiTranslatePopover />
 
       <AnimatePresence>
         {loading && (

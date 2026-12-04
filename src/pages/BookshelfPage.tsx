@@ -9,11 +9,13 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Upload,
   X,
 } from 'lucide-react';
 import type { BookRecord } from '../types/library';
 import { useLibraryStore } from '../stores/useLibraryStore';
+import { useAiStore } from '../stores/useAiStore';
 import { SPRING_SMOOTH, SPRING_SNAPPY, TWEEN_EXIT, TWEEN_FADE } from '../styles/motion';
 import { WindowControls, startWindowDragIfEligible } from '../components/chrome/WindowControls';
 import { BookCard } from '../components/bookshelf/BookCard';
@@ -58,6 +60,7 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const setFolderModalOpen = useLibraryStore((s) => s.setFolderModalOpen);
   const clearError = useLibraryStore((s) => s.clearError);
   const clearScanSummary = useLibraryStore((s) => s.clearScanSummary);
+  const setAiSettingsOpen = useAiStore((s) => s.setSettingsOpen);
 
   const [draggingOver, setDraggingOver] = useState(false);
   const [scrolled, setScrolled] = useState(false);
@@ -326,6 +329,16 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             aria-label="Refresh library"
           >
             <RefreshCw size={14} className={scanning ? styles.spin : undefined} />
+          </button>
+
+          <button
+            type="button"
+            className={`${styles.toolbarBtn} ${styles.iconOnlyBtn}`}
+            onClick={() => setAiSettingsOpen(true)}
+            title="AI Translation Settings & DeepSeek Balance"
+            aria-label="AI Translation Settings"
+          >
+            <Sparkles size={14} />
           </button>
 
           <WindowControls />

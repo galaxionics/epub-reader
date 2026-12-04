@@ -1,3 +1,4 @@
+mod ai;
 mod commands;
 mod db;
 mod epub_meta;
@@ -97,6 +98,14 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::reset_settings,
+            commands::get_ai_config,
+            commands::update_ai_config,
+            commands::get_ai_usage,
+            commands::reset_ai_usage,
+            commands::clear_ai_cache,
+            commands::ai_check_balance,
+            commands::ai_stream_chat,
+            commands::ai_cancel_stream,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

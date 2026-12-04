@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [v2.3.0] - 2026-12-04
+
+### Added
+- **AI 语境翻译与「AI 问书」（DeepSeek Flash 官方协议深度适配）**：
+  - **Rust 后端流式代理与本地缓存（`src-tauri/src/ai.rs`、`db.rs`）**：基于 `reqwest` (`rustls-tls`) + SSE 流式推送事件 `ai-stream-event`，零 CORS/CSP 障碍，支持随时取消正在生成的请求；默认内置 DeepSeek 开放平台预设（`https://api.deepseek.com`、`deepseek-flash`），遵循官方文档默认传入 `"thinking": {"type": "disabled"}` 避免额外思维链 Token 消耗，同时开启 `stream_options.include_usage` 实时捕获 `prompt_cache_hit_tokens` 并按峰谷定价估算单次与累计费用。
+  - **0 Token 本地译文缓存与实时余额查询**：SQLite 新增 `ai_config`、`ai_cache`、`ai_usage_stats` 表；同书同语境选区重复查询直接命中本地缓存（0 Token 瞬出）；设置页内置 `Test & Check Balance` 调用 DeepSeek `/user/balance` 零消耗直查实时余额，并兼容自定义 OpenAI-Compatible 与本地 Ollama 接口。
+  - **EPUB & PDF 统一划词上下文提取（`src/engine/aiPrompts.ts`、`eventBridge.ts`、`PdfReaderEngine.ts`）**：划词自动抓取当前段落/页内前后约 300 字符上下文、书名与章节名；固定 System Prompt 前缀以最大化命中 DeepSeek 硬盘前缀缓存（¥0.02–0.04/1M），按「单词/术语」「短语」「长难句」自适应分流控长。
+  - **静谧光学 AI 浮卡与侧栏伴读（`AiTranslatePopover`、`AiSettingsModal`）**：EPUB 与 PDF 共享悬浮划词工具条（`Copy` · `Join Lines` · `Translate` (`Alt+T`) · `Ask AI` (`Alt+A`)）；支持 `Translate | Ask AI` 一键切换、流式输出、本地缓存/单次费用微标、一键固定为右侧伴读抽屉、多轮上下文追问、快捷追问胶囊与可选“划词自动翻译”开关。
+
+### Verification
+- 前端单元测试（`pnpm test`）：72 passed（7 test files，含 `v2.3-ai.test.ts` 词句分类、上下文窗口、缓存键、Prompt 前缀稳定与流式状态机测试）
+- Rust 后端单元测试（`cargo test`）：23 passed（含 DeepSeek `thinking: disabled` 负载、SSE 增量与缓存命中计费解析、错误码映射测试）
+- TypeScript 类型检查（`pnpm exec tsc --noEmit`）、Vite 生产构建（`pnpm build`）与 Windows 正式版主程序/安装包构建（`pnpm tauri build`）全部零错误通过
+
+---
+
 ## [v2.2.0] - 2026-12-04
 
 ### Added

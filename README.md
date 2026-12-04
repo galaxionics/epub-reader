@@ -2,7 +2,7 @@
 
 一款面向英文计算机技术书、小说、社科书与中文技术教材的轻量级本地高保真 Windows 桌面阅读器，基于 **Tauri v2 + React 19 + TypeScript + Rust** 构建。
 
-> 最新版本：**v2.2.0** — 详见 [CHANGELOG.md](./CHANGELOG.md)
+> 最新版本：**v2.3.0** — 详见 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 核心特性
 
@@ -10,6 +10,7 @@
 - **编辑级现代书架**：吸顶光学工具栏内置实时搜索（`/` 或 `Ctrl+F`）、`All / EPUB / PDF` 液态分段筛选与多维排序；新增紧凑 **Continue Reading** 氛围聚焦条、精装书脊立体质感卡片与悬浮光学操作菜单；启用 `content-visibility: auto`、`decoding="async"` 与 `React.memo` 保障大书库满帧滚动。
 - **高保真 EPUB 排版与进阶阅读体验（v2.2 齐平）**：基于 `foliate-js`，完整保留出版商 CSS、嵌入式 `@font-face`（含 IDPF / Adobe 字体反混淆）、字体层级与代码缩进；提供出版级默认基线行高（`1.65`）与温和段距（`0.45em`）、上标行盒保护，并对超宽 `<pre>` 代码块与 `<table>` 自动启用局部横向滚动及**代码块悬停一键复制**；独立插图受控于 `min(65vh, 580px)` 等比居中、`Sepia` / `Soft Gray` 无缝融纸与全屏灯箱；内置 **`Ctrl+F` 跨章全文搜索与高亮**、**`Alt+←/→` 跳转历史栈与回跳胶囊**以及**脚注/尾注就地浮层预览**。
 - **大 PDF 瞬开流式读取与精读闭环（v2.1–v2.2）**：基于 `pdfjs-dist` v6，超过 `4 MiB` 的 PDF 自动切换至 Rust 随机寻址 + `PDFDataRangeTransport` 按需分片加载并受控于 `12M` 像素显存预算，同时首次打开后自动在后台缓存**真实首页封面缩略图**；支持离线 CJK CMap、像素级文字层选区与智能去换行复制（`Ctrl+C` / `Ctrl+Shift+C`）、**`Ctrl+F` 跨行中英文搜索**、**内部链接点击跳转 + `Alt+←/→` 历史栈**、**`Ctrl+G` 物理/印刷页码直达**、**`Contents | Thumbnails` 纸感缩略图侧栏**、**零错位智能裁白边**、**`Ctrl+滚轮` 缩放**、**单书独立视图记忆**与深色 **Soft Paper / Midnight Ink** 双态切换。
+- **AI 语境翻译与「AI 问书」（v2.3）**：EPUB 与 PDF 统一划词触发，自动提取书名、章节与前后上下文，流式输出精准中文语境释义/译文与多轮追问（类似微信读书 AI 问书，支持右下角浮卡与右侧伴读抽屉切换）；Rust 后端直连 **DeepSeek 官方 API（默认 `deepseek-flash` 并关闭冗余思考模式）**，内置 SQLite 本地译文缓存（重复查词 0 Token）、固定前缀最大化 DeepSeek 缓存命中、`/user/balance` 零消耗余额查询与本地费用估算面板，亦兼容任意 OpenAI-Compatible 与本地 Ollama 模型。
 - **桌面原生体验与快捷引导**：自动记忆并恢复主窗口尺寸、位置与最大化状态（多显示器越界安全保护）；内置 `?` / `Ctrl+/` 光学快捷键速查浮层。
 - **阅读器悬浮光学交互**：悬浮圆角目录侧栏支持实时章节过滤；外观面板配备弹簧主题色环、液态分段滑块与定制光学 Range Slider；支持顶部 `2px` 自动隐匿阅读进度发丝、底部悬浮章节胶囊与呼吸书徽加载态，并自动遵循系统 `prefers-reduced-motion` 无障碍降级。
 - **零复制无损导入与格式差异化宽度**：仅在本地 SQLite 中索引磁盘原路径与封面缓存，绝不拷贝或修改原 `.epub` / `.pdf` 文件；EPUB 默认居中黄金列宽（`720px`），PDF 默认自适应满屏宽度（`fit-width`），按格式独立记忆、互不干扰。
@@ -25,6 +26,7 @@
 | `Ctrl + C` | PDF 阅读页：复制当前选中文本（自动规范化连字与控制符） |
 | `Ctrl + Shift + C` | PDF 阅读页：智能去换行复制（中英文自动衔接、英文连字符断词合并） |
 | `Ctrl + F` | 阅读页（EPUB / PDF）：打开书内全文搜索（`Enter` / `Shift+Enter` 切换命中项） |
+| `Alt + T` / `Alt + A` | 阅读页（EPUB / PDF）：对当前划选文本触发 AI 语境翻译 / AI 问书精讲 |
 | `Ctrl + G` | PDF 阅读页：打开快捷跳页胶囊（支持物理页码与印刷页码标签） |
 | `Alt + ←` / `Alt + →`（或鼠标侧键） | 阅读页（EPUB / PDF）：阅读位置跳转历史后退 / 前进 |
 | `?` 或 `Ctrl + /` | 阅读页：打开 / 关闭快捷键速查面板 |
@@ -87,14 +89,14 @@ pnpm tauri build
 ├── src/
 │   ├── components/
 │   │   ├── bookshelf/     # 书架卡片、Continue Reading 聚焦条、布面封面与文件夹弹窗
-│   │   ├── chrome/        # 无边框窗口控制与拖拽交互组件
-│   │   └── reader/        # 悬浮岛顶栏、可搜索目录/缩略图抽屉、搜索条、脚注浮层、快捷键面板与灯箱
-│   ├── engine/            # EPUB / PDF 引擎、RangeTransport 分片流、脚注/代码复制、裁白边与深色适配
+│   │   ├── chrome/        # 无边框窗口控制、拖拽交互与 AI 设置弹窗
+│   │   └── reader/        # 悬浮岛顶栏、目录/缩略图抽屉、搜索条、脚注浮层、AI 问书浮卡与灯箱
+│   ├── engine/            # EPUB / PDF 引擎、RangeTransport 分片流、AI Prompt、脚注/代码复制与深色适配
 │   ├── pages/             # 书架页与阅读页
-│   ├── stores/            # Zustand 状态管理（书库、阅读会话、单书/全局设置）
+│   ├── stores/            # Zustand 状态管理（书库、阅读会话、设置、AI 会话与用量）
 │   ├── styles/            # OKLCH 光学设计令牌、全局过渡样式与弹簧动效预设
 │   └── vendor/foliate-js/ # foliate-js 子模块
-├── src-tauri/             # Rust 后端（SQLite、书库扫描、分片读取、封面缓存、窗口状态与 IPC）
+├── src-tauri/             # Rust 后端（SQLite、书库扫描、分片读取、封面缓存、AI 流式代理与窗口状态）
 └── CHANGELOG.md           # 版本更新日志
 ```
 
@@ -111,3 +113,4 @@ pnpm tauri build
 - [`docs/07-V2.0-UI-MOTION-AND-PERFORMANCE-PRD.md`](./docs/07-V2.0-UI-MOTION-AND-PERFORMANCE-PRD.md) — v2.0 静谧光学界面、物理动效与高帧率前端架构需求说明书
 - [`docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md`](./docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md) — v2.1 PDF 精读流畅闭环与视觉质感增强实施计划
 - [`docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md`](./docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md) — v2.2 EPUB/PDF 体验齐平、大 PDF 分片流式读取与窗口状态规格说明
+- [`docs/10-V2.3-AI-CONTEXT-TRANSLATION-SPEC.md`](./docs/10-V2.3-AI-CONTEXT-TRANSLATION-SPEC.md) — v2.3 AI 语境翻译与「AI 问书」（DeepSeek Flash）规格说明

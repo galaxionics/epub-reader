@@ -1,3 +1,6 @@
+import { extractContextWindow } from './aiPrompts';
+import { CODE_COPY_BTN_CLASS } from './epubFeatures';
+
 export interface ForwardedKeyEvent {
   key: string;
   code: string;
@@ -23,10 +26,18 @@ export interface ForwardedImageClick {
   naturalHeight: number;
 }
 
+export interface ForwardedTextSelection {
+  text: string;
+  context: string;
+  hasLineBreaks: boolean;
+  rect: DOMRect;
+}
+
 export interface EventBridgeCallbacks {
   onKeyDown?: (event: ForwardedKeyEvent) => void;
   onMouseMove?: (pos: ForwardedPointerPosition) => void;
   onImageClick?: (image: ForwardedImageClick) => void;
+  onTextSelectionChange?: (selection: ForwardedTextSelection | null) => void;
 }
 
 export interface HostCoordContext {
@@ -200,15 +211,135 @@ export function translateIframePointerToHost(
   };
 }
 
+const BLOCK_CONTEXT_TAGS = new Set([
+  'P',
+  'LI',
+  'BLOCKQUOTE',
+  'DD',
+  'DT',
+  'TD',
+  'TH',
+  'FIGCAPTION',
+  'DIV',
+  'SECTION',
+  'ARTICLE',
+]);
+
+function readCleanBlockText(el: Element | null): string {
+  if (!el) return '';
+  const clone = el.cloneNode(true) as Element;
+  for (const btn of Array.from(clone.querySelectorAll(`.${CODE_COPY_BTN_CLASS}`))) {
+    btn.remove();
+  }
+  return (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function extractEpubSelectionContext(range: Range, selectedText: string): string {
+  let node: Node | null = range.commonAncestorContainer;
+  if (node.nodeType === 3) {
+    node = node.parentElement;
+  }
+  let blockEl = node instanceof Element ? node : null;
+  while (blockEl && !BLOCK_CONTEXT_TAGS.has(blockEl.tagName.toUpperCase())) {
+    if (!blockEl.parentElement || blockEl.parentElement.tagName.toUpperCase() === 'BODY') {
+      break;
+    }
+    blockEl = blockEl.parentElement;
+  }
+  if (!blockEl) return selectedText;
+
+  const parts: string[] = [];
+  const prevText = readCleanBlockText(blockEl.previousElementSibling);
+  const curText = readCleanBlockText(blockEl);
+  const nextText = readCleanBlockText(blockEl.nextElementSibling);
+  if (prevText) parts.push(prevText);
+  if (curText) parts.push(curText);
+  if (nextText) parts.push(nextText);
+
+  const combined = parts.join(' ');
+  return extractContextWindow(combined, selectedText, 280, 280);
+}
+
 /**
- * Attach keyboard and mousemove forwarding listeners to a loaded chapter iframe Document.
- * Returns a cleanup function to detach listeners.
+ * Attach keyboard, mousemove, figure-click, and text-selection forwarding listeners
+ * to a loaded chapter iframe Document. Returns a cleanup function to detach listeners.
  */
 export function attachIframeEventBridge(
   doc: Document,
   ctx: HostCoordContext,
   callbacks: EventBridgeCallbacks,
 ): () => void {
+  let isPointerDown = false;
+  let selectionTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const emitSelection = () => {
+    if (!callbacks.onTextSelectionChange || isPointerDown) return;
+    const sel = doc.defaultView?.getSelection?.();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      callbacks.onTextSelectionChange(null);
+      return;
+    }
+    const rawText = sel.toString();
+    const cleaned = rawText.replace(/\r\n?/g, '\n').trim();
+    if (!cleaned) {
+      callbacks.onTextSelectionChange(null);
+      return;
+    }
+
+    try {
+      const range = sel.getRangeAt(0);
+      const localRect = range.getBoundingClientRect();
+      if (!localRect || (localRect.width === 0 && localRect.height === 0)) {
+        callbacks.onTextSelectionChange(null);
+        return;
+      }
+      const tl = translateIframePointerToHost(doc, localRect.left, localRect.top, ctx);
+      const br = translateIframePointerToHost(doc, localRect.right, localRect.bottom, ctx);
+      const hostRect = new DOMRect(
+        tl.clientX,
+        tl.clientY,
+        Math.max(1, br.clientX - tl.clientX),
+        Math.max(1, br.clientY - tl.clientY),
+      );
+      const context = extractEpubSelectionContext(range, cleaned);
+      callbacks.onTextSelectionChange({
+        text: cleaned,
+        context,
+        hasLineBreaks: cleaned.includes('\n'),
+        rect: hostRect,
+      });
+    } catch {
+      callbacks.onTextSelectionChange(null);
+    }
+  };
+
+  const scheduleEmitSelection = (delayMs: number) => {
+    if (selectionTimer !== null) {
+      clearTimeout(selectionTimer);
+      selectionTimer = null;
+    }
+    selectionTimer = setTimeout(() => {
+      selectionTimer = null;
+      emitSelection();
+    }, delayMs);
+  };
+
+  const handleMouseDown = () => {
+    isPointerDown = true;
+    callbacks.onTextSelectionChange?.(null);
+  };
+
+  const handleMouseUp = () => {
+    isPointerDown = false;
+    scheduleEmitSelection(20);
+  };
+
+  const handleSelectionChange = () => {
+    if (!isPointerDown) {
+      scheduleEmitSelection(90);
+    }
+  };
+
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isEditableTarget(e.target)) return;
 
@@ -254,10 +385,20 @@ export function attachIframeEventBridge(
   doc.addEventListener('keydown', handleKeyDown);
   doc.addEventListener('mousemove', handleMouseMove, { passive: true });
   doc.addEventListener('click', handleClick);
+  doc.addEventListener('mousedown', handleMouseDown);
+  doc.addEventListener('mouseup', handleMouseUp);
+  doc.addEventListener('selectionchange', handleSelectionChange);
 
   return () => {
+    if (selectionTimer !== null) {
+      clearTimeout(selectionTimer);
+      selectionTimer = null;
+    }
     doc.removeEventListener('keydown', handleKeyDown);
     doc.removeEventListener('mousemove', handleMouseMove);
     doc.removeEventListener('click', handleClick);
+    doc.removeEventListener('mousedown', handleMouseDown);
+    doc.removeEventListener('mouseup', handleMouseUp);
+    doc.removeEventListener('selectionchange', handleSelectionChange);
   };
 }

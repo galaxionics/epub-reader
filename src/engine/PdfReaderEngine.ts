@@ -43,10 +43,12 @@ import {
   PDF_RANGE_CHUNK_SIZE,
   type PdfRangeReader,
 } from './pdfRangeTransport';
+import { extractContextWindow } from './aiPrompts';
 import './pdfReader.css';
 
 export interface PdfTextSelection {
   text: string;
+  context: string;
   hasLineBreaks: boolean;
   rect: DOMRect;
 }
@@ -66,7 +68,10 @@ export interface PdfSearchState {
 }
 
 export interface PdfReaderEngineOptions
-  extends Omit<ReaderEngineOptions, 'onHistoryChange' | 'onInternalJump' | 'onSearchStateChange'> {
+  extends Omit<
+    ReaderEngineOptions,
+    'onHistoryChange' | 'onInternalJump' | 'onSearchStateChange' | 'onTextSelectionChange'
+  > {
   onTextSelectionChange?: (selection: PdfTextSelection | null) => void;
   onTextCopied?: (mode: 'standard' | 'unwrap') => void;
   onHistoryChange?: (state: PdfHistoryState) => void;
@@ -1882,8 +1887,28 @@ export class PdfReaderEngine {
       this.options.onTextSelectionChange?.(null);
       return;
     }
+
+    // Extract clean surrounding context window from the containing PDF text layer
+    let context = cleaned;
+    try {
+      const range = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+      const anchorNode = range?.commonAncestorContainer ?? selection.anchorNode;
+      const anchorEl =
+        anchorNode instanceof Element ? anchorNode : anchorNode?.parentElement ?? null;
+      const textLayerEl = anchorEl?.closest<HTMLDivElement>('.pdf-text-layer') ?? null;
+      if (textLayerEl) {
+        const pageText = normalizePdfText(textLayerEl.textContent ?? '');
+        if (pageText) {
+          context = extractContextWindow(pageText, cleaned, 280, 280);
+        }
+      }
+    } catch {
+      // Fall back to selected text
+    }
+
     this.options.onTextSelectionChange?.({
       text: cleaned,
+      context,
       hasLineBreaks: cleaned.includes('\n'),
       rect,
     });

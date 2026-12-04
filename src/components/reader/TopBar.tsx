@@ -9,6 +9,7 @@ import {
   Minimize2,
   Search,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import type { WidthMode } from '../../types/reader';
 import { SPRING_SMOOTH, TWEEN_EXIT } from '../../styles/motion';
@@ -34,6 +35,7 @@ interface TopBarProps {
   onToggleToc: () => void;
   onToggleSearch?: () => void;
   onToggleShortcuts?: () => void;
+  onOpenAiSettings?: () => void;
   onOpenPageJump?: () => void;
   onToggleAppearance: () => void;
   onToggleWidthMode: () => void;
@@ -60,6 +62,7 @@ export function TopBar({
   onToggleToc,
   onToggleSearch,
   onToggleShortcuts,
+  onOpenAiSettings,
   onOpenPageJump,
   onToggleAppearance,
   onToggleWidthMode,
@@ -192,6 +195,17 @@ export function TopBar({
               <SlidersHorizontal size={15} />
               <span>Aa</span>
             </button>
+            {onOpenAiSettings && (
+              <button
+                type="button"
+                className={styles.iconBtn}
+                onClick={onOpenAiSettings}
+                title="AI Translation Settings & Balance"
+                aria-label="AI Translation Settings"
+              >
+                <Sparkles size={14} />
+              </button>
+            )}
             {onToggleShortcuts && (
               <button
                 type="button"

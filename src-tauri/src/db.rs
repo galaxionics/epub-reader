@@ -18,6 +18,9 @@ pub const DEFAULT_LINE_HEIGHT: f64 = 1.65;
 pub const DEFAULT_PARAGRAPH_SPACING_EM: f64 = 0.45;
 pub const DEFAULT_PDF_TRIM_MARGINS: bool = false;
 pub const DEFAULT_PDF_DARK_STYLE: &str = "soft";
+pub const DEFAULT_AI_BASE_URL: &str = "https://api.deepseek.com";
+pub const DEFAULT_AI_MODEL: &str = "deepseek-flash";
+pub const DEFAULT_AI_TARGET_LANG: &str = "zh-CN";
 
 pub const MIN_FONT_SCALE: i64 = 75;
 pub const MAX_FONT_SCALE: i64 = 200;
@@ -115,6 +118,42 @@ pub struct SettingsPatch {
     pub pdf_dark_style: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub target_lang: String,
+    pub thinking_mode: bool,
+    pub auto_translate: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConfigPatch {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub target_lang: Option<String>,
+    pub thinking_mode: Option<bool>,
+    pub auto_translate: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiUsageStats {
+    pub request_count: i64,
+    pub cache_hit_count: i64,
+    pub prompt_tokens: i64,
+    pub prompt_cache_hit_tokens: i64,
+    pub completion_tokens: i64,
+    pub estimated_cost_cny: f64,
+    pub cached_entries: i64,
+    pub updated_at: i64,
+}
+
 pub struct NewBookInput {
     pub id: String,
     pub format: String,
@@ -197,6 +236,40 @@ impl Database {
                 pdf_dark_style       TEXT NOT NULL DEFAULT 'soft',
                 updated_at           INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS ai_config (
+                id              TEXT PRIMARY KEY,
+                base_url        TEXT NOT NULL DEFAULT 'https://api.deepseek.com',
+                api_key         TEXT NOT NULL DEFAULT '',
+                model           TEXT NOT NULL DEFAULT 'deepseek-flash',
+                target_lang     TEXT NOT NULL DEFAULT 'zh-CN',
+                thinking_mode   INTEGER NOT NULL DEFAULT 0,
+                auto_translate  INTEGER NOT NULL DEFAULT 0,
+                updated_at      INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ai_cache (
+                cache_key       TEXT PRIMARY KEY,
+                book_id         TEXT NOT NULL DEFAULT '',
+                mode            TEXT NOT NULL DEFAULT 'translate',
+                selected_text   TEXT NOT NULL DEFAULT '',
+                response_text   TEXT NOT NULL,
+                created_at      INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ai_cache_book
+                ON ai_cache (book_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS ai_usage_stats (
+                id                      TEXT PRIMARY KEY,
+                request_count           INTEGER NOT NULL DEFAULT 0,
+                cache_hit_count         INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens           INTEGER NOT NULL DEFAULT 0,
+                prompt_cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens       INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_cny      REAL NOT NULL DEFAULT 0.0,
+                updated_at              INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -269,6 +342,28 @@ impl Database {
                 DEFAULT_PDF_DARK_STYLE,
                 now_millis()
             ],
+        )?;
+
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ai_config (
+                id, base_url, api_key, model, target_lang, thinking_mode, auto_translate, updated_at
+             )
+             VALUES ('default', ?1, '', ?2, ?3, 0, 0, ?4)",
+            params![
+                DEFAULT_AI_BASE_URL,
+                DEFAULT_AI_MODEL,
+                DEFAULT_AI_TARGET_LANG,
+                now_millis()
+            ],
+        )?;
+
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ai_usage_stats (
+                id, request_count, cache_hit_count, prompt_tokens,
+                prompt_cache_hit_tokens, completion_tokens, estimated_cost_cny, updated_at
+             )
+             VALUES ('total', 0, 0, 0, 0, 0, 0.0, ?1)",
+            params![now_millis()],
         )?;
 
         Ok(())
@@ -810,6 +905,254 @@ impl Database {
             pdf_dark_style: DEFAULT_PDF_DARK_STYLE.to_string(),
             updated_at,
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // AI Translation & Ask-Book Config, Local Cache, and Usage Tracking
+    // -------------------------------------------------------------------------
+
+    pub fn get_ai_config(&self) -> AppResult<AiConfig> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT base_url, api_key, model, target_lang, thinking_mode, auto_translate, updated_at
+                 FROM ai_config
+                 WHERE id = 'default'",
+                [],
+                |row| {
+                    Ok(AiConfig {
+                        base_url: row.get(0)?,
+                        api_key: row.get(1)?,
+                        model: row.get(2)?,
+                        target_lang: row.get(3)?,
+                        thinking_mode: row.get::<_, i64>(4)? != 0,
+                        auto_translate: row.get::<_, i64>(5)? != 0,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        Ok(row.unwrap_or_else(|| AiConfig {
+            base_url: DEFAULT_AI_BASE_URL.to_string(),
+            api_key: String::new(),
+            model: DEFAULT_AI_MODEL.to_string(),
+            target_lang: DEFAULT_AI_TARGET_LANG.to_string(),
+            thinking_mode: false,
+            auto_translate: false,
+            updated_at: now_millis(),
+        }))
+    }
+
+    pub fn update_ai_config(&self, patch: &AiConfigPatch) -> AppResult<AiConfig> {
+        let current = self.get_ai_config()?;
+        let base_url = match patch.base_url.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.trim_end_matches('/').to_string(),
+            Some(_) => DEFAULT_AI_BASE_URL.to_string(),
+            None => current.base_url,
+        };
+        if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
+            return Err(AppError::InvalidInput(
+                "Base URL must start with https:// or http://".to_string(),
+            ));
+        }
+        let api_key = match patch.api_key.as_deref() {
+            Some(s) => s.trim().to_string(),
+            None => current.api_key,
+        };
+        let model = match patch.model.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            Some(_) => DEFAULT_AI_MODEL.to_string(),
+            None => current.model,
+        };
+        let target_lang = match patch.target_lang.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            Some(_) => DEFAULT_AI_TARGET_LANG.to_string(),
+            None => current.target_lang,
+        };
+        let thinking_mode = patch.thinking_mode.unwrap_or(current.thinking_mode);
+        let auto_translate = patch.auto_translate.unwrap_or(current.auto_translate);
+        let updated_at = now_millis();
+
+        self.conn.execute(
+            "INSERT INTO ai_config (
+                id, base_url, api_key, model, target_lang, thinking_mode, auto_translate, updated_at
+             )
+             VALUES ('default', ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                base_url = excluded.base_url,
+                api_key = excluded.api_key,
+                model = excluded.model,
+                target_lang = excluded.target_lang,
+                thinking_mode = excluded.thinking_mode,
+                auto_translate = excluded.auto_translate,
+                updated_at = excluded.updated_at",
+            params![
+                base_url,
+                api_key,
+                model,
+                target_lang,
+                if thinking_mode { 1_i64 } else { 0_i64 },
+                if auto_translate { 1_i64 } else { 0_i64 },
+                updated_at
+            ],
+        )?;
+
+        Ok(AiConfig {
+            base_url,
+            api_key,
+            model,
+            target_lang,
+            thinking_mode,
+            auto_translate,
+            updated_at,
+        })
+    }
+
+    pub fn get_ai_cache(&self, cache_key: &str) -> AppResult<Option<String>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT response_text FROM ai_cache WHERE cache_key = ?1",
+                params![cache_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn put_ai_cache(
+        &self,
+        cache_key: &str,
+        book_id: &str,
+        mode: &str,
+        selected_text: &str,
+        response_text: &str,
+    ) -> AppResult<()> {
+        if cache_key.trim().is_empty() || response_text.trim().is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO ai_cache (cache_key, book_id, mode, selected_text, response_text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                response_text = excluded.response_text,
+                created_at = excluded.created_at",
+            params![
+                cache_key,
+                book_id,
+                mode,
+                selected_text,
+                response_text,
+                now_millis()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_ai_cache(&self) -> AppResult<usize> {
+        let deleted = self.conn.execute("DELETE FROM ai_cache", [])?;
+        Ok(deleted)
+    }
+
+    pub fn get_ai_usage(&self) -> AppResult<AiUsageStats> {
+        let cached_entries: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM ai_cache", [], |row| row.get(0))
+            .unwrap_or(0);
+        let row = self
+            .conn
+            .query_row(
+                "SELECT request_count, cache_hit_count, prompt_tokens,
+                        prompt_cache_hit_tokens, completion_tokens, estimated_cost_cny, updated_at
+                 FROM ai_usage_stats
+                 WHERE id = 'total'",
+                [],
+                |row| {
+                    Ok(AiUsageStats {
+                        request_count: row.get(0)?,
+                        cache_hit_count: row.get(1)?,
+                        prompt_tokens: row.get(2)?,
+                        prompt_cache_hit_tokens: row.get(3)?,
+                        completion_tokens: row.get(4)?,
+                        estimated_cost_cny: row.get(5)?,
+                        cached_entries,
+                        updated_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        Ok(row.unwrap_or_else(|| AiUsageStats {
+            request_count: 0,
+            cache_hit_count: 0,
+            prompt_tokens: 0,
+            prompt_cache_hit_tokens: 0,
+            completion_tokens: 0,
+            estimated_cost_cny: 0.0,
+            cached_entries,
+            updated_at: now_millis(),
+        }))
+    }
+
+    pub fn record_ai_usage(
+        &self,
+        local_cache_hit: bool,
+        prompt_tokens: i64,
+        prompt_cache_hit_tokens: i64,
+        completion_tokens: i64,
+        estimated_cost_cny: f64,
+    ) -> AppResult<AiUsageStats> {
+        let now = now_millis();
+        let req_inc: i64 = if local_cache_hit { 0 } else { 1 };
+        let cache_inc: i64 = if local_cache_hit { 1 } else { 0 };
+        let safe_cost = if estimated_cost_cny.is_finite() && estimated_cost_cny > 0.0 {
+            estimated_cost_cny
+        } else {
+            0.0
+        };
+        self.conn.execute(
+            "INSERT INTO ai_usage_stats (
+                id, request_count, cache_hit_count, prompt_tokens,
+                prompt_cache_hit_tokens, completion_tokens, estimated_cost_cny, updated_at
+             )
+             VALUES ('total', ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                request_count = ai_usage_stats.request_count + excluded.request_count,
+                cache_hit_count = ai_usage_stats.cache_hit_count + excluded.cache_hit_count,
+                prompt_tokens = ai_usage_stats.prompt_tokens + excluded.prompt_tokens,
+                prompt_cache_hit_tokens = ai_usage_stats.prompt_cache_hit_tokens + excluded.prompt_cache_hit_tokens,
+                completion_tokens = ai_usage_stats.completion_tokens + excluded.completion_tokens,
+                estimated_cost_cny = ai_usage_stats.estimated_cost_cny + excluded.estimated_cost_cny,
+                updated_at = excluded.updated_at",
+            params![
+                req_inc,
+                cache_inc,
+                prompt_tokens.max(0),
+                prompt_cache_hit_tokens.max(0),
+                completion_tokens.max(0),
+                safe_cost,
+                now
+            ],
+        )?;
+        self.get_ai_usage()
+    }
+
+    pub fn reset_ai_usage(&self) -> AppResult<AiUsageStats> {
+        let now = now_millis();
+        self.conn.execute(
+            "UPDATE ai_usage_stats
+             SET request_count = 0,
+                 cache_hit_count = 0,
+                 prompt_tokens = 0,
+                 prompt_cache_hit_tokens = 0,
+                 completion_tokens = 0,
+                 estimated_cost_cny = 0.0,
+                 updated_at = ?1
+             WHERE id = 'total'",
+            params![now],
+        )?;
+        self.get_ai_usage()
     }
 }
 

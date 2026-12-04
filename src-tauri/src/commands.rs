@@ -4,13 +4,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tauri::ipc::Response;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 const MAX_RANGE_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COVER_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
+use crate::ai::{
+    check_ai_balance_and_connection, run_ai_stream, AiBalanceResult, AiStreamRegistry,
+    AiStreamRequest,
+};
 use crate::db::{
-    now_millis, BookRecord, Database, ReaderSettings, ScanSummary, SettingsPatch, WatchedFolder,
+    now_millis, AiConfig, AiConfigPatch, AiUsageStats, BookRecord, Database, ReaderSettings,
+    ScanSummary, SettingsPatch, WatchedFolder,
 };
 use crate::error::{AppError, AppResult};
 use crate::scanner;
@@ -18,6 +23,7 @@ use crate::scanner;
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
     pub covers_dir: PathBuf,
+    pub ai_streams: Arc<AiStreamRegistry>,
 }
 
 impl AppState {
@@ -25,6 +31,7 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(db)),
             covers_dir,
+            ai_streams: Arc::new(AiStreamRegistry::default()),
         }
     }
 }
@@ -399,6 +406,70 @@ pub fn reset_settings(
 ) -> AppResult<ReaderSettings> {
     let guard = lock_db(&state.db)?;
     guard.reset_settings(scope.as_deref())
+}
+
+// -----------------------------------------------------------------------------
+// AI Translation & Ask-Book Commands
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_ai_config(state: State<'_, AppState>) -> AppResult<AiConfig> {
+    let guard = lock_db(&state.db)?;
+    guard.get_ai_config()
+}
+
+#[tauri::command]
+pub fn update_ai_config(state: State<'_, AppState>, patch: AiConfigPatch) -> AppResult<AiConfig> {
+    let guard = lock_db(&state.db)?;
+    guard.update_ai_config(&patch)
+}
+
+#[tauri::command]
+pub fn get_ai_usage(state: State<'_, AppState>) -> AppResult<AiUsageStats> {
+    let guard = lock_db(&state.db)?;
+    guard.get_ai_usage()
+}
+
+#[tauri::command]
+pub fn reset_ai_usage(state: State<'_, AppState>) -> AppResult<AiUsageStats> {
+    let guard = lock_db(&state.db)?;
+    guard.reset_ai_usage()
+}
+
+#[tauri::command]
+pub fn clear_ai_cache(state: State<'_, AppState>) -> AppResult<usize> {
+    let guard = lock_db(&state.db)?;
+    guard.clear_ai_cache()
+}
+
+#[tauri::command]
+pub async fn ai_check_balance(state: State<'_, AppState>) -> AppResult<AiBalanceResult> {
+    let config = {
+        let guard = lock_db(&state.db)?;
+        guard.get_ai_config()?
+    };
+    check_ai_balance_and_connection(&config).await
+}
+
+#[tauri::command]
+pub async fn ai_stream_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: AiStreamRequest,
+) -> AppResult<()> {
+    let db = Arc::clone(&state.db);
+    let registry = Arc::clone(&state.ai_streams);
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = run_ai_stream(app, db, registry, request).await {
+            eprintln!("[epub-reader] AI stream task failed: {err}");
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn ai_cancel_stream(state: State<'_, AppState>, request_id: String) -> AppResult<bool> {
+    Ok(state.ai_streams.cancel(&request_id))
 }
 
 #[cfg(test)]

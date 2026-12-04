@@ -1,5 +1,5 @@
 import { AnimatePresence, m } from 'motion/react';
-import { Check, Copy, WrapText } from 'lucide-react';
+import { Check, Copy, Languages, Sparkles, WrapText } from 'lucide-react';
 import type { PdfTextSelection } from '../../engine/PdfReaderEngine';
 import { SPRING_SNAPPY, TWEEN_EXIT } from '../../styles/motion';
 import styles from './PdfSelectionToolbar.module.css';
@@ -70,18 +70,26 @@ export function computeSelectionToolbarPosition(
 interface PdfSelectionToolbarProps {
   selection: PdfTextSelection | null;
   copiedMode: 'standard' | 'unwrap' | null;
+  showJoinLines?: boolean;
   onCopy: (mode: 'standard' | 'unwrap') => void;
+  onTranslate?: () => void;
+  onAskAi?: () => void;
 }
 
 export function PdfSelectionToolbar({
   selection,
   copiedMode,
+  showJoinLines = true,
   onCopy,
+  onTranslate,
+  onAskAi,
 }: PdfSelectionToolbarProps) {
   const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 0;
   const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 0;
 
-  const estimatedWidth = selection?.hasLineBreaks ? 186 : 88;
+  const hasJoin = Boolean(showJoinLines && selection?.hasLineBreaks);
+  const estimatedWidth =
+    84 + (hasJoin ? 96 : 0) + (onTranslate ? 96 : 0) + (onAskAi ? 80 : 0);
   const pos = selection
     ? computeSelectionToolbarPosition(
         selection.rect,
@@ -99,11 +107,11 @@ export function PdfSelectionToolbar({
     <AnimatePresence>
       {showBar && selection && (
         <m.div
-          key="pdf-copy-toolbar"
+          key="reader-selection-toolbar"
           className={styles.toolbar}
           style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
           role="toolbar"
-          aria-label="PDF text copy actions"
+          aria-label="Text selection actions"
           initial={{ opacity: 0, y: 6, scale: 0.94 }}
           animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_SNAPPY }}
           exit={{ opacity: 0, y: 4, scale: 0.95, transition: TWEEN_EXIT }}
@@ -122,7 +130,7 @@ export function PdfSelectionToolbar({
             <span>{copiedMode === 'standard' ? 'Copied' : 'Copy'}</span>
           </button>
 
-          {selection.hasLineBreaks && (
+          {hasJoin && (
             <>
               <span className={styles.divider} aria-hidden="true" />
               <button
@@ -135,6 +143,36 @@ export function PdfSelectionToolbar({
               >
                 {copiedMode === 'unwrap' ? <Check size={13} /> : <WrapText size={13} />}
                 <span>{copiedMode === 'unwrap' ? 'Copied' : 'Join Lines'}</span>
+              </button>
+            </>
+          )}
+
+          {onTranslate && (
+            <>
+              <span className={styles.divider} aria-hidden="true" />
+              <button
+                type="button"
+                className={styles.actionBtn}
+                onClick={onTranslate}
+                title="Context-aware AI translation (Alt+T)"
+              >
+                <Languages size={13} />
+                <span>Translate</span>
+              </button>
+            </>
+          )}
+
+          {onAskAi && (
+            <>
+              <span className={styles.divider} aria-hidden="true" />
+              <button
+                type="button"
+                className={styles.actionBtn}
+                onClick={onAskAi}
+                title="Explain & ask follow-up with book context (Alt+A)"
+              >
+                <Sparkles size={13} />
+                <span>Ask AI</span>
               </button>
             </>
           )}

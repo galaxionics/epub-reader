@@ -11,7 +11,9 @@ import {
   type ForwardedImageClick,
   type ForwardedKeyEvent,
   type ForwardedPointerPosition,
+  type ForwardedTextSelection,
 } from './eventBridge';
+import { writeTextToClipboard } from './pdfTextCopy';
 import { ProgressTracker, type SaveProgressFn } from './progressTracker';
 import { applyFontScale, injectBaseStyles, updateViewportImageBound } from './styleInjector';
 import { applyTechBookGuards } from './techBookGuards';
@@ -82,6 +84,7 @@ export interface ReaderEngineOptions {
   onKeyDown?: (event: ForwardedKeyEvent) => void;
   onMouseMove?: (pos: ForwardedPointerPosition) => void;
   onImageClick?: (image: ForwardedImageClick) => void;
+  onTextSelectionChange?: (selection: ForwardedTextSelection | null) => void;
   onScrollStateChange?: (state: { scrolledDown: boolean; nearSectionEnd: boolean }) => void;
   onSaveProgress?: SaveProgressFn;
   onHistoryChange?: (state: EpubHistoryState) => void;
@@ -648,6 +651,44 @@ export class ReaderEngine {
       .map(({ doc, index }) => ({ doc, index }));
   }
 
+  hasActiveSelection(): boolean {
+    for (const { doc } of this.getLoadedDocuments()) {
+      const sel = doc.defaultView?.getSelection?.();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  clearSelection(): boolean {
+    let cleared = false;
+    for (const { doc } of this.getLoadedDocuments()) {
+      const sel = doc.defaultView?.getSelection?.();
+      if (sel && !sel.isCollapsed && sel.toString().length > 0) {
+        sel.removeAllRanges();
+        cleared = true;
+      }
+    }
+    if (cleared) {
+      this.options.onTextSelectionChange?.(null);
+    }
+    return cleared;
+  }
+
+  async copySelection(): Promise<boolean> {
+    for (const { doc } of this.getLoadedDocuments()) {
+      const sel = doc.defaultView?.getSelection?.();
+      if (sel && !sel.isCollapsed) {
+        const text = sel.toString().trim();
+        if (text) {
+          return writeTextToClipboard(text);
+        }
+      }
+    }
+    return false;
+  }
+
   async flushProgress(): Promise<void> {
     await this.progressTracker.flush();
   }
@@ -779,6 +820,7 @@ export class ReaderEngine {
         onKeyDown: this.options.onKeyDown,
         onMouseMove: this.options.onMouseMove,
         onImageClick: this.options.onImageClick,
+        onTextSelectionChange: this.options.onTextSelectionChange,
       },
     );
 

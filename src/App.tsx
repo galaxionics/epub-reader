@@ -12,9 +12,11 @@ import {
 import { useSettingsStore } from './stores/useSettingsStore';
 import { useReaderStore } from './stores/useReaderStore';
 import { useLibraryStore } from './stores/useLibraryStore';
+import { useAiStore } from './stores/useAiStore';
 import { runViewTransition } from './styles/motion';
 import { BookshelfPage } from './pages/BookshelfPage';
 import { ReaderPage } from './pages/ReaderPage';
+import { AiSettingsModal } from './components/chrome/AiSettingsModal';
 
 declare global {
   interface Window {
@@ -28,13 +30,15 @@ export default function App() {
   const currentBook = useReaderStore((s) => s.currentBook);
   const startOpeningBook = useReaderStore((s) => s.startOpeningBook);
   const loadLibrary = useLibraryStore((s) => s.loadLibrary);
+  const loadAiConfig = useAiStore((s) => s.loadAiConfig);
 
   useEffect(() => {
     if (import.meta.env.DEV) {
       window.__epubIpc = ipc;
     }
     void loadSettings();
-  }, [loadSettings]);
+    void loadAiConfig();
+  }, [loadSettings, loadAiConfig]);
 
   // Keep host UI chrome palette, optical glass tokens, scrollbars, and native window theme synced
   useEffect(() => {
@@ -117,6 +121,7 @@ export default function App() {
         ) : (
           <BookshelfPage onOpenBook={handleOpenBook} />
         )}
+        <AiSettingsModal />
       </MotionConfig>
     </LazyMotion>
   );
