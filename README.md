@@ -2,14 +2,15 @@
 
 一款面向英文计算机技术书、小说、社科书与中文技术教材的轻量级本地高保真 Windows 桌面阅读器，基于 **Tauri v2 + React 19 + TypeScript + Rust** 构建。
 
-> 最新版本：**v2.1.0** — 详见 [CHANGELOG.md](./CHANGELOG.md)
+> 最新版本：**v2.2.0** — 详见 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 核心特性
 
 - **静谧光学界面与无边框融合窗口（v2.0）**：采用三层光学材质体系（纯哑光实体纸面画布 + 主题感知 OKLCH 半透明磨砂浮层 + 顶部镜面高光描边），搭配 `motion/react` 可中断弹簧物理动效与原生 View Transitions 视图转场；Windows 无边框窗口保留原生圆角、阴影与边缘缩放，书架页单层吸顶融合，阅读静置时实现 100% 全视口纯净纸面，悬停顶部浮现圆角悬浮岛顶栏。
 - **编辑级现代书架**：吸顶光学工具栏内置实时搜索（`/` 或 `Ctrl+F`）、`All / EPUB / PDF` 液态分段筛选与多维排序；新增紧凑 **Continue Reading** 氛围聚焦条、精装书脊立体质感卡片与悬浮光学操作菜单；启用 `content-visibility: auto`、`decoding="async"` 与 `React.memo` 保障大书库满帧滚动。
-- **高保真 EPUB 排版与插图治理**：基于 `foliate-js`，完整保留出版商 CSS、嵌入式 `@font-face`（含 IDPF / Adobe 字体反混淆）、字体层级与代码缩进；提供出版级默认基线行高（`1.65`）与温和段距（`0.45em`）、上标行盒保护，并对超宽 `<pre>` 代码块与 `<table>` 自动启用局部横向滚动；独立插图受控于 `min(65vh, 580px)` 等比居中、`Sepia` / `Soft Gray` 无缝融纸，单击呼出全屏弹性灯箱。
-- **PDF 精读流畅闭环与精准复制（v2.1）**：基于 `pdfjs-dist` v6，支持连续滚动、HiDPI 双缓冲零闪烁渲染、离线 CJK CMap 与标准字体、像素级文字层选区与智能去换行复制（`Ctrl+C` / `Ctrl+Shift+C`）；内置 **`Ctrl+F` 跨行中英文书内全文搜索与零侵入页内高亮**、**PDF 内部链接/公式/参考文献点击跳转 + `Alt+←/→` 历史栈与柔光落点脉冲**、**`Ctrl+G` 物理/印刷页码直达**、**`Contents | Thumbnails` 纸感懒加载缩略图侧栏**、**零错位智能裁白边**、**`Ctrl+滚轮` 缩放与光学 HUD**、**单书独立 PDF 视图记忆**，以及深色模式可选 **Soft Paper / Midnight Ink（静谧墨夜）**。
+- **高保真 EPUB 排版与进阶阅读体验（v2.2 齐平）**：基于 `foliate-js`，完整保留出版商 CSS、嵌入式 `@font-face`（含 IDPF / Adobe 字体反混淆）、字体层级与代码缩进；提供出版级默认基线行高（`1.65`）与温和段距（`0.45em`）、上标行盒保护，并对超宽 `<pre>` 代码块与 `<table>` 自动启用局部横向滚动及**代码块悬停一键复制**；独立插图受控于 `min(65vh, 580px)` 等比居中、`Sepia` / `Soft Gray` 无缝融纸与全屏灯箱；内置 **`Ctrl+F` 跨章全文搜索与高亮**、**`Alt+←/→` 跳转历史栈与回跳胶囊**以及**脚注/尾注就地浮层预览**。
+- **大 PDF 瞬开流式读取与精读闭环（v2.1–v2.2）**：基于 `pdfjs-dist` v6，超过 `4 MiB` 的 PDF 自动切换至 Rust 随机寻址 + `PDFDataRangeTransport` 按需分片加载并受控于 `12M` 像素显存预算，同时首次打开后自动在后台缓存**真实首页封面缩略图**；支持离线 CJK CMap、像素级文字层选区与智能去换行复制（`Ctrl+C` / `Ctrl+Shift+C`）、**`Ctrl+F` 跨行中英文搜索**、**内部链接点击跳转 + `Alt+←/→` 历史栈**、**`Ctrl+G` 物理/印刷页码直达**、**`Contents | Thumbnails` 纸感缩略图侧栏**、**零错位智能裁白边**、**`Ctrl+滚轮` 缩放**、**单书独立视图记忆**与深色 **Soft Paper / Midnight Ink** 双态切换。
+- **桌面原生体验与快捷引导**：自动记忆并恢复主窗口尺寸、位置与最大化状态（多显示器越界安全保护）；内置 `?` / `Ctrl+/` 光学快捷键速查浮层。
 - **阅读器悬浮光学交互**：悬浮圆角目录侧栏支持实时章节过滤；外观面板配备弹簧主题色环、液态分段滑块与定制光学 Range Slider；支持顶部 `2px` 自动隐匿阅读进度发丝、底部悬浮章节胶囊与呼吸书徽加载态，并自动遵循系统 `prefers-reduced-motion` 无障碍降级。
 - **零复制无损导入与格式差异化宽度**：仅在本地 SQLite 中索引磁盘原路径与封面缓存，绝不拷贝或修改原 `.epub` / `.pdf` 文件；EPUB 默认居中黄金列宽（`720px`），PDF 默认自适应满屏宽度（`fit-width`），按格式独立记忆、互不干扰。
 
@@ -23,11 +24,12 @@
 | `W` | 阅读页：切换当前格式的宽度模式（`Fixed` / `Fit Width`） |
 | `Ctrl + C` | PDF 阅读页：复制当前选中文本（自动规范化连字与控制符） |
 | `Ctrl + Shift + C` | PDF 阅读页：智能去换行复制（中英文自动衔接、英文连字符断词合并） |
-| `Ctrl + F` | PDF 阅读页：打开书内全文搜索（`Enter` / `Shift+Enter` 切换命中项） |
+| `Ctrl + F` | 阅读页（EPUB / PDF）：打开书内全文搜索（`Enter` / `Shift+Enter` 切换命中项） |
 | `Ctrl + G` | PDF 阅读页：打开快捷跳页胶囊（支持物理页码与印刷页码标签） |
-| `Alt + ←` / `Alt + →`（或鼠标侧键） | PDF 阅读页：阅读位置跳转历史后退 / 前进 |
+| `Alt + ←` / `Alt + →`（或鼠标侧键） | 阅读页（EPUB / PDF）：阅读位置跳转历史后退 / 前进 |
+| `?` 或 `Ctrl + /` | 阅读页：打开 / 关闭快捷键速查面板 |
 | `Ctrl + 滚轮` | PDF 阅读页：以当前位置为锚点平滑缩放并浮现光学百分比 HUD |
-| `Esc` | 优先关闭搜索条/跳页/灯箱/浮层或取消 PDF 选区，否则返回书架 |
+| `Esc` | 优先关闭快捷键面板/脚注/搜索条/跳页/灯箱/浮层或取消 PDF 选区，否则返回书架 |
 | `Ctrl + =` / `Ctrl + -` / `Ctrl + 0` | 放大 / 缩小 / 重置字号 |
 | `ArrowUp` / `ArrowDown` | 逐行向上 / 向下滚动（灯箱放大态下平移画面） |
 | `ArrowLeft` / `[` · `ArrowRight` / `]` | 上一章 / 下一章 |
@@ -86,13 +88,13 @@ pnpm tauri build
 │   ├── components/
 │   │   ├── bookshelf/     # 书架卡片、Continue Reading 聚焦条、布面封面与文件夹弹窗
 │   │   ├── chrome/        # 无边框窗口控制与拖拽交互组件
-│   │   └── reader/        # 悬浮岛顶栏、可搜索目录抽屉、外观面板、PDF 复制条与灯箱
-│   ├── engine/            # EPUB / PDF 渲染引擎、PDF 文本复制清洗、样式注入与深色适配
+│   │   └── reader/        # 悬浮岛顶栏、可搜索目录/缩略图抽屉、搜索条、脚注浮层、快捷键面板与灯箱
+│   ├── engine/            # EPUB / PDF 引擎、RangeTransport 分片流、脚注/代码复制、裁白边与深色适配
 │   ├── pages/             # 书架页与阅读页
-│   ├── stores/            # Zustand 状态管理（书库、阅读会话、设置）
+│   ├── stores/            # Zustand 状态管理（书库、阅读会话、单书/全局设置）
 │   ├── styles/            # OKLCH 光学设计令牌、全局过渡样式与弹簧动效预设
 │   └── vendor/foliate-js/ # foliate-js 子模块
-├── src-tauri/             # Rust 后端（SQLite 持久化、书库扫描、元数据解析、IPC 与窗口权限）
+├── src-tauri/             # Rust 后端（SQLite、书库扫描、分片读取、封面缓存、窗口状态与 IPC）
 └── CHANGELOG.md           # 版本更新日志
 ```
 
@@ -108,3 +110,4 @@ pnpm tauri build
 - [`docs/06-V1.2-TYPOGRAPHY-AND-UX-PRD.md`](./docs/06-V1.2-TYPOGRAPHY-AND-UX-PRD.md) — v1.2 排版美学、插图治理与质感升级规格
 - [`docs/07-V2.0-UI-MOTION-AND-PERFORMANCE-PRD.md`](./docs/07-V2.0-UI-MOTION-AND-PERFORMANCE-PRD.md) — v2.0 静谧光学界面、物理动效与高帧率前端架构需求说明书
 - [`docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md`](./docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md) — v2.1 PDF 精读流畅闭环与视觉质感增强实施计划
+- [`docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md`](./docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md) — v2.2 EPUB/PDF 体验齐平、大 PDF 分片流式读取与窗口状态规格说明

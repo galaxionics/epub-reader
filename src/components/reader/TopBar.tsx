@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Keyboard,
   List,
   Maximize2,
   Minimize2,
@@ -23,6 +24,7 @@ interface TopBarProps {
   tocOpen: boolean;
   appearanceOpen: boolean;
   searchOpen?: boolean;
+  shortcutsOpen?: boolean;
   widthMode: WidthMode;
   canGoBack?: boolean;
   canGoForward?: boolean;
@@ -31,6 +33,7 @@ interface TopBarProps {
   onHistoryForward?: () => void;
   onToggleToc: () => void;
   onToggleSearch?: () => void;
+  onToggleShortcuts?: () => void;
   onOpenPageJump?: () => void;
   onToggleAppearance: () => void;
   onToggleWidthMode: () => void;
@@ -47,6 +50,7 @@ export function TopBar({
   tocOpen,
   appearanceOpen,
   searchOpen = false,
+  shortcutsOpen = false,
   widthMode,
   canGoBack = false,
   canGoForward = false,
@@ -55,6 +59,7 @@ export function TopBar({
   onHistoryForward,
   onToggleToc,
   onToggleSearch,
+  onToggleShortcuts,
   onOpenPageJump,
   onToggleAppearance,
   onToggleWidthMode,
@@ -187,6 +192,18 @@ export function TopBar({
               <SlidersHorizontal size={15} />
               <span>Aa</span>
             </button>
+            {onToggleShortcuts && (
+              <button
+                type="button"
+                className={`${styles.iconBtn} ${shortcutsOpen ? styles.iconBtnActive : ''}`}
+                onClick={onToggleShortcuts}
+                title="Keyboard Shortcuts (?)"
+                aria-expanded={shortcutsOpen}
+                aria-label="Keyboard Shortcuts"
+              >
+                <Keyboard size={14} />
+              </button>
+            )}
             <WindowControls />
           </div>
         </m.header>

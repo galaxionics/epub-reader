@@ -13,7 +13,13 @@ declare module '*vendor/foliate-js/view.js' {
     linear?: string;
     load?: () => Promise<string>;
     unload?: () => void;
+    createDocument?: () => Promise<Document>;
     resolveHref?: (href: string) => string;
+  }
+
+  export interface FoliateResolvedTarget {
+    index: number;
+    anchor?: (doc: Document) => Element | Range | null;
   }
 
   export interface FoliateBook {
@@ -25,8 +31,25 @@ declare module '*vendor/foliate-js/view.js' {
       language?: string | string[];
       [key: string]: unknown;
     };
+    resolveHref?: (href: string) => FoliateResolvedTarget | null;
+    isExternal?: (href: string) => boolean;
     destroy?: () => void;
   }
+
+  export interface FoliateSearchSubitem {
+    cfi: string;
+    excerpt?: {
+      pre?: string;
+      match?: string;
+      post?: string;
+    };
+  }
+
+  export type FoliateSearchYield =
+    | 'done'
+    | { progress: number }
+    | { label?: string; subitems?: FoliateSearchSubitem[] }
+    | { cfi?: string; excerpt?: { pre?: string; match?: string; post?: string } };
 
   export interface FoliateRelocateDetail {
     fraction?: number;
@@ -79,7 +102,25 @@ declare module '*vendor/foliate-js/view.js' {
     prev(distance?: number): Promise<void>;
     next(distance?: number): Promise<void>;
     deselect(): void;
+    search(opts: {
+      query: string;
+      index?: number;
+      wholeWords?: boolean;
+      matchCase?: boolean;
+      matchDiacritics?: boolean;
+      draw?: unknown;
+      drawOptions?: Record<string, unknown>;
+    }): AsyncGenerator<FoliateSearchYield, void, unknown>;
+    clearSearch(): void;
   }
 
   export const makeBook: (file: File | string | unknown) => Promise<FoliateBook>;
+}
+
+declare module '*vendor/foliate-js/overlayer.js' {
+  export class Overlayer {
+    static highlight(rects: DOMRectList | DOMRect[], options?: { color?: string }): SVGElement;
+    static outline(rects: DOMRectList | DOMRect[], options?: { color?: string }): SVGElement;
+    static underline(rects: DOMRectList | DOMRect[], options?: { color?: string }): SVGElement;
+  }
 }

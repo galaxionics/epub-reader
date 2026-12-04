@@ -1,8 +1,13 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tauri::ipc::Response;
 use tauri::State;
+
+const MAX_RANGE_READ_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_COVER_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 use crate::db::{
     now_millis, BookRecord, Database, ReaderSettings, ScanSummary, SettingsPatch, WatchedFolder,
@@ -65,6 +70,161 @@ pub fn read_epub_bytes_core(db: &Mutex<Database>, book_id: &str) -> AppResult<Ve
     }
 
     Ok(bytes)
+}
+
+/// Validates a book file exists on disk, touches `last_opened_at`, and returns its byte length
+/// without reading file contents into memory (used for streaming large PDFs via RangeTransport).
+pub fn get_book_file_size_core(db: &Mutex<Database>, book_id: &str) -> AppResult<u64> {
+    let file_path = {
+        let guard = lock_db(db)?;
+        let stored = guard
+            .get_book(book_id)?
+            .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))?;
+        stored.record.file_path
+    };
+
+    let path = Path::new(&file_path);
+    if !path.is_file() {
+        let guard = lock_db(db)?;
+        let _ = guard.set_book_status(book_id, "missing");
+        return Err(AppError::FileNotFound(file_path));
+    }
+
+    let len = std::fs::metadata(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                if let Ok(guard) = lock_db(db) {
+                    let _ = guard.set_book_status(book_id, "missing");
+                }
+                AppError::FileNotFound(file_path.clone())
+            } else {
+                AppError::IoError(format!("Failed to stat {file_path}: {e}"))
+            }
+        })?
+        .len();
+
+    {
+        let guard = lock_db(db)?;
+        guard.touch_book_opened(book_id, now_millis())?;
+    }
+
+    Ok(len)
+}
+
+/// Zero-copy random-access byte range read from an indexed local book file.
+pub fn read_book_range_core(
+    db: &Mutex<Database>,
+    book_id: &str,
+    offset: u64,
+    length: u64,
+) -> AppResult<Vec<u8>> {
+    let file_path = {
+        let guard = lock_db(db)?;
+        let stored = guard
+            .get_book(book_id)?
+            .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))?;
+        stored.record.file_path
+    };
+
+    let path = Path::new(&file_path);
+    if !path.is_file() {
+        let guard = lock_db(db)?;
+        let _ = guard.set_book_status(book_id, "missing");
+        return Err(AppError::FileNotFound(file_path));
+    }
+
+    let clamped_len = length.min(MAX_RANGE_READ_BYTES);
+    if clamped_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut file = File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            if let Ok(guard) = lock_db(db) {
+                let _ = guard.set_book_status(book_id, "missing");
+            }
+            AppError::FileNotFound(file_path.clone())
+        } else {
+            AppError::IoError(format!("Failed to open {file_path}: {e}"))
+        }
+    })?;
+
+    let file_len = file.metadata()?.len();
+    if offset >= file_len {
+        return Ok(Vec::new());
+    }
+
+    let to_read = clamped_len.min(file_len - offset) as usize;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; to_read];
+    let mut total_read = 0usize;
+    while total_read < to_read {
+        let n = file.read(&mut buf[total_read..])?;
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+    }
+    buf.truncate(total_read);
+    Ok(buf)
+}
+
+/// Persists a rendered thumbnail cover (e.g. PDF page 1) into `$APPCACHE/covers/` and updates
+/// `books.cover_path` without ever modifying the original book file.
+pub fn save_book_cover_core(
+    db: &Mutex<Database>,
+    covers_dir: &Path,
+    book_id: &str,
+    bytes: &[u8],
+    ext: Option<&str>,
+) -> AppResult<String> {
+    if bytes.is_empty() || bytes.len() > MAX_COVER_CACHE_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Cover thumbnail size out of range ({} bytes)",
+            bytes.len()
+        )));
+    }
+
+    let safe_ext = match ext.unwrap_or("jpg").to_ascii_lowercase().as_str() {
+        "webp" => "webp",
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported cover format: {other}"
+            )))
+        }
+    };
+
+    // Sanitize book_id so it cannot traverse outside covers_dir
+    if book_id.is_empty()
+        || !book_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(AppError::InvalidInput(format!("Invalid book id: {book_id}")));
+    }
+
+    {
+        let guard = lock_db(db)?;
+        if guard.get_book(book_id)?.is_none() {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        }
+    }
+
+    std::fs::create_dir_all(covers_dir)?;
+    let cover_path = covers_dir.join(format!("{book_id}.{safe_ext}"));
+    let tmp_path = covers_dir.join(format!("{book_id}.{safe_ext}.tmp"));
+    std::fs::write(&tmp_path, bytes)?;
+    std::fs::rename(&tmp_path, &cover_path)?;
+
+    let cover_str = cover_path.to_string_lossy().into_owned();
+    {
+        let guard = lock_db(db)?;
+        guard.set_book_cover_path(book_id, &cover_str)?;
+    }
+
+    Ok(cover_str)
 }
 
 #[tauri::command]
@@ -161,6 +321,46 @@ pub async fn read_book_bytes(state: State<'_, AppState>, book_id: String) -> App
         .await
         .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))??;
     Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn get_book_file_size(state: State<'_, AppState>, book_id: String) -> AppResult<u64> {
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || get_book_file_size_core(&db, &book_id))
+        .await
+        .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn read_book_range(
+    state: State<'_, AppState>,
+    book_id: String,
+    offset: u64,
+    length: u64,
+) -> AppResult<Response> {
+    let db = Arc::clone(&state.db);
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        read_book_range_core(&db, &book_id, offset, length)
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))??;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn save_book_cover(
+    state: State<'_, AppState>,
+    book_id: String,
+    bytes: Vec<u8>,
+    ext: Option<String>,
+) -> AppResult<String> {
+    let db = Arc::clone(&state.db);
+    let covers_dir = state.covers_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        save_book_cover_core(&db, &covers_dir, &book_id, &bytes, ext.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -342,6 +542,55 @@ mod tests {
         let err_json = serde_json::to_value(AppError::FileNotFound("missing.epub".into())).unwrap();
         assert_eq!(err_json["code"], "FILE_NOT_FOUND");
         assert!(err_json["message"].as_str().unwrap().contains("missing.epub"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn range_read_and_cover_cache_work_without_touching_original_file() {
+        let root = std::env::temp_dir().join(format!("epub_range_cover_{}", Uuid::new_v4()));
+        let covers = root.join("covers");
+        std::fs::create_dir_all(&root).unwrap();
+        let pdf_path = root.join("BigPaper.pdf");
+        let payload = b"%PDF-1.7\n0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n%%EOF\n";
+        std::fs::write(&pdf_path, payload).unwrap();
+
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let book = {
+            let guard = db.lock().unwrap();
+            scanner::add_book_files(&guard, &[pdf_path.to_string_lossy().into_owned()], &covers)
+                .unwrap()
+                .remove(0)
+        };
+        assert_eq!(book.format, "pdf");
+        assert!(book.cover_path.is_none());
+
+        // 1. File size + random-access byte slices
+        let size = get_book_file_size_core(&db, &book.id).unwrap();
+        assert_eq!(size, payload.len() as u64);
+
+        let head = read_book_range_core(&db, &book.id, 0, 8).unwrap();
+        assert_eq!(&head, b"%PDF-1.7");
+
+        let mid = read_book_range_core(&db, &book.id, 9, 10).unwrap();
+        assert_eq!(&mid, b"0123456789");
+
+        // Request past EOF clamps cleanly
+        let tail = read_book_range_core(&db, &book.id, size - 6, 1024).unwrap();
+        assert_eq!(&tail, b"%%EOF\n");
+        let empty = read_book_range_core(&db, &book.id, size + 50, 64).unwrap();
+        assert!(empty.is_empty());
+
+        // 2. Cover thumbnail caching updates DB without modifying original PDF
+        let fake_jpg = b"\xFF\xD8\xFF\xE0FAKE_PDF_THUMB";
+        let saved_path =
+            save_book_cover_core(&db, &covers, &book.id, fake_jpg, Some("jpg")).unwrap();
+        assert!(Path::new(&saved_path).is_file());
+        assert_eq!(std::fs::read(&saved_path).unwrap(), fake_jpg);
+
+        let updated = db.lock().unwrap().get_book(&book.id).unwrap().unwrap().record;
+        assert_eq!(updated.cover_path.as_deref(), Some(saved_path.as_str()));
+        assert_eq!(std::fs::read(&pdf_path).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&root);
     }

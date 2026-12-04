@@ -4,11 +4,18 @@ mod epub_meta;
 mod error;
 mod pdf_meta;
 mod scanner;
+mod window_state;
 
-use tauri::Manager;
+use std::sync::{Arc, Mutex};
+
+use tauri::{Manager, WindowEvent};
 
 use crate::commands::AppState;
 use crate::db::Database;
+use crate::window_state::{
+    capture_window_state, load_window_state, restore_window_state, save_window_state,
+    window_state_path, WindowState,
+};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -38,6 +45,38 @@ pub fn run() {
             };
 
             app.manage(AppState::new(database, covers_dir));
+
+            // Restore & persist main window geometry/maximized state cleanly
+            let state_file = window_state_path(&app_data_dir);
+            let last_normal: Arc<Mutex<Option<WindowState>>> =
+                Arc::new(Mutex::new(load_window_state(&state_file)));
+            if let Some(window) = app.get_webview_window("main") {
+                restore_window_state(&window, &state_file);
+                let win_clone = window.clone();
+                let state_file_clone = state_file.clone();
+                let last_normal_clone = Arc::clone(&last_normal);
+                window.on_window_event(move |event| match event {
+                    WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                        if !win_clone.is_maximized().unwrap_or(false)
+                            && !win_clone.is_minimized().unwrap_or(false)
+                        {
+                            if let Some(captured) = capture_window_state(&win_clone, None) {
+                                if let Ok(mut guard) = last_normal_clone.lock() {
+                                    *guard = Some(captured);
+                                }
+                            }
+                        }
+                    }
+                    WindowEvent::CloseRequested { .. } => {
+                        let prev = last_normal_clone.lock().ok().and_then(|g| g.clone());
+                        if let Some(final_state) = capture_window_state(&win_clone, prev.as_ref()) {
+                            let _ = save_window_state(&state_file_clone, &final_state);
+                        }
+                    }
+                    _ => {}
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -51,6 +90,9 @@ pub fn run() {
             commands::relocate_book,
             commands::read_epub_bytes,
             commands::read_book_bytes,
+            commands::get_book_file_size,
+            commands::read_book_range,
+            commands::save_book_cover,
             commands::save_reading_progress,
             commands::get_settings,
             commands::update_settings,

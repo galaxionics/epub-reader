@@ -36,6 +36,13 @@ import {
   type PdfPageSearchIndex,
   type PdfSearchMatch,
 } from './pdfSearch';
+import {
+  capturePdfCoverThumbnail,
+  computeSafeCanvasDpr,
+  createPdfRangeTransport,
+  PDF_RANGE_CHUNK_SIZE,
+  type PdfRangeReader,
+} from './pdfRangeTransport';
 import './pdfReader.css';
 
 export interface PdfTextSelection {
@@ -58,7 +65,8 @@ export interface PdfSearchState {
   activeIndex: number;
 }
 
-export interface PdfReaderEngineOptions extends ReaderEngineOptions {
+export interface PdfReaderEngineOptions
+  extends Omit<ReaderEngineOptions, 'onHistoryChange' | 'onInternalJump' | 'onSearchStateChange'> {
   onTextSelectionChange?: (selection: PdfTextSelection | null) => void;
   onTextCopied?: (mode: 'standard' | 'unwrap') => void;
   onHistoryChange?: (state: PdfHistoryState) => void;
@@ -276,6 +284,58 @@ export class PdfReaderEngine {
       wasmUrl: '/pdfjs/wasm/',
       useSystemFonts: true,
     });
+    return this.finishOpeningDocument(loadingTask, initialCfi);
+  }
+
+  /**
+   * Opens a large local PDF via random-access `PDFDataRangeTransport` so pdf.js fetches only
+   * the cross-reference table and active pages on demand (massive memory & startup speedup).
+   */
+  async openBookFromRange(
+    reader: PdfRangeReader,
+    _filename: string,
+    initialCfi?: string | null,
+    bookId?: string,
+    initialChunk: Uint8Array | null = null,
+  ): Promise<OpenBookResult> {
+    if (this.destroyed) {
+      throw new Error('PdfReaderEngine has been destroyed');
+    }
+
+    await this.closeBook();
+    if (this.destroyed) {
+      throw new Error('PdfReaderEngine was destroyed while opening book');
+    }
+
+    const pdfjs = await loadPdfJs();
+    this.pdfjs = pdfjs;
+    this.activeBookId = bookId ?? null;
+    this.progressTracker.reset();
+
+    const rangeTransport = createPdfRangeTransport(pdfjs, reader, initialChunk);
+    const loadingTask = pdfjs.getDocument({
+      range: rangeTransport,
+      rangeChunkSize: PDF_RANGE_CHUNK_SIZE,
+      disableAutoFetch: true,
+      disableStream: true,
+      cMapUrl: '/pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: '/pdfjs/standard_fonts/',
+      wasmUrl: '/pdfjs/wasm/',
+      useSystemFonts: true,
+    });
+    return this.finishOpeningDocument(loadingTask, initialCfi);
+  }
+
+  async exportFirstPageCover(maxWidth = 360): Promise<Uint8Array | null> {
+    if (this.destroyed || !this.pdfDoc) return null;
+    return capturePdfCoverThumbnail(this.pdfDoc, maxWidth);
+  }
+
+  private async finishOpeningDocument(
+    loadingTask: PDFDocumentLoadingTask,
+    initialCfi?: string | null,
+  ): Promise<OpenBookResult> {
     this.loadingTask = loadingTask;
 
     const pdfDoc = await loadingTask.promise;
@@ -456,7 +516,7 @@ export class PdfReaderEngine {
 
   async goTo(
     target: string | number | { fraction: number },
-    options: { recordHistory?: boolean } = {},
+    options: { recordHistory?: boolean; triggerBackPill?: boolean } = {},
   ): Promise<void> {
     if (!this.pdfDoc || this.slots.length === 0) return;
 
@@ -1383,8 +1443,9 @@ export class PdfReaderEngine {
       slot.el.style.setProperty('--scale-round-y', '1px');
 
       const canvas = slot.canvas;
-      const targetPixelW = Math.max(1, Math.floor(viewport.width * dpr));
-      const targetPixelH = Math.max(1, Math.floor(viewport.height * dpr));
+      const effectiveDpr = computeSafeCanvasDpr(viewport.width, viewport.height, dpr);
+      const targetPixelW = Math.max(1, Math.floor(viewport.width * effectiveDpr));
+      const targetPixelH = Math.max(1, Math.floor(viewport.height * effectiveDpr));
       const hasExistingBitmap =
         slot.renderedWidth > 0 && canvas.width > 0 && canvas.height > 0;
 
@@ -1406,7 +1467,7 @@ export class PdfReaderEngine {
         canvas: drawCanvas,
         canvasContext: ctx,
         viewport,
-        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+        transform: effectiveDpr !== 1 ? [effectiveDpr, 0, 0, effectiveDpr, 0, 0] : undefined,
       });
       slot.renderTask = renderTask;
 

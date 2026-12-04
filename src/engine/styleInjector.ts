@@ -221,6 +221,58 @@ pre::-webkit-scrollbar-thumb:hover,
 .reader-table-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(128, 134, 145, 0.56);
 }
+
+pre[data-reader-code-copy="1"] {
+  position: relative;
+}
+
+.reader-code-copy-btn {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  z-index: 2;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(128, 134, 145, 0.28);
+  background: rgba(246, 245, 242, 0.86);
+  color: #2b2e33;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html[data-reader-theme-mode="dark"] .reader-code-copy-btn {
+  background: rgba(34, 37, 42, 0.86);
+  color: #e4e6ea;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+pre[data-reader-code-copy="1"]:hover .reader-code-copy-btn,
+.reader-code-copy-btn:focus-visible,
+.reader-code-copy-btn[data-copied="1"] {
+  opacity: 1;
+}
+
+.reader-code-copy-btn:hover {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(59, 130, 246, 0.42);
+}
+
+.reader-code-copy-btn[data-copied="1"] {
+  background: rgba(22, 163, 74, 0.16);
+  border-color: rgba(22, 163, 74, 0.44);
+  color: #15803d;
+}
+
+html[data-reader-theme-mode="dark"] .reader-code-copy-btn[data-copied="1"] {
+  color: #86efac;
+}
 `.trim();
 
 /**

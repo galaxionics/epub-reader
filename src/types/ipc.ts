@@ -59,6 +59,22 @@ export const ipc = {
     return invoke<ArrayBuffer>('read_book_bytes', { bookId });
   },
 
+  getBookFileSize(bookId: string): Promise<number> {
+    return invoke<number>('get_book_file_size', { bookId });
+  },
+
+  readBookRange(bookId: string, offset: number, length: number): Promise<ArrayBuffer> {
+    return invoke<ArrayBuffer>('read_book_range', { bookId, offset, length });
+  },
+
+  saveBookCover(bookId: string, bytes: Uint8Array, ext = 'jpg'): Promise<string> {
+    return invoke<string>('save_book_cover', {
+      bookId,
+      bytes: Array.from(bytes),
+      ext,
+    });
+  },
+
   saveReadingProgress(bookId: string, cfi: string, progress: number): Promise<void> {
     return invoke<void>('save_reading_progress', { bookId, cfi, progress });
   },

@@ -1,17 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import { ChevronDown, ChevronUp, ListFilter, Search, X } from 'lucide-react';
-import type { PdfSearchMatch } from '../../engine/pdfSearch';
 import { SPRING_SNAPPY, TWEEN_EXIT } from '../../styles/motion';
 import styles from './PdfSearchBar.module.css';
+
+export interface SearchBarMatchItem {
+  id: string;
+  pageNumber?: number;
+  locationLabel?: string;
+  snippetBefore: string;
+  snippetMatch: string;
+  snippetAfter: string;
+}
 
 interface PdfSearchBarProps {
   open: boolean;
   query: string;
   searching: boolean;
   indexProgress: number; // 0..1
-  matches: PdfSearchMatch[];
+  matches: SearchBarMatchItem[];
   activeIndex: number;
+  placeholder?: string;
   onQueryChange: (query: string) => void;
   onNext: () => void;
   onPrev: () => void;
@@ -26,6 +35,7 @@ export function PdfSearchBar({
   indexProgress,
   matches,
   activeIndex,
+  placeholder = 'Find in book...',
   onQueryChange,
   onNext,
   onPrev,
@@ -90,8 +100,8 @@ export function PdfSearchBar({
                     }
                   }
                 }}
-                placeholder="Find in PDF..."
-                aria-label="Find in PDF"
+                placeholder={placeholder}
+                aria-label={placeholder}
               />
               {query && (
                 <button
@@ -171,7 +181,9 @@ export function PdfSearchBar({
                     className={`${styles.resultItem} ${isActive ? styles.resultItemActive : ''}`}
                     onClick={() => onSelectMatch(idx)}
                   >
-                    <span className={styles.resultPage}>Page {match.pageNumber}</span>
+                    <span className={styles.resultPage}>
+                      {match.locationLabel ?? `Page ${match.pageNumber ?? ''}`}
+                    </span>
                     <span className={styles.resultSnippet}>
                       {match.snippetBefore}
                       <mark className={styles.resultHighlight}>{match.snippetMatch}</mark>

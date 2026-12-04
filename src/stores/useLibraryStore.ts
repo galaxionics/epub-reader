@@ -28,6 +28,7 @@ export interface LibraryState {
   importBookFiles: (paths: string[]) => Promise<BookRecord[]>;
   removeBook: (bookId: string) => Promise<void>;
   relocateBook: (bookId: string, newPath: string) => Promise<BookRecord | null>;
+  setBookCoverPath: (bookId: string, coverPath: string) => void;
   setFolderModalOpen: (open: boolean) => void;
   clearError: () => void;
   clearScanSummary: () => void;
@@ -141,6 +142,11 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
   },
 
+  setBookCoverPath: (bookId, coverPath) => {
+    set({
+      books: get().books.map((b) => (b.id === bookId ? { ...b, coverPath } : b)),
+    });
+  },
   setFolderModalOpen: (open) => set({ folderModalOpen: open }),
   clearError: () => set({ error: null }),
   clearScanSummary: () => set({ lastScanSummary: null }),

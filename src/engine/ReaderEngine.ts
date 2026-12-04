@@ -16,6 +16,41 @@ import { ProgressTracker, type SaveProgressFn } from './progressTracker';
 import { applyFontScale, injectBaseStyles, updateViewportImageBound } from './styleInjector';
 import { applyTechBookGuards } from './techBookGuards';
 import { applyThemeToDocument } from './darkModeAdapter';
+import { NavigationHistory } from './navigationHistory';
+import { sanitizeExternalPdfUrl } from './pdfLinkLayer';
+import {
+  attachCodeBlockCopyButtons,
+  extractAndSanitizeFootnote,
+  isFootnoteLinkElement,
+  isSameEpubHistoryEntry,
+  type EpubFootnotePreview,
+  type EpubHistoryEntry,
+} from './epubFeatures';
+
+export type { EpubFootnotePreview } from './epubFeatures';
+
+export interface EpubHistoryState {
+  canGoBack: boolean;
+  canGoForward: boolean;
+  backLabel: string | null;
+}
+
+export interface EpubSearchMatch {
+  id: string;
+  cfi: string;
+  locationLabel: string;
+  snippetBefore: string;
+  snippetMatch: string;
+  snippetAfter: string;
+}
+
+export interface EpubSearchState {
+  query: string;
+  searching: boolean;
+  indexProgress: number;
+  matches: EpubSearchMatch[];
+  activeIndex: number;
+}
 
 const SCROLLED_MARGIN_PX = 24;
 const DEFAULT_MAX_WIDTH_PX = 720;
@@ -49,6 +84,11 @@ export interface ReaderEngineOptions {
   onImageClick?: (image: ForwardedImageClick) => void;
   onScrollStateChange?: (state: { scrolledDown: boolean; nearSectionEnd: boolean }) => void;
   onSaveProgress?: SaveProgressFn;
+  onHistoryChange?: (state: EpubHistoryState) => void;
+  onInternalJump?: (fromLabel: string) => void;
+  onFootnotePreview?: (footnote: EpubFootnotePreview) => void;
+  onSearchStateChange?: (state: EpubSearchState) => void;
+  onCodeCopied?: () => void;
   progressDebounceMs?: number;
   initialSettings?: ReaderSettings | null;
 }
@@ -116,6 +156,18 @@ export class ReaderEngine {
   private boundLoadListener: ((e: Event) => void) | null = null;
   private boundRelocateListener: ((e: Event) => void) | null = null;
   private boundScrollListener: (() => void) | null = null;
+  private boundLinkListener: ((e: Event) => void) | null = null;
+  private boundExternalLinkListener: ((e: Event) => void) | null = null;
+  private readonly history = new NavigationHistory<EpubHistoryEntry>(isSameEpubHistoryEntry, 50);
+  private currentCfi = '';
+  private currentSectionLabel = 'previous position';
+  private searchToken = 0;
+  private activeSearchQuery = '';
+  private searchMatches: EpubSearchMatch[] = [];
+  private activeSearchIndex = -1;
+  private isSearching = false;
+  private searchIndexProgress = 0;
+  private searchJumpRecorded = false;
   private lastScrollStart = 0;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private destroyed = false;
@@ -203,8 +255,40 @@ export class ReaderEngine {
       this.handleRelocate(detail);
     };
 
+    this.boundLinkListener = (evt: Event) => {
+      const custom = evt as CustomEvent<{ a?: Element; href?: string }>;
+      const a = custom.detail?.a;
+      const href = custom.detail?.href;
+      if (!href || !this.view?.book) return;
+
+      // Always take control so we can intercept footnotes and record jump history
+      evt.preventDefault();
+
+      if (a && isFootnoteLinkElement(a)) {
+        void this.tryPreviewFootnote(href);
+        return;
+      }
+
+      void this.goTo(href, { recordHistory: true, triggerBackPill: true });
+    };
+
+    this.boundExternalLinkListener = (evt: Event) => {
+      const custom = evt as CustomEvent<{ a?: Element; href?: string }>;
+      evt.preventDefault();
+      const safe = sanitizeExternalPdfUrl(custom.detail?.href);
+      if (safe) {
+        try {
+          window.open(safe, '_blank', 'noopener,noreferrer');
+        } catch {
+          // Ignore blocked popups
+        }
+      }
+    };
+
     view.addEventListener('load', this.boundLoadListener);
     view.addEventListener('relocate', this.boundRelocateListener);
+    view.addEventListener('link', this.boundLinkListener);
+    view.addEventListener('external-link', this.boundExternalLinkListener);
 
     const blobPart: BlobPart =
       bytes instanceof Uint8Array
@@ -254,14 +338,234 @@ export class ReaderEngine {
       await view.init({ showTextStart: true });
     }
 
+    this.history.clear();
+    this.emitHistoryState();
     this.progressTracker.setEnabled(true);
     return { toc, totalSections };
   }
 
-  async goTo(target: string | number | { fraction: number }): Promise<void> {
+  async goTo(
+    target: string | number | { fraction: number },
+    options: { recordHistory?: boolean; triggerBackPill?: boolean } = {},
+  ): Promise<void> {
     if (!this.view) return;
+    const fromCfi = this.currentCfi;
+    const fromLabel = this.currentSectionLabel || 'previous position';
+    if (options.recordHistory && fromCfi) {
+      this.history.push({ cfi: fromCfi, label: fromLabel });
+      this.emitHistoryState();
+    }
     await this.view.goTo(target);
     await this.progressTracker.flush();
+    if (options.triggerBackPill && fromCfi) {
+      this.options.onInternalJump?.(fromLabel);
+    }
+  }
+
+  getHistoryState(): EpubHistoryState {
+    const back = this.history.peekBack();
+    return {
+      canGoBack: this.history.canGoBack,
+      canGoForward: this.history.canGoForward,
+      backLabel: back?.label ?? null,
+    };
+  }
+
+  async goBack(): Promise<boolean> {
+    if (!this.view || !this.history.canGoBack) return false;
+    const entry = this.history.goBack({
+      cfi: this.currentCfi,
+      label: this.currentSectionLabel || 'previous position',
+    });
+    this.emitHistoryState();
+    if (!entry) return false;
+    await this.view.goTo(entry.cfi);
+    await this.progressTracker.flush();
+    return true;
+  }
+
+  async goForward(): Promise<boolean> {
+    if (!this.view || !this.history.canGoForward) return false;
+    const entry = this.history.goForward({
+      cfi: this.currentCfi,
+      label: this.currentSectionLabel || 'previous position',
+    });
+    this.emitHistoryState();
+    if (!entry) return false;
+    await this.view.goTo(entry.cfi);
+    await this.progressTracker.flush();
+    return true;
+  }
+
+  async search(rawQuery: string): Promise<void> {
+    if (!this.view) return;
+    const query = rawQuery.trim();
+    const token = ++this.searchToken;
+
+    if (!query) {
+      this.clearSearch();
+      return;
+    }
+
+    this.activeSearchQuery = query;
+    this.searchMatches = [];
+    this.activeSearchIndex = -1;
+    this.isSearching = true;
+    this.searchIndexProgress = 0.04;
+    this.searchJumpRecorded = false;
+    this.emitSearchState();
+
+    try {
+      const { Overlayer } = await import('../vendor/foliate-js/overlayer.js');
+      if (this.destroyed || this.searchToken !== token || !this.view) return;
+
+      let matchCounter = 0;
+      let jumpedToFirst = false;
+
+      for await (const item of this.view.search({
+        query,
+        draw: Overlayer.highlight,
+        drawOptions: { color: '#f59e0b' },
+      })) {
+        if (this.destroyed || this.searchToken !== token) return;
+
+        if (item === 'done') {
+          this.searchIndexProgress = 1;
+          break;
+        }
+        if ('progress' in item && typeof item.progress === 'number') {
+          this.searchIndexProgress = Math.max(0.05, Math.min(1, item.progress));
+          this.emitSearchState();
+          continue;
+        }
+        if ('subitems' in item && Array.isArray(item.subitems)) {
+          const chapterLabel =
+            (item.label ?? '').replace(/\s+/g, ' ').trim() || 'Section';
+          for (const sub of item.subitems) {
+            if (!sub?.cfi) continue;
+            this.searchMatches.push({
+              id: `epub-hit-${matchCounter++}`,
+              cfi: sub.cfi,
+              locationLabel: chapterLabel,
+              snippetBefore: sub.excerpt?.pre ?? '',
+              snippetMatch: sub.excerpt?.match ?? query,
+              snippetAfter: sub.excerpt?.post ?? '',
+            });
+            if (this.searchMatches.length >= 600) break;
+          }
+          if (!jumpedToFirst && this.searchMatches.length > 0) {
+            jumpedToFirst = true;
+            this.activeSearchIndex = 0;
+            this.emitSearchState();
+            await this.jumpToSearchMatch(0);
+          } else {
+            this.emitSearchState();
+          }
+          if (this.searchMatches.length >= 600) break;
+        }
+      }
+
+      if (this.destroyed || this.searchToken !== token) return;
+      this.isSearching = false;
+      this.searchIndexProgress = 1;
+      if (this.searchMatches.length > 0 && this.activeSearchIndex < 0) {
+        this.activeSearchIndex = 0;
+        await this.jumpToSearchMatch(0);
+      }
+      this.emitSearchState();
+    } catch (err) {
+      if (this.destroyed || this.searchToken !== token) return;
+      console.warn('[ReaderEngine] EPUB search failed:', err);
+      this.isSearching = false;
+      this.emitSearchState();
+    }
+  }
+
+  async nextSearchMatch(): Promise<void> {
+    if (this.searchMatches.length === 0) return;
+    const next = (this.activeSearchIndex + 1) % this.searchMatches.length;
+    await this.goToSearchMatch(next);
+  }
+
+  async prevSearchMatch(): Promise<void> {
+    if (this.searchMatches.length === 0) return;
+    const prev =
+      (this.activeSearchIndex - 1 + this.searchMatches.length) % this.searchMatches.length;
+    await this.goToSearchMatch(prev);
+  }
+
+  async goToSearchMatch(index: number): Promise<void> {
+    if (index < 0 || index >= this.searchMatches.length) return;
+    this.activeSearchIndex = index;
+    this.emitSearchState();
+    await this.jumpToSearchMatch(index);
+  }
+
+  clearSearch(): void {
+    this.searchToken++;
+    this.activeSearchQuery = '';
+    this.searchMatches = [];
+    this.activeSearchIndex = -1;
+    this.isSearching = false;
+    this.searchIndexProgress = 0;
+    this.searchJumpRecorded = false;
+    try {
+      this.view?.clearSearch?.();
+    } catch {
+      // Ignore
+    }
+    this.emitSearchState();
+  }
+
+  private async jumpToSearchMatch(index: number): Promise<void> {
+    const match = this.searchMatches[index];
+    if (!match || !this.view) return;
+    const shouldRecord = !this.searchJumpRecorded;
+    this.searchJumpRecorded = true;
+    await this.goTo(match.cfi, { recordHistory: shouldRecord });
+  }
+
+  private emitHistoryState(): void {
+    this.options.onHistoryChange?.(this.getHistoryState());
+  }
+
+  private emitSearchState(): void {
+    this.options.onSearchStateChange?.({
+      query: this.activeSearchQuery,
+      searching: this.isSearching,
+      indexProgress: this.searchIndexProgress,
+      matches: this.searchMatches,
+      activeIndex: this.activeSearchIndex,
+    });
+  }
+
+  private async tryPreviewFootnote(href: string): Promise<void> {
+    const book = this.view?.book;
+    if (!book?.resolveHref) {
+      await this.goTo(href, { recordHistory: true, triggerBackPill: true });
+      return;
+    }
+    try {
+      const resolved = book.resolveHref(href);
+      const section = resolved ? book.sections[resolved.index] : null;
+      if (!resolved || !section?.createDocument || !resolved.anchor) {
+        await this.goTo(href, { recordHistory: true, triggerBackPill: true });
+        return;
+      }
+      const targetDoc = await section.createDocument();
+      if (this.destroyed) return;
+      const anchorEl = resolved.anchor(targetDoc);
+      const preview = extractAndSanitizeFootnote(targetDoc, anchorEl, href);
+      if (preview) {
+        this.options.onFootnotePreview?.(preview);
+        return;
+      }
+    } catch (err) {
+      console.warn('[ReaderEngine] Footnote extraction fell back to jump:', err);
+    }
+    if (!this.destroyed) {
+      await this.goTo(href, { recordHistory: true, triggerBackPill: true });
+    }
   }
 
   async nextSection(): Promise<void> {
@@ -366,10 +670,24 @@ export class ReaderEngine {
         this.view.removeEventListener('relocate', this.boundRelocateListener);
         this.boundRelocateListener = null;
       }
+      if (this.boundLinkListener) {
+        this.view.removeEventListener('link', this.boundLinkListener);
+        this.boundLinkListener = null;
+      }
+      if (this.boundExternalLinkListener) {
+        this.view.removeEventListener('external-link', this.boundExternalLinkListener);
+        this.boundExternalLinkListener = null;
+      }
       if (this.boundScrollListener && this.view.renderer) {
         this.view.renderer.removeEventListener('scroll', this.boundScrollListener);
         this.boundScrollListener = null;
       }
+      this.searchToken++;
+      this.searchMatches = [];
+      this.activeSearchIndex = -1;
+      this.isSearching = false;
+      this.history.clear();
+      this.currentCfi = '';
       const book = this.view.book;
       try {
         this.view.close();
@@ -465,6 +783,11 @@ export class ReaderEngine {
     );
 
     this.applyFidelityPipeline(doc, this.currentSettings);
+    attachCodeBlockCopyButtons(doc, () => {
+      if (!this.destroyed) {
+        this.options.onCodeCopied?.();
+      }
+    });
 
     // Sync outer paginator background div with theme canvas color
     if (this.view?.renderer) {
@@ -511,14 +834,20 @@ export class ReaderEngine {
         : 0;
     const cfi = detail.cfi ?? '';
 
+    const tocLabel =
+      typeof detail.tocItem?.label === 'string'
+        ? detail.tocItem.label.replace(/\s+/g, ' ').trim() || null
+        : null;
+    if (cfi) {
+      this.currentCfi = cfi;
+    }
+    this.currentSectionLabel = tocLabel || `Section ${sectionIndex + 1}`;
+
     const location: ReadingLocation = {
       cfi,
       fraction,
       sectionIndex,
-      tocLabel:
-        typeof detail.tocItem?.label === 'string'
-          ? detail.tocItem.label.replace(/\s+/g, ' ').trim() || null
-          : null,
+      tocLabel,
       tocHref:
         typeof detail.tocItem?.href === 'string' ? detail.tocItem.href.trim() || null : null,
     };

@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
+## [v2.2.0] - 2026-12-04
+
+### Added
+- **大体积 PDF 流式分片读取与显存预算治理（性能跃升）**：
+  - Rust 后端新增零复制随机寻址接口 `get_book_file_size` 与 `read_book_range`（单次上限 8 MiB、安全 EOF 截断、不改写原文件）。
+  - 新增 `src/engine/pdfRangeTransport.ts` 接入 `pdfjs-dist` 原生 `PDFDataRangeTransport`：超过 `4 MiB` 的 PDF 自动启用按需分片加载（`256 KiB` 块 + `64 KiB` 首块），彻底消除整本 3× 内存峰值与大书首屏等待。
+  - 新增 `computeSafeCanvasDpr` 将单页离屏/主 Canvas 像素量限制在 `12M` 像素预算内，防止 4K 屏 + `200%` 缩放时显存暴涨卡顿。
+- **PDF 真实首页封面自动缓存**：
+  - 新增 Rust `save_book_cover` 与前端 `capturePdfCoverThumbnail`：首次打开无封面的 PDF 后，在后台将第 1 页渲染为轻量化 JPEG 缩略图写入 `$APPCACHE/covers/<book_id>.jpg` 并同步刷新书架状态，让 PDF 在书架上拥有高辨识度真实封面（绝不触碰原文件）。
+- **EPUB 与 PDF 核心阅读体验全面齐平**：
+  - **EPUB 书内全文搜索（`Ctrl+F`）**：基于 `foliate-js` `view.search()` 与 `Overlayer.highlight` 实现跨章流式搜索、章节高亮与上下文摘录列表，复用统一光学悬浮搜索条。
+  - **EPUB 跳转历史栈（`Alt+←/→` / 鼠标侧键 / 回跳胶囊）**：目录跳转、内部交叉引用与搜索定位自动记录 CFI 历史，支持一键回退至原阅读位置。
+  - **EPUB 脚注/尾注就地浮层预览（`FootnotePopover`）**：自动识别 `epub:type="noteref"`、`role="doc-noteref"` 及上标数字注记，采用轻量安全 HTML 净化提取在底部光学浮卡就地预览，并支持一键 `Jump to note` 跳转。
+  - **技术书 `<pre>` 代码块一键复制**：悬停 EPUB `<pre>` 代码块右上角轻浮极简 `Copy` 按钮，复制时自动剥离按钮文本并保持原缩进与行结构。
+- **桌面原生窗口状态记忆与快捷键速查面板**：
+  - 新增 `src-tauri/src/window_state.rs` 自动记忆并恢复主窗口尺寸、位置与最大化状态，内置多显示器可见性校验，拔掉外接屏绝不丢窗。
+  - 新增 `ShortcutsModal` 光学快捷键速查浮层（按 `?`、`Ctrl+/` 或点击顶栏键盘图标呼出），按当前格式动态展示 EPUB / PDF 快捷键。
+
+### Verification
+- 前端单元测试（`pnpm test`）：66 passed（6 test files，含 `v2.2.test.ts` 分片传输、像素预算、脚注净化、代码块复制与 CFI 历史栈测试）
+- Rust 后端单元测试（`cargo test`）：20 passed（含分片读取、封面缓存落盘、窗口状态持久化与多屏可见性校验测试）
+- TypeScript 类型检查（`pnpm exec tsc --noEmit`）、Vite 生产构建（`pnpm build`）与 Windows 正式版主程序/安装包构建（`pnpm tauri build`）全部零错误通过
+
+---
+
 ## [v2.1.0] - 2026-12-03
 
 ### Added
@@ -21,8 +46,11 @@ All notable changes to this project are documented in this file.
   - 激活 SQLite `settings.scope`（`book:<id>`），每本 PDF 独立持久化缩放、宽屏/固定宽、裁白边（`pdf_trim_margins`）与夜间样式（`pdf_dark_style`），主题全局同步。
   - 深色模式下新增 PDF `Soft Paper`（护眼微暗纸面）与 `Midnight Ink`（暖炭静谧墨夜）双段切换，并升级纸页双层微阴影、微光加载骨架与双缓冲零闪烁重绘。
 
+### Fixed
+- 修复打开 PDF 时因按书加载配置触发 `App` 重渲染传递内联 `onExit` 回调，导致 `ReaderPage` 开书 `useEffect` 无限销毁重建并停留在 `Preparing pages...` 的问题（通过 `useCallback` 稳定回调、`ref` 桥接与严格收窄依赖列表根治，并补充回归测试）。
+
 ### Verification
-- 前端单元测试（`pnpm test`）：58 passed（5 test files，含 `pdf-v2.1.test.ts` 历史栈、印刷页码、裁白边算法、链接安全与跨行中英文搜索测试）
+- 前端单元测试（`pnpm test`）：59 passed（5 test files，含 `pdf-v2.1.test.ts` 历史栈、印刷页码、裁白边算法、链接安全、跨行中英文搜索与开书稳定性回归测试）
 - Rust 后端单元测试（`cargo test`）：17 passed（含 `pdf_trim_margins` / `pdf_dark_style` 旧库迁移与单书 scope 隔离测试）
 - TypeScript 类型检查（`pnpm exec tsc --noEmit`）、Vite 生产构建（`pnpm build`）与 Windows 正式版主程序/安装包构建（`pnpm tauri build`）全部零错误通过
 

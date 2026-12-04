@@ -7,14 +7,20 @@ import { ipc, isIpcError } from '../types/ipc';
 import type { BookFormat, BookRecord } from '../types/library';
 import type { WidthMode } from '../types/reader';
 import { SPRING_SMOOTH, TWEEN_EXIT, TWEEN_FADE } from '../styles/motion';
-import { ReaderEngine, type ReaderEngineOptions } from '../engine/ReaderEngine';
+import {
+  ReaderEngine,
+  type EpubFootnotePreview,
+  type ReaderEngineOptions,
+} from '../engine/ReaderEngine';
 import {
   PdfReaderEngine,
-  type PdfHistoryState,
   type PdfReaderEngineOptions,
-  type PdfSearchState,
   type PdfTextSelection,
 } from '../engine/PdfReaderEngine';
+import {
+  PDF_INITIAL_CHUNK_BYTES,
+  PDF_STREAMING_THRESHOLD_BYTES,
+} from '../engine/pdfRangeTransport';
 import type { ForwardedImageClick, ForwardedKeyEvent } from '../engine/eventBridge';
 import { useReaderStore } from '../stores/useReaderStore';
 import { useSettingsStore } from '../stores/useSettingsStore';
@@ -26,9 +32,25 @@ import { ChapterFooterNav } from '../components/reader/ChapterFooterNav';
 import { ImageLightbox } from '../components/reader/ImageLightbox';
 import { PdfSelectionToolbar } from '../components/reader/PdfSelectionToolbar';
 import { PdfPageJumpPopover } from '../components/reader/PdfPageJumpPopover';
-import { PdfSearchBar } from '../components/reader/PdfSearchBar';
+import { PdfSearchBar, type SearchBarMatchItem } from '../components/reader/PdfSearchBar';
+import { FootnotePopover } from '../components/reader/FootnotePopover';
+import { ShortcutsModal } from '../components/reader/ShortcutsModal';
 import { SPRING_SNAPPY } from '../styles/motion';
 import styles from './ReaderPage.module.css';
+
+interface UnifiedHistoryState {
+  canGoBack: boolean;
+  canGoForward: boolean;
+  backLabel: string | null;
+}
+
+interface UnifiedSearchState {
+  query: string;
+  searching: boolean;
+  indexProgress: number;
+  matches: SearchBarMatchItem[];
+  activeIndex: number;
+}
 
 function getFileName(path: string): string {
   const parts = path.split(/[\\/]/);
@@ -74,17 +96,17 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const [pdfSelection, setPdfSelection] = useState<PdfTextSelection | null>(null);
   const [pdfCopiedMode, setPdfCopiedMode] = useState<'standard' | 'unwrap' | null>(null);
   const [scrollActive, setScrollActive] = useState(false);
-  const [pdfHistory, setPdfHistory] = useState<PdfHistoryState>({
+  const [navHistory, setNavHistory] = useState<UnifiedHistoryState>({
     canGoBack: false,
     canGoForward: false,
-    backPage: null,
+    backLabel: null,
   });
   const [pdfPageLabels, setPdfPageLabels] = useState<string[] | null>(null);
   const [pageJumpOpen, setPageJumpOpen] = useState(false);
   const [zoomHudScale, setZoomHudScale] = useState<number | null>(null);
-  const [pdfSearchOpen, setPdfSearchOpen] = useState(false);
-  const [pdfSearchQuery, setPdfSearchQuery] = useState('');
-  const [pdfSearchState, setPdfSearchState] = useState<PdfSearchState>({
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchState, setSearchState] = useState<UnifiedSearchState>({
     query: '',
     searching: false,
     indexProgress: 0,
@@ -92,7 +114,9 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     activeIndex: -1,
   });
   const [hoverExternalUrl, setHoverExternalUrl] = useState<string | null>(null);
-  const [jumpBackFromPage, setJumpBackFromPage] = useState<number | null>(null);
+  const [jumpBackLabel, setJumpBackLabel] = useState<string | null>(null);
+  const [footnotePreview, setFootnotePreview] = useState<EpubFootnotePreview | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ReaderEngine | PdfReaderEngine | null>(null);
@@ -105,8 +129,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const hoveringTopBarRef = useRef(false);
   const lightboxImageRef = useRef<ForwardedImageClick | null>(null);
   const pageJumpOpenRef = useRef(false);
-  const pdfSearchOpenRef = useRef(false);
+  const searchOpenRef = useRef(false);
+  const footnotePreviewRef = useRef<EpubFootnotePreview | null>(null);
+  const shortcutsOpenRef = useRef(false);
   const bottomHoverRef = useRef(false);
+  const bookCoverPathRef = useRef<string | null>(book.coverPath);
 
   // Latest-callback refs so book-opening effect never tears down on UI/settings updates
   const handleShortcutRef = useRef<(e: ForwardedKeyEvent) => void>(() => {});
@@ -115,45 +142,44 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const showPdfCopyFeedbackRef = useRef<(mode: 'standard' | 'unwrap') => void>(() => {});
   const pulseScrollHairlineRef = useRef<() => void>(() => {});
   const flashZoomHudRef = useRef<(nextScale: number) => void>(() => {});
-  const flashJumpBackPillRef = useRef<(fromPage: number) => void>(() => {});
+  const flashJumpBackPillRef = useRef<(label: string) => void>(() => {});
 
   lightboxImageRef.current = lightboxImage;
   pageJumpOpenRef.current = pageJumpOpen;
-  pdfSearchOpenRef.current = pdfSearchOpen;
+  searchOpenRef.current = searchOpen;
+  footnotePreviewRef.current = footnotePreview;
+  shortcutsOpenRef.current = shortcutsOpen;
+  bookCoverPathRef.current = book.coverPath;
 
-  const flashJumpBackPill = useCallback((fromPage: number) => {
-    setJumpBackFromPage(fromPage);
+  const flashJumpBackPill = useCallback((label: string) => {
+    setJumpBackLabel(label);
     if (jumpBackTimerRef.current) {
       clearTimeout(jumpBackTimerRef.current);
     }
     jumpBackTimerRef.current = setTimeout(() => {
       jumpBackTimerRef.current = null;
-      setJumpBackFromPage(null);
+      setJumpBackLabel(null);
     }, 4500);
   }, []);
 
-  const handleClosePdfSearch = useCallback(() => {
-    setPdfSearchOpen(false);
-    setPdfSearchQuery('');
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery('');
     if (searchDebounceTimerRef.current) {
       clearTimeout(searchDebounceTimerRef.current);
       searchDebounceTimerRef.current = null;
     }
-    if (engineRef.current instanceof PdfReaderEngine) {
-      engineRef.current.clearSearch();
-    }
+    engineRef.current?.clearSearch();
   }, []);
 
-  const handlePdfSearchQueryChange = useCallback((nextQuery: string) => {
-    setPdfSearchQuery(nextQuery);
+  const handleSearchQueryChange = useCallback((nextQuery: string) => {
+    setSearchQuery(nextQuery);
     if (searchDebounceTimerRef.current) {
       clearTimeout(searchDebounceTimerRef.current);
     }
     searchDebounceTimerRef.current = setTimeout(() => {
       searchDebounceTimerRef.current = null;
-      if (engineRef.current instanceof PdfReaderEngine) {
-        void engineRef.current.search(nextQuery);
-      }
+      void engineRef.current?.search(nextQuery);
     }, 180);
   }, []);
 
@@ -275,8 +301,12 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (pdfSearchOpenRef.current) {
-          handleClosePdfSearch();
+        if (shortcutsOpenRef.current) {
+          setShortcutsOpen(false);
+        } else if (footnotePreviewRef.current) {
+          setFootnotePreview(null);
+        } else if (searchOpenRef.current) {
+          handleCloseSearch();
         } else if (pageJumpOpenRef.current) {
           setPageJumpOpen(false);
         } else if (lightboxImageRef.current) {
@@ -296,6 +326,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       if (lightboxImageRef.current) return;
 
       if (e.ctrlKey || e.metaKey) {
+        if (e.key === '/' || e.key === '?') {
+          e.preventDefault();
+          setShortcutsOpen((prev) => !prev);
+          return;
+        }
         if (
           e.shiftKey &&
           (e.key === 'c' || e.key === 'C') &&
@@ -306,15 +341,17 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           void engine.copySelection('unwrap');
           return;
         }
-        if ((e.key === 'f' || e.key === 'F') && bookFormat === 'pdf') {
+        if (e.key === 'f' || e.key === 'F') {
           e.preventDefault();
           setPageJumpOpen(false);
-          setPdfSearchOpen(true);
+          setShortcutsOpen(false);
+          setSearchOpen(true);
           return;
         }
         if ((e.key === 'g' || e.key === 'G') && bookFormat === 'pdf') {
           e.preventDefault();
-          setPdfSearchOpen(false);
+          setSearchOpen(false);
+          setShortcutsOpen(false);
           setPageJumpOpen((prev) => !prev);
           return;
         }
@@ -352,9 +389,10 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       }
 
       if (e.altKey) {
-        if (engine instanceof PdfReaderEngine) {
+        if (engine) {
           if (e.key === 'ArrowLeft') {
             e.preventDefault();
+            setJumpBackLabel(null);
             void engine.goBack();
             return;
           }
@@ -366,6 +404,14 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         }
         return;
       }
+
+      if (e.key === '?' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+        return;
+      }
+
+      if (shortcutsOpenRef.current) return;
 
       if (e.key === 't' || e.key === 'T') {
         e.preventDefault();
@@ -387,8 +433,15 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       if (!engine) return;
 
-      // Do not hijack scroll/navigation keys while TOC drawer, Appearance, or Page Jump is open
-      if (store.tocOpen || store.appearanceOpen || pageJumpOpenRef.current) return;
+      // Do not hijack scroll/navigation keys while TOC drawer, Appearance, Footnote, or Page Jump is open
+      if (
+        store.tocOpen ||
+        store.appearanceOpen ||
+        pageJumpOpenRef.current ||
+        footnotePreviewRef.current
+      ) {
+        return;
+      }
 
       if (e.key === 'ArrowDown' && !e.shiftKey) {
         e.preventDefault();
@@ -437,7 +490,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         void engine.scrollToSectionBottom();
       }
     },
-    [bookFormat, handleExit, flashZoomHud, handleClosePdfSearch],
+    [bookFormat, handleExit, flashZoomHud, handleCloseSearch],
   );
 
   handleShortcutRef.current = handleShortcut;
@@ -480,12 +533,13 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
     const onMouseMove = (e: MouseEvent) => handlePointerY(e.clientY);
 
-    // Windows mouse Back/Forward side buttons (buttons 3 & 4) navigate PDF jump history
+    // Windows mouse Back/Forward side buttons (buttons 3 & 4) navigate EPUB & PDF jump history
     const onMouseUp = (e: MouseEvent) => {
       const engine = engineRef.current;
-      if (!(engine instanceof PdfReaderEngine)) return;
+      if (!engine) return;
       if (e.button === 3) {
         e.preventDefault();
+        setJumpBackLabel(null);
         void engine.goBack();
       } else if (e.button === 4) {
         e.preventDefault();
@@ -547,6 +601,36 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           await ipc.saveReadingProgress(bookId, cfi, progress);
         }
       },
+      onHistoryChange: (state) => {
+        if (!cancelled) {
+          setNavHistory({
+            canGoBack: state.canGoBack,
+            canGoForward: state.canGoForward,
+            backLabel: state.backLabel,
+          });
+        }
+      },
+      onInternalJump: (fromLabel) => {
+        if (!cancelled) {
+          flashJumpBackPillRef.current(fromLabel);
+        }
+      },
+      onFootnotePreview: (footnote) => {
+        if (!cancelled) {
+          setFootnotePreview(footnote);
+        }
+      },
+      onSearchStateChange: (state) => {
+        if (!cancelled) {
+          setSearchState({
+            query: state.query,
+            searching: state.searching,
+            indexProgress: state.indexProgress,
+            matches: state.matches,
+            activeIndex: state.activeIndex,
+          });
+        }
+      },
     };
 
     const isPdf =
@@ -565,7 +649,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       },
       onHistoryChange: (state) => {
         if (!cancelled) {
-          setPdfHistory(state);
+          setNavHistory({
+            canGoBack: state.canGoBack,
+            canGoForward: state.canGoForward,
+            backLabel: state.backPage ? `Page ${state.backPage}` : null,
+          });
         }
       },
       onPageLabelsLoaded: (labels) => {
@@ -590,12 +678,18 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       },
       onInternalJump: (fromPage, toPage) => {
         if (!cancelled && fromPage !== toPage) {
-          flashJumpBackPillRef.current(fromPage);
+          flashJumpBackPillRef.current(`Page ${fromPage}`);
         }
       },
       onSearchStateChange: (state) => {
         if (!cancelled) {
-          setPdfSearchState(state);
+          setSearchState({
+            query: state.query,
+            searching: state.searching,
+            indexProgress: state.indexProgress,
+            matches: state.matches,
+            activeIndex: state.activeIndex,
+          });
         }
       },
     };
@@ -613,16 +707,72 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         } else {
           useSettingsStore.getState().restoreGlobalSettings();
         }
-        const bytes = await ipc.readBookBytes(book.id);
-        if (cancelled) return;
-        const result = await engine.openBook(
-          bytes,
-          getFileName(book.filePath),
-          book.lastCfi,
-          book.id,
-        );
+
+        let result;
+        if (isPdf && engine instanceof PdfReaderEngine && isTauri) {
+          const fileSize = await ipc.getBookFileSize(book.id);
+          if (cancelled) return;
+          if (fileSize > PDF_STREAMING_THRESHOLD_BYTES) {
+            const initialLen = Math.min(PDF_INITIAL_CHUNK_BYTES, fileSize);
+            const initialBuf = await ipc.readBookRange(book.id, 0, initialLen);
+            if (cancelled) return;
+            result = await engine.openBookFromRange(
+              {
+                fileSize,
+                readRange: async (offset, length) => {
+                  const buf = await ipc.readBookRange(book.id, offset, length);
+                  return new Uint8Array(buf);
+                },
+              },
+              getFileName(book.filePath),
+              book.lastCfi,
+              book.id,
+              new Uint8Array(initialBuf),
+            );
+          } else {
+            const bytes = await ipc.readBookBytes(book.id);
+            if (cancelled) return;
+            result = await engine.openBook(
+              bytes,
+              getFileName(book.filePath),
+              book.lastCfi,
+              book.id,
+            );
+          }
+        } else {
+          const bytes = await ipc.readBookBytes(book.id);
+          if (cancelled) return;
+          result = await engine.openBook(
+            bytes,
+            getFileName(book.filePath),
+            book.lastCfi,
+            book.id,
+          );
+        }
+
         if (!cancelled) {
           useReaderStore.getState().setBookReady(result.toc, result.totalSections);
+          // Cache real PDF first-page cover thumbnail in background if missing
+          if (
+            isPdf &&
+            engine instanceof PdfReaderEngine &&
+            isTauri &&
+            !bookCoverPathRef.current
+          ) {
+            void engine
+              .exportFirstPageCover(360)
+              .then(async (thumbBytes) => {
+                if (cancelled || !thumbBytes || thumbBytes.byteLength === 0) return;
+                const savedPath = await ipc.saveBookCover(book.id, thumbBytes, 'jpg');
+                if (!cancelled && savedPath) {
+                  bookCoverPathRef.current = savedPath;
+                  useLibraryStore.getState().setBookCoverPath(book.id, savedPath);
+                }
+              })
+              .catch((err) => {
+                console.warn('[ReaderPage] Failed to cache PDF cover thumbnail:', err);
+              });
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -671,12 +821,14 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       setScrollActive(false);
       setZoomHudScale(null);
       setPageJumpOpen(false);
-      setPdfSearchOpen(false);
-      setPdfSearchQuery('');
+      setSearchOpen(false);
+      setSearchQuery('');
       setHoverExternalUrl(null);
-      setJumpBackFromPage(null);
+      setJumpBackLabel(null);
+      setFootnotePreview(null);
+      setShortcutsOpen(false);
       setPdfPageLabels(null);
-      setPdfHistory({ canGoBack: false, canGoForward: false, backPage: null });
+      setNavHistory({ canGoBack: false, canGoForward: false, backLabel: null });
       useSettingsStore.getState().restoreGlobalSettings();
       void engine.destroy();
     };
@@ -760,47 +912,35 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         }
         tocOpen={tocOpen}
         appearanceOpen={appearanceOpen}
-        searchOpen={pdfSearchOpen}
+        searchOpen={searchOpen}
+        shortcutsOpen={shortcutsOpen}
         widthMode={activeWidthMode}
-        canGoBack={bookFormat === 'pdf' ? pdfHistory.canGoBack : false}
-        canGoForward={bookFormat === 'pdf' ? pdfHistory.canGoForward : false}
+        canGoBack={navHistory.canGoBack}
+        canGoForward={navHistory.canGoForward}
         onBack={() => void handleExit()}
-        onHistoryBack={
-          bookFormat === 'pdf'
-            ? () => {
-                if (engineRef.current instanceof PdfReaderEngine) {
-                  setJumpBackFromPage(null);
-                  void engineRef.current.goBack();
-                }
-              }
-            : undefined
-        }
-        onHistoryForward={
-          bookFormat === 'pdf'
-            ? () => {
-                if (engineRef.current instanceof PdfReaderEngine) {
-                  void engineRef.current.goForward();
-                }
-              }
-            : undefined
-        }
+        onHistoryBack={() => {
+          setJumpBackLabel(null);
+          void engineRef.current?.goBack();
+        }}
+        onHistoryForward={() => {
+          void engineRef.current?.goForward();
+        }}
         onToggleToc={() => useReaderStore.getState().toggleToc()}
-        onToggleSearch={
-          bookFormat === 'pdf'
-            ? () => {
-                if (pdfSearchOpen) {
-                  handleClosePdfSearch();
-                } else {
-                  setPageJumpOpen(false);
-                  setPdfSearchOpen(true);
-                }
-              }
-            : undefined
-        }
+        onToggleSearch={() => {
+          if (searchOpen) {
+            handleCloseSearch();
+          } else {
+            setPageJumpOpen(false);
+            setShortcutsOpen(false);
+            setSearchOpen(true);
+          }
+        }}
+        onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
         onOpenPageJump={
           bookFormat === 'pdf' && nav.totalSections > 1
             ? () => {
-                setPdfSearchOpen(false);
+                setSearchOpen(false);
+                setShortcutsOpen(false);
                 setPageJumpOpen((prev) => !prev);
               }
             : undefined
@@ -827,7 +967,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         pageLabels={pdfPageLabels}
         onRenderThumbnail={bookFormat === 'pdf' ? handleRenderPdfThumbnail : undefined}
         onSelect={(href) => {
-          void engineRef.current?.goTo(href);
+          void engineRef.current?.goTo(href, { recordHistory: true });
           useReaderStore.getState().setTocOpen(false);
         }}
         onSelectPage={(pageNum) => {
@@ -894,33 +1034,41 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         />
       )}
 
-      {bookFormat === 'pdf' && (
-        <PdfSearchBar
-          open={pdfSearchOpen}
-          query={pdfSearchQuery}
-          searching={pdfSearchState.searching}
-          indexProgress={pdfSearchState.indexProgress}
-          matches={pdfSearchState.matches}
-          activeIndex={pdfSearchState.activeIndex}
-          onQueryChange={handlePdfSearchQueryChange}
-          onNext={() => {
-            if (engineRef.current instanceof PdfReaderEngine) {
-              void engineRef.current.nextSearchMatch();
-            }
-          }}
-          onPrev={() => {
-            if (engineRef.current instanceof PdfReaderEngine) {
-              void engineRef.current.prevSearchMatch();
-            }
-          }}
-          onSelectMatch={(idx) => {
-            if (engineRef.current instanceof PdfReaderEngine) {
-              void engineRef.current.goToSearchMatch(idx, true);
-            }
-          }}
-          onClose={handleClosePdfSearch}
-        />
-      )}
+      <PdfSearchBar
+        open={searchOpen}
+        query={searchQuery}
+        searching={searchState.searching}
+        indexProgress={searchState.indexProgress}
+        matches={searchState.matches}
+        activeIndex={searchState.activeIndex}
+        placeholder={bookFormat === 'pdf' ? 'Find in PDF...' : 'Find in book...'}
+        onQueryChange={handleSearchQueryChange}
+        onNext={() => void engineRef.current?.nextSearchMatch()}
+        onPrev={() => void engineRef.current?.prevSearchMatch()}
+        onSelectMatch={(idx) => {
+          if (engineRef.current instanceof PdfReaderEngine) {
+            void engineRef.current.goToSearchMatch(idx, true);
+          } else {
+            void engineRef.current?.goToSearchMatch(idx);
+          }
+        }}
+        onClose={handleCloseSearch}
+      />
+
+      <FootnotePopover
+        footnote={footnotePreview}
+        onJumpToNote={(href) => {
+          setFootnotePreview(null);
+          void engineRef.current?.goTo(href, { recordHistory: true, triggerBackPill: true });
+        }}
+        onClose={() => setFootnotePreview(null)}
+      />
+
+      <ShortcutsModal
+        open={shortcutsOpen}
+        bookFormat={bookFormat}
+        onClose={() => setShortcutsOpen(false)}
+      />
 
       <AnimatePresence>
         {zoomHudScale !== null && (
@@ -937,26 +1085,27 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           </m.div>
         )}
 
-        {zoomHudScale === null && jumpBackFromPage !== null && pdfHistory.canGoBack && (
-          <m.button
-            key="pdf-jump-back-pill"
-            type="button"
-            className={styles.jumpBackPill}
-            initial={{ opacity: 0, x: '-50%', y: 10, scale: 0.94 }}
-            animate={{ opacity: 1, x: '-50%', y: 0, scale: 1, transition: SPRING_SNAPPY }}
-            exit={{ opacity: 0, x: '-50%', y: 6, scale: 0.95, transition: TWEEN_EXIT }}
-            onClick={() => {
-              setJumpBackFromPage(null);
-              if (engineRef.current instanceof PdfReaderEngine) {
-                void engineRef.current.goBack();
-              }
-            }}
-          >
-            <ArrowLeft size={13} />
-            <span>Back to Page {jumpBackFromPage}</span>
-            <span className={styles.jumpBackHint}>Alt+←</span>
-          </m.button>
-        )}
+        {zoomHudScale === null &&
+          footnotePreview === null &&
+          jumpBackLabel !== null &&
+          navHistory.canGoBack && (
+            <m.button
+              key="reader-jump-back-pill"
+              type="button"
+              className={styles.jumpBackPill}
+              initial={{ opacity: 0, x: '-50%', y: 10, scale: 0.94 }}
+              animate={{ opacity: 1, x: '-50%', y: 0, scale: 1, transition: SPRING_SNAPPY }}
+              exit={{ opacity: 0, x: '-50%', y: 6, scale: 0.95, transition: TWEEN_EXIT }}
+              onClick={() => {
+                setJumpBackLabel(null);
+                void engineRef.current?.goBack();
+              }}
+            >
+              <ArrowLeft size={13} />
+              <span>Back to {jumpBackLabel}</span>
+              <span className={styles.jumpBackHint}>Alt+←</span>
+            </m.button>
+          )}
 
         {hoverExternalUrl && (
           <m.div

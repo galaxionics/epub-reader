@@ -527,6 +527,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_book_cover_path(&self, book_id: &str, cover_path: &str) -> AppResult<()> {
+        let affected = self.conn.execute(
+            "UPDATE books SET cover_path = ?1 WHERE id = ?2",
+            params![cover_path, book_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("Book {book_id} not found")));
+        }
+        Ok(())
+    }
+
     pub fn touch_book_opened(&self, book_id: &str, opened_at: i64) -> AppResult<()> {
         let affected = self.conn.execute(
             "UPDATE books SET last_opened_at = ?1, status = 'ok' WHERE id = ?2",
