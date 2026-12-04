@@ -16,6 +16,26 @@ import {
   unwrapPdfLineBreaks,
   writeTextToClipboard,
 } from './pdfTextCopy';
+import {
+  isSamePdfHistoryEntry,
+  NavigationHistory,
+  type PdfHistoryEntry,
+} from './navigationHistory';
+import {
+  computeCroppedPageGeometry,
+  detectPdfDocumentMarginCrop,
+  hasEffectiveMarginCrop,
+  NO_MARGIN_CROP,
+  type PdfMarginCrop,
+} from './pdfMarginTrim';
+import { renderPdfLinkAnnotations } from './pdfLinkLayer';
+import {
+  buildPdfPageSearchIndex,
+  computeMatchHighlightRects,
+  searchPdfPageIndex,
+  type PdfPageSearchIndex,
+  type PdfSearchMatch,
+} from './pdfSearch';
 import './pdfReader.css';
 
 export interface PdfTextSelection {
@@ -24,9 +44,29 @@ export interface PdfTextSelection {
   rect: DOMRect;
 }
 
+export interface PdfHistoryState {
+  canGoBack: boolean;
+  canGoForward: boolean;
+  backPage: number | null;
+}
+
+export interface PdfSearchState {
+  query: string;
+  searching: boolean;
+  indexProgress: number;
+  matches: PdfSearchMatch[];
+  activeIndex: number;
+}
+
 export interface PdfReaderEngineOptions extends ReaderEngineOptions {
   onTextSelectionChange?: (selection: PdfTextSelection | null) => void;
   onTextCopied?: (mode: 'standard' | 'unwrap') => void;
+  onHistoryChange?: (state: PdfHistoryState) => void;
+  onPageLabelsLoaded?: (labels: string[] | null) => void;
+  onRequestZoomDelta?: (delta: number) => void;
+  onLinkHoverUrl?: (url: string | null) => void;
+  onInternalJump?: (fromPage: number, toPage: number) => void;
+  onSearchStateChange?: (state: PdfSearchState) => void;
 }
 
 const DEFAULT_MAX_WIDTH_PX = 720;
@@ -95,12 +135,17 @@ interface ResolvedOutlineEntry {
 interface PageSlot {
   pageNumber: number;
   el: HTMLDivElement;
+  stageEl: HTMLDivElement;
   canvas: HTMLCanvasElement;
+  searchLayerEl: HTMLDivElement;
   textLayerEl: HTMLDivElement;
+  linkLayerEl: HTMLDivElement;
+  textDivs: HTMLElement[];
   aspectRatio: number; // height / width
   baseWidth: number; // viewport width at scale 1
   renderedWidth: number;
   renderedDpr: number;
+  renderedCropKey: string;
   renderTask: RenderTask | null;
   textLayer: TextLayer | null;
   renderToken: number;
@@ -150,6 +195,20 @@ export class PdfReaderEngine {
 
   private outlineDestMap = new Map<string, string | unknown[] | null>();
   private outlinePageIndex: ResolvedOutlineEntry[] = [];
+  private pageLabels: string[] | null = null;
+  private readonly history = new NavigationHistory<PdfHistoryEntry>(isSamePdfHistoryEntry, 50);
+  private lastWheelZoomAt = 0;
+  private detectedMarginCrop: PdfMarginCrop | null = null;
+  private marginDetectionInFlight = false;
+  private lastAppliedTrimMargins = false;
+
+  private searchIndexCache = new Map<number, PdfPageSearchIndex>();
+  private searchAc: AbortController | null = null;
+  private activeSearchQuery = '';
+  private searchMatches: PdfSearchMatch[] = [];
+  private activeSearchIndex = -1;
+  private isSearching = false;
+  private searchIndexProgress = 0;
 
   private activeBookId: string | null = null;
   private currentSettings: ReaderSettings | null;
@@ -259,25 +318,42 @@ export class PdfReaderEngine {
       slotEl.style.width = `${targetWidth}px`;
       slotEl.style.height = `${Math.round(targetWidth * defaultAspect)}px`;
 
+      const stageEl = document.createElement('div');
+      stageEl.className = 'pdf-page-stage';
+
       const canvas = document.createElement('canvas');
       canvas.className = 'pdf-page-canvas';
+
+      const searchLayerEl = document.createElement('div');
+      searchLayerEl.className = 'pdf-search-layer';
 
       const textLayerEl = document.createElement('div');
       textLayerEl.className = 'pdf-text-layer';
 
-      slotEl.appendChild(canvas);
-      slotEl.appendChild(textLayerEl);
+      const linkLayerEl = document.createElement('div');
+      linkLayerEl.className = 'pdf-link-layer';
+
+      stageEl.appendChild(canvas);
+      stageEl.appendChild(searchLayerEl);
+      stageEl.appendChild(textLayerEl);
+      stageEl.appendChild(linkLayerEl);
+      slotEl.appendChild(stageEl);
       columnEl.appendChild(slotEl);
 
       this.slots.push({
         pageNumber,
         el: slotEl,
+        stageEl,
         canvas,
+        searchLayerEl,
         textLayerEl,
+        linkLayerEl,
+        textDivs: [],
         aspectRatio: defaultAspect,
         baseWidth: 0,
         renderedWidth: 0,
         renderedDpr: 0,
+        renderedCropKey: '',
         renderTask: null,
         textLayer: null,
         renderToken: 0,
@@ -285,6 +361,7 @@ export class PdfReaderEngine {
     }
 
     this.attachSelectionHandlers(scrollEl);
+    scrollEl.addEventListener('wheel', this.handleWheel, { passive: false });
 
     // Observe page slots entering/leaving the viewport neighborhood
     this.observer = new IntersectionObserver(
@@ -329,6 +406,22 @@ export class PdfReaderEngine {
     const toc = await this.buildOutlineToc(pdfDoc);
     this.options.onTocLoaded?.(toc);
 
+    // Load PDF printed page labels (e.g. `iv`, `1`) asynchronously without blocking open
+    this.pageLabels = null;
+    this.history.clear();
+    this.emitHistoryState();
+    void pdfDoc
+      .getPageLabels()
+      .then((labels) => {
+        if (!this.destroyed && this.pdfDoc === pdfDoc) {
+          this.pageLabels = labels && labels.length === pdfDoc.numPages ? labels : null;
+          this.options.onPageLabelsLoaded?.(this.pageLabels);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: fall back to physical 1-based page numbers
+      });
+
     // Restore saved page + scroll offset before enabling progress persistence
     const saved = parsePdfAnchor(initialCfi);
     if (saved) {
@@ -350,10 +443,21 @@ export class PdfReaderEngine {
     // Resolve outline page indices in background for active chapter tracking
     void this.resolveOutlinePageMap(pdfDoc, toc);
 
+    // If this PDF has per-book Auto Margin Trim enabled, detect print margins asynchronously
+    this.detectedMarginCrop = null;
+    this.marginDetectionInFlight = false;
+    this.lastAppliedTrimMargins = Boolean(this.currentSettings?.pdfTrimMargins);
+    if (this.lastAppliedTrimMargins) {
+      void this.ensureMarginCropDetected();
+    }
+
     return { toc, totalSections: pdfDoc.numPages };
   }
 
-  async goTo(target: string | number | { fraction: number }): Promise<void> {
+  async goTo(
+    target: string | number | { fraction: number },
+    options: { recordHistory?: boolean } = {},
+  ): Promise<void> {
     if (!this.pdfDoc || this.slots.length === 0) return;
 
     let pageNumber: number | null = null;
@@ -374,16 +478,336 @@ export class PdfReaderEngine {
         yRatio = parsedAnchor.yRatio;
       } else if (this.outlineDestMap.has(target)) {
         const dest = this.outlineDestMap.get(target);
-        pageNumber = await this.resolveDestToPageNumber(this.pdfDoc, dest);
+        const resolved = await this.resolveDestToTarget(this.pdfDoc, dest);
+        if (resolved) {
+          pageNumber = resolved.pageNumber;
+          yRatio = resolved.yRatio;
+        }
       }
     }
 
     if (pageNumber !== null) {
-      this.scrollToPageImmediate(pageNumber, yRatio);
-      this.emitCurrentLocation(true);
-      await this.progressTracker.flush();
+      await this.jumpToPage(pageNumber, yRatio, options.recordHistory ?? true, true);
     }
   }
+
+  async jumpToPage(
+    pageNumber: number,
+    yRatio = 0,
+    recordHistory = true,
+    showPulse = false,
+  ): Promise<void> {
+    if (!this.pdfDoc || this.slots.length === 0) return;
+    const clampedPage = Math.max(1, Math.min(this.pdfDoc.numPages, Math.floor(pageNumber)));
+    const clampedY = Number.isFinite(yRatio) ? Math.max(0, Math.min(1, yRatio)) : 0;
+    const origin = this.getCurrentHistoryEntry();
+
+    if (recordHistory) {
+      if (origin.page !== clampedPage || Math.abs(origin.yRatio - clampedY) >= 0.12) {
+        this.history.push(origin);
+        this.emitHistoryState();
+        if (origin.page !== clampedPage) {
+          this.options.onInternalJump?.(origin.page, clampedPage);
+        }
+      }
+    }
+
+    this.scrollToPageImmediate(clampedPage, clampedY);
+    if (showPulse) {
+      this.triggerFocusPulse(clampedPage, clampedY);
+    }
+    this.emitCurrentLocation(true);
+    await this.progressTracker.flush();
+  }
+
+  async search(rawQuery: string): Promise<void> {
+    if (this.destroyed || !this.pdfDoc) return;
+
+    this.searchAc?.abort();
+    const ac = new AbortController();
+    this.searchAc = ac;
+
+    const trimmed = rawQuery.trim();
+    this.activeSearchQuery = rawQuery;
+    if (!trimmed) {
+      this.searchMatches = [];
+      this.activeSearchIndex = -1;
+      this.isSearching = false;
+      this.searchIndexProgress = 0;
+      this.clearAllSearchHighlights();
+      this.emitSearchState();
+      return;
+    }
+
+    const pdfDoc = this.pdfDoc;
+    const totalPages = pdfDoc.numPages;
+    this.isSearching = true;
+    this.searchMatches = [];
+    this.activeSearchIndex = -1;
+    this.searchIndexProgress = this.searchIndexCache.size / Math.max(1, totalPages);
+    this.emitSearchState();
+
+    const collected: PdfSearchMatch[] = [];
+    const BATCH_SIZE = 8;
+
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
+
+      let pageIdx = this.searchIndexCache.get(pageNum);
+      if (!pageIdx) {
+        try {
+          const page = await pdfDoc.getPage(pageNum);
+          if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
+          const tc = await page.getTextContent({
+            includeMarkedContent: false,
+            disableNormalization: true,
+          });
+          if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
+          const itemStrings: string[] = [];
+          for (const item of tc.items) {
+            if ('str' in item && typeof item.str === 'string') {
+              itemStrings.push(item.str);
+            }
+          }
+          pageIdx = buildPdfPageSearchIndex(pageNum, itemStrings);
+          this.searchIndexCache.set(pageNum, pageIdx);
+        } catch {
+          pageIdx = buildPdfPageSearchIndex(pageNum, []);
+          this.searchIndexCache.set(pageNum, pageIdx);
+        }
+      }
+
+      const pageHits = searchPdfPageIndex(pageIdx, trimmed);
+      for (const hit of pageHits) {
+        const matchIndex = collected.length;
+        collected.push({
+          ...hit,
+          id: `m-${pageNum}-${matchIndex}`,
+          matchIndex,
+        });
+      }
+
+      if (pageNum % BATCH_SIZE === 0 || pageNum === totalPages) {
+        this.searchMatches = [...collected];
+        this.searchIndexProgress = pageNum / totalPages;
+        if (this.activeSearchIndex === -1 && this.searchMatches.length > 0) {
+          // Prefer first match on or after current reading page
+          const firstAhead = this.searchMatches.findIndex((m) => m.pageNumber >= this.currentPage);
+          this.activeSearchIndex = firstAhead !== -1 ? firstAhead : 0;
+        }
+        this.emitSearchState();
+        if (pageNum < totalPages) {
+          await new Promise<void>((r) => setTimeout(r, 0));
+        }
+      }
+    }
+
+    if (this.destroyed || ac.signal.aborted) return;
+    this.isSearching = false;
+    this.searchIndexProgress = 1;
+    this.refreshAllRenderedSearchHighlights();
+    this.emitSearchState();
+
+    if (this.activeSearchIndex >= 0 && this.activeSearchIndex < this.searchMatches.length) {
+      await this.goToSearchMatch(this.activeSearchIndex, false);
+    }
+  }
+
+  async goToSearchMatch(index: number, recordHistory = true): Promise<void> {
+    if (!this.pdfDoc || this.searchMatches.length === 0) return;
+    const total = this.searchMatches.length;
+    const normalizedIdx = ((index % total) + total) % total;
+    this.activeSearchIndex = normalizedIdx;
+    const match = this.searchMatches[normalizedIdx];
+    this.emitSearchState();
+
+    if (recordHistory) {
+      const origin = this.getCurrentHistoryEntry();
+      if (origin.page !== match.pageNumber) {
+        this.history.push(origin);
+        this.emitHistoryState();
+        this.options.onInternalJump?.(origin.page, match.pageNumber);
+      }
+    }
+
+    const slot = this.slots[match.pageNumber - 1];
+    if (!slot) return;
+
+    if (slot.renderedWidth === 0 || slot.textDivs.length === 0) {
+      this.scrollToPageImmediate(match.pageNumber, 0);
+      await this.renderPageSlot(match.pageNumber);
+      if (this.destroyed) return;
+    }
+
+    this.refreshAllRenderedSearchHighlights();
+
+    // Center the active highlight box smoothly in the viewport
+    const activeRectEl = slot.searchLayerEl.querySelector<HTMLElement>('.pdf-search-rect-active');
+    if (activeRectEl && this.scrollEl) {
+      const containerRect = this.scrollEl.getBoundingClientRect();
+      const targetRect = activeRectEl.getBoundingClientRect();
+      const deltaY =
+        targetRect.top - containerRect.top - Math.round(containerRect.height * 0.42);
+      this.scrollEl.scrollTop = Math.max(0, this.scrollEl.scrollTop + deltaY);
+      this.lastScrollTop = this.scrollEl.scrollTop;
+      this.updateCurrentPageFromScroll();
+      this.emitCurrentLocation(true);
+    } else {
+      this.scrollToPageImmediate(match.pageNumber, 0);
+      this.emitCurrentLocation(true);
+    }
+  }
+
+  async nextSearchMatch(): Promise<void> {
+    if (this.searchMatches.length === 0) return;
+    await this.goToSearchMatch(this.activeSearchIndex + 1, false);
+  }
+
+  async prevSearchMatch(): Promise<void> {
+    if (this.searchMatches.length === 0) return;
+    await this.goToSearchMatch(this.activeSearchIndex - 1, false);
+  }
+
+  clearSearch(): void {
+    this.searchAc?.abort();
+    this.searchAc = null;
+    this.activeSearchQuery = '';
+    this.searchMatches = [];
+    this.activeSearchIndex = -1;
+    this.isSearching = false;
+    this.searchIndexProgress = 0;
+    this.clearAllSearchHighlights();
+    this.emitSearchState();
+  }
+
+  private emitSearchState(): void {
+    this.options.onSearchStateChange?.({
+      query: this.activeSearchQuery,
+      searching: this.isSearching,
+      indexProgress: this.searchIndexProgress,
+      matches: this.searchMatches,
+      activeIndex: this.activeSearchIndex,
+    });
+  }
+
+  private clearAllSearchHighlights(): void {
+    for (const slot of this.slots) {
+      slot.searchLayerEl.replaceChildren();
+    }
+  }
+
+  private refreshAllRenderedSearchHighlights(): void {
+    for (const slot of this.slots) {
+      if (slot.renderedWidth > 0) {
+        this.renderSearchHighlightsForSlot(slot);
+      }
+    }
+  }
+
+  private renderSearchHighlightsForSlot(slot: PageSlot): void {
+    slot.searchLayerEl.replaceChildren();
+    if (!this.activeSearchQuery.trim() || this.searchMatches.length === 0 || slot.textDivs.length === 0) {
+      return;
+    }
+
+    const pageMatches = this.searchMatches.filter((m) => m.pageNumber === slot.pageNumber);
+    if (pageMatches.length === 0) return;
+
+    const fragment = document.createDocumentFragment();
+    for (const match of pageMatches) {
+      const isActive = match.matchIndex === this.activeSearchIndex;
+      const rects = computeMatchHighlightRects(slot.stageEl, slot.textDivs, match);
+      for (const r of rects) {
+        const box = document.createElement('div');
+        box.className = isActive
+          ? 'pdf-search-rect pdf-search-rect-active'
+          : 'pdf-search-rect';
+        box.style.left = `${r.leftPct.toFixed(3)}%`;
+        box.style.top = `${r.topPct.toFixed(3)}%`;
+        box.style.width = `${r.widthPct.toFixed(3)}%`;
+        box.style.height = `${r.heightPct.toFixed(3)}%`;
+        fragment.appendChild(box);
+      }
+    }
+    slot.searchLayerEl.appendChild(fragment);
+  }
+
+  private triggerFocusPulse(pageNumber: number, yRatio: number): void {
+    const slot = this.slots[pageNumber - 1];
+    if (!slot) return;
+    const pulse = document.createElement('div');
+    pulse.className = 'pdf-focus-pulse';
+    const clampedPct = Math.max(1, Math.min(94, yRatio * 100));
+    pulse.style.top = `${clampedPct.toFixed(2)}%`;
+    slot.stageEl.appendChild(pulse);
+    setTimeout(() => {
+      pulse.remove();
+    }, 780);
+  }
+
+  async goBack(): Promise<boolean> {
+    if (!this.pdfDoc || !this.history.canGoBack) return false;
+    const target = this.history.goBack(this.getCurrentHistoryEntry());
+    this.emitHistoryState();
+    if (!target) return false;
+    this.scrollToPageImmediate(target.page, target.yRatio);
+    this.emitCurrentLocation(true);
+    await this.progressTracker.flush();
+    return true;
+  }
+
+  async goForward(): Promise<boolean> {
+    if (!this.pdfDoc || !this.history.canGoForward) return false;
+    const target = this.history.goForward(this.getCurrentHistoryEntry());
+    this.emitHistoryState();
+    if (!target) return false;
+    this.scrollToPageImmediate(target.page, target.yRatio);
+    this.emitCurrentLocation(true);
+    await this.progressTracker.flush();
+    return true;
+  }
+
+  getHistoryState(): PdfHistoryState {
+    return {
+      canGoBack: this.history.canGoBack,
+      canGoForward: this.history.canGoForward,
+      backPage: this.history.peekBack()?.page ?? null,
+    };
+  }
+
+  getPageLabels(): string[] | null {
+    return this.pageLabels;
+  }
+
+  getCurrentPageNumber(): number {
+    return this.currentPage;
+  }
+
+  getTotalPages(): number {
+    return this.pdfDoc?.numPages ?? 0;
+  }
+
+  private getCurrentHistoryEntry(): PdfHistoryEntry {
+    return {
+      page: this.currentPage,
+      yRatio: this.computeCurrentPageYRatio(this.currentPage),
+    };
+  }
+
+  private emitHistoryState(): void {
+    this.options.onHistoryChange?.(this.getHistoryState());
+  }
+
+  private readonly handleWheel = (event: WheelEvent) => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    if (event.deltaY === 0) return;
+    event.preventDefault();
+    const now = performance.now();
+    if (now - this.lastWheelZoomAt < 65) return;
+    this.lastWheelZoomAt = now;
+    const delta = event.deltaY < 0 ? 10 : -10;
+    this.options.onRequestZoomDelta?.(delta);
+  };
 
   async nextSection(): Promise<void> {
     if (!this.pdfDoc) return;
@@ -475,16 +899,101 @@ export class PdfReaderEngine {
     return true;
   }
 
+  async renderThumbnailToCanvas(
+    pageNumber: number,
+    canvas: HTMLCanvasElement,
+    targetWidthPx: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (this.destroyed || !this.pdfDoc || signal?.aborted) return false;
+    if (pageNumber < 1 || pageNumber > this.pdfDoc.numPages) return false;
+
+    let renderTask: RenderTask | null = null;
+    const onAbort = () => {
+      try {
+        renderTask?.cancel();
+      } catch {
+        // Ignore
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const page = await this.pdfDoc.getPage(pageNumber);
+      if (this.destroyed || !this.pdfDoc || signal?.aborted) return false;
+      const baseVp = page.getViewport({ scale: 1 });
+      if (baseVp.width <= 0 || baseVp.height <= 0) return false;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const scale = (targetWidthPx * dpr) / baseVp.width;
+      const viewport = page.getViewport({ scale });
+
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) return false;
+
+      renderTask = page.render({
+        canvas,
+        canvasContext: ctx,
+        viewport,
+      });
+      await renderTask.promise;
+      return !this.destroyed && !signal?.aborted;
+    } catch {
+      return false;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
   applySettings(settings: ReaderSettings): void {
     this.currentSettings = settings;
     this.applyThemeVisuals();
-    this.relayoutPagesForCurrentWidth();
+
+    const wantTrim = Boolean(settings.pdfTrimMargins);
+    const trimChanged = wantTrim !== this.lastAppliedTrimMargins;
+    this.lastAppliedTrimMargins = wantTrim;
+
+    if (wantTrim && !this.detectedMarginCrop) {
+      void this.ensureMarginCropDetected();
+    }
+
+    this.relayoutPagesForCurrentWidth(trimChanged);
   }
 
-  private relayoutPagesForCurrentWidth(): void {
+  private getActiveMarginCrop(): PdfMarginCrop {
+    if (!this.currentSettings?.pdfTrimMargins || !this.detectedMarginCrop) {
+      return NO_MARGIN_CROP;
+    }
+    return this.detectedMarginCrop;
+  }
+
+  private async ensureMarginCropDetected(): Promise<void> {
+    if (this.destroyed || !this.pdfDoc || this.marginDetectionInFlight || this.detectedMarginCrop) {
+      return;
+    }
+    const targetDoc = this.pdfDoc;
+    this.marginDetectionInFlight = true;
+    try {
+      const crop = await detectPdfDocumentMarginCrop(
+        targetDoc,
+        () => this.destroyed || this.pdfDoc !== targetDoc,
+      );
+      if (this.destroyed || this.pdfDoc !== targetDoc) return;
+      this.detectedMarginCrop = crop;
+      if (this.currentSettings?.pdfTrimMargins && hasEffectiveMarginCrop(crop)) {
+        this.relayoutPagesForCurrentWidth(true);
+      }
+    } finally {
+      this.marginDetectionInFlight = false;
+    }
+  }
+
+  private relayoutPagesForCurrentWidth(force = false): void {
     if (this.slots.length === 0) return;
     const nextWidth = this.computePageCssWidth();
-    if (Math.abs(nextWidth - this.lastAppliedWidth) < 2) {
+    if (!force && Math.abs(nextWidth - this.lastAppliedWidth) < 2) {
       return;
     }
     this.lastAppliedWidth = nextWidth;
@@ -492,12 +1001,23 @@ export class PdfReaderEngine {
 
     const anchorPage = this.currentPage;
     const anchorY = this.computeCurrentPageYRatio(anchorPage);
+    const crop = this.getActiveMarginCrop();
 
     for (const slot of this.slots) {
-      slot.el.style.width = `${nextWidth}px`;
-      slot.el.style.height = `${Math.floor(nextWidth * slot.aspectRatio)}px`;
+      const baseW = slot.baseWidth > 0 ? slot.baseWidth : 595;
+      const baseH = baseW * slot.aspectRatio;
+      const geom = computeCroppedPageGeometry(baseW, baseH, nextWidth, crop);
+
+      slot.el.style.width = `${geom.slotWidth}px`;
+      slot.el.style.height = `${geom.slotHeight}px`;
+      slot.stageEl.style.width = `${geom.fullWidth}px`;
+      slot.stageEl.style.height = `${geom.fullHeight}px`;
+      slot.stageEl.style.transform =
+        geom.offsetX > 0 || geom.offsetY > 0
+          ? `translate3d(-${geom.offsetX}px, -${geom.offsetY}px, 0)`
+          : '';
       if (slot.baseWidth > 0) {
-        slot.el.style.setProperty('--scale-factor', String(nextWidth / slot.baseWidth));
+        slot.el.style.setProperty('--scale-factor', String(geom.cssScale));
       }
     }
 
@@ -538,6 +1058,7 @@ export class PdfReaderEngine {
 
     if (this.scrollEl) {
       this.scrollEl.removeEventListener('scroll', this.handleScroll);
+      this.scrollEl.removeEventListener('wheel', this.handleWheel);
     }
     if (this.observer) {
       this.observer.disconnect();
@@ -571,6 +1092,24 @@ export class PdfReaderEngine {
     this.activeTextLayers.clear();
     this.outlineDestMap.clear();
     this.outlinePageIndex = [];
+    this.searchAc?.abort();
+    this.searchAc = null;
+    this.searchIndexCache.clear();
+    this.activeSearchQuery = '';
+    this.searchMatches = [];
+    this.activeSearchIndex = -1;
+    this.isSearching = false;
+    this.searchIndexProgress = 0;
+    this.emitSearchState();
+    this.options.onLinkHoverUrl?.(null);
+
+    this.pageLabels = null;
+    this.detectedMarginCrop = null;
+    this.marginDetectionInFlight = false;
+    this.lastAppliedTrimMargins = false;
+    this.history.clear();
+    this.emitHistoryState();
+    this.options.onPageLabelsLoaded?.(null);
 
     try {
       this.pdfjs?.TextLayer.cleanup();
@@ -633,6 +1172,7 @@ export class PdfReaderEngine {
     if (palette.isDefault) {
       this.scrollEl.style.background = '#F2F3F5';
       this.scrollEl.removeAttribute('data-pdf-tint');
+      this.scrollEl.removeAttribute('data-pdf-dark-style');
       this.scrollEl.style.removeProperty('--pdf-paper-tint');
       this.scrollEl.style.removeProperty('--pdf-paper-tint-opacity');
       return;
@@ -641,9 +1181,12 @@ export class PdfReaderEngine {
     this.scrollEl.style.background = palette.readerBg;
     if (palette.isDark) {
       this.scrollEl.setAttribute('data-pdf-tint', 'dark');
+      const darkStyle = this.currentSettings?.pdfDarkStyle === 'ink' ? 'ink' : 'soft';
+      this.scrollEl.setAttribute('data-pdf-dark-style', darkStyle);
       this.scrollEl.style.removeProperty('--pdf-paper-tint');
     } else {
       this.scrollEl.setAttribute('data-pdf-tint', 'paper');
+      this.scrollEl.removeAttribute('data-pdf-dark-style');
       this.scrollEl.style.setProperty('--pdf-paper-tint', palette.readerBg);
       const opacity = palette.theme === 'sepia' ? '0.78' : '0.58';
       this.scrollEl.style.setProperty('--pdf-paper-tint-opacity', opacity);
@@ -772,8 +1315,15 @@ export class PdfReaderEngine {
 
     const targetWidth = this.computePageCssWidth();
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const activeCrop = this.getActiveMarginCrop();
+    const cropKey = `${activeCrop.left},${activeCrop.right},${activeCrop.top},${activeCrop.bottom}`;
 
-    if (!force && slot.renderedWidth === targetWidth && slot.renderedDpr === dpr) {
+    if (
+      !force &&
+      slot.renderedWidth === targetWidth &&
+      slot.renderedDpr === dpr &&
+      slot.renderedCropKey === cropKey
+    ) {
       return;
     }
 
@@ -813,13 +1363,19 @@ export class PdfReaderEngine {
         slot.baseWidth = baseVp.width;
       }
 
-      const cssScale = targetWidth / baseVp.width;
-      const viewport = page.getViewport({ scale: cssScale });
-      const cssWidth = Math.max(1, Math.floor(viewport.width));
-      const cssHeight = Math.max(1, Math.floor(viewport.height));
+      const crop = this.getActiveMarginCrop();
+      const geom = computeCroppedPageGeometry(baseVp.width, baseVp.height, targetWidth, crop);
+      const viewport = page.getViewport({ scale: geom.cssScale });
 
-      slot.el.style.width = `${cssWidth}px`;
-      slot.el.style.height = `${cssHeight}px`;
+      slot.el.style.width = `${geom.slotWidth}px`;
+      slot.el.style.height = `${geom.slotHeight}px`;
+      slot.stageEl.style.width = `${geom.fullWidth}px`;
+      slot.stageEl.style.height = `${geom.fullHeight}px`;
+      slot.stageEl.style.transform =
+        geom.offsetX > 0 || geom.offsetY > 0
+          ? `translate3d(-${geom.offsetX}px, -${geom.offsetY}px, 0)`
+          : '';
+
       // Synchronize pdf.js v6 CSS custom properties so TextLayer spans align pixel-for-pixel
       slot.el.style.setProperty('--scale-factor', String(viewport.scale));
       slot.el.style.setProperty('--user-unit', String(viewport.userUnit || 1));
@@ -827,14 +1383,27 @@ export class PdfReaderEngine {
       slot.el.style.setProperty('--scale-round-y', '1px');
 
       const canvas = slot.canvas;
-      canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-      canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+      const targetPixelW = Math.max(1, Math.floor(viewport.width * dpr));
+      const targetPixelH = Math.max(1, Math.floor(viewport.height * dpr));
+      const hasExistingBitmap =
+        slot.renderedWidth > 0 && canvas.width > 0 && canvas.height > 0;
 
-      const ctx = canvas.getContext('2d', { alpha: false });
+      // Double-buffer re-renders on an offscreen canvas so zooming/resizing never flashes blank
+      let drawCanvas: HTMLCanvasElement = canvas;
+      if (hasExistingBitmap) {
+        drawCanvas = document.createElement('canvas');
+        drawCanvas.width = targetPixelW;
+        drawCanvas.height = targetPixelH;
+      } else {
+        canvas.width = targetPixelW;
+        canvas.height = targetPixelH;
+      }
+
+      const ctx = drawCanvas.getContext('2d', { alpha: false });
       if (!ctx) return;
 
       const renderTask = page.render({
-        canvas,
+        canvas: drawCanvas,
         canvasContext: ctx,
         viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
@@ -844,8 +1413,19 @@ export class PdfReaderEngine {
       await renderTask.promise;
       if (this.destroyed || slot.renderToken !== token) return;
 
+      if (hasExistingBitmap && drawCanvas !== canvas) {
+        canvas.width = targetPixelW;
+        canvas.height = targetPixelH;
+        const visibleCtx = canvas.getContext('2d', { alpha: false });
+        visibleCtx?.drawImage(drawCanvas, 0, 0);
+        drawCanvas.width = 0;
+        drawCanvas.height = 0;
+      }
+
+      slot.el.dataset.rendered = 'true';
       slot.renderedWidth = targetWidth;
       slot.renderedDpr = dpr;
+      slot.renderedCropKey = cropKey;
       slot.renderTask = null;
 
       // Render selectable CJK/Latin text layer using pdfjs v6 streaming API
@@ -871,6 +1451,8 @@ export class PdfReaderEngine {
         endOfContent.className = 'endOfContent';
         slot.textLayerEl.append(endOfContent);
         this.activeTextLayers.set(slot.textLayerEl, endOfContent);
+        slot.textDivs = textLayer.textDivs;
+        this.renderSearchHighlightsForSlot(slot);
       } catch (textErr) {
         if (
           textErr instanceof Error &&
@@ -880,6 +1462,36 @@ export class PdfReaderEngine {
         }
         // Non-fatal: canvas remains crisp even if a page has no extractable text layer
       }
+
+      // Render lightweight selection-safe internal/external PDF link hotspots
+      void renderPdfLinkAnnotations(
+        page,
+        viewport,
+        slot.linkLayerEl,
+        {
+          onInternalDest: (dest) => {
+            if (!this.pdfDoc) return;
+            void this.resolveDestToTarget(this.pdfDoc, dest).then((resolved) => {
+              if (resolved && !this.destroyed) {
+                void this.jumpToPage(resolved.pageNumber, resolved.yRatio, true, true);
+              }
+            });
+          },
+          onExternalUrl: (url) => {
+            try {
+              window.open(url, '_blank', 'noopener,noreferrer');
+            } catch {
+              // Ignore blocked popups
+            }
+          },
+          onHoverUrl: (url) => {
+            if (!this.destroyed) {
+              this.options.onLinkHoverUrl?.(url);
+            }
+          },
+        },
+        () => this.destroyed || slot.renderToken !== token,
+      ).catch(() => {});
     } catch (err) {
       if (
         err instanceof Error &&
@@ -920,9 +1532,14 @@ export class PdfReaderEngine {
         this.activeTextLayers.delete(slot.textLayerEl);
         slot.canvas.width = 0;
         slot.canvas.height = 0;
+        delete slot.el.dataset.rendered;
         slot.textLayerEl.replaceChildren();
+        slot.searchLayerEl.replaceChildren();
+        slot.linkLayerEl.replaceChildren();
+        slot.textDivs = [];
         slot.renderedWidth = 0;
         slot.renderedDpr = 0;
+        slot.renderedCropKey = '';
       }
     }
   }
@@ -1237,10 +1854,10 @@ export class PdfReaderEngine {
     });
   }
 
-  private async resolveDestToPageNumber(
+  private async resolveDestToTarget(
     pdfDoc: PDFDocumentProxy,
     dest: string | unknown[] | null | undefined,
-  ): Promise<number | null> {
+  ): Promise<{ pageNumber: number; yRatio: number } | null> {
     if (!dest) return null;
     try {
       let explicit: unknown[] | null = null;
@@ -1250,18 +1867,58 @@ export class PdfReaderEngine {
         explicit = dest;
       }
       if (!explicit || explicit.length === 0) return null;
+
+      let pageNumber: number | null = null;
       const ref = explicit[0];
       if (typeof ref === 'number') {
-        return Math.max(1, Math.min(pdfDoc.numPages, ref + 1));
+        pageNumber = Math.max(1, Math.min(pdfDoc.numPages, ref + 1));
+      } else if (ref && typeof ref === 'object') {
+        const pageIndex = await pdfDoc.getPageIndex(
+          ref as Parameters<PDFDocumentProxy['getPageIndex']>[0],
+        );
+        pageNumber = Math.max(1, Math.min(pdfDoc.numPages, pageIndex + 1));
       }
-      if (ref && typeof ref === 'object') {
-        const pageIndex = await pdfDoc.getPageIndex(ref as Parameters<PDFDocumentProxy['getPageIndex']>[0]);
-        return Math.max(1, Math.min(pdfDoc.numPages, pageIndex + 1));
+      if (pageNumber === null) return null;
+
+      let yRatio = 0;
+      const fitType = explicit[1] as { name?: string } | string | undefined;
+      const fitName = typeof fitType === 'string' ? fitType : fitType?.name;
+      let pdfTopY: number | null = null;
+      if (fitName === 'XYZ' && typeof explicit[3] === 'number' && Number.isFinite(explicit[3])) {
+        pdfTopY = explicit[3];
+      } else if (
+        (fitName === 'FitH' || fitName === 'FitBH') &&
+        typeof explicit[2] === 'number' &&
+        Number.isFinite(explicit[2])
+      ) {
+        pdfTopY = explicit[2];
       }
+
+      if (pdfTopY !== null) {
+        try {
+          const targetPage = await pdfDoc.getPage(pageNumber);
+          const vp = targetPage.getViewport({ scale: 1 });
+          if (vp.height > 0) {
+            const [, vpY] = vp.convertToViewportPoint(0, pdfTopY);
+            yRatio = Math.max(0, Math.min(0.95, vpY / vp.height));
+          }
+        } catch {
+          yRatio = 0;
+        }
+      }
+
+      return { pageNumber, yRatio };
     } catch {
       return null;
     }
-    return null;
+  }
+
+  private async resolveDestToPageNumber(
+    pdfDoc: PDFDocumentProxy,
+    dest: string | unknown[] | null | undefined,
+  ): Promise<number | null> {
+    const resolved = await this.resolveDestToTarget(pdfDoc, dest);
+    return resolved ? resolved.pageNumber : null;
   }
 
   private async resolveOutlinePageMap(pdfDoc: PDFDocumentProxy, toc: TocItem[]): Promise<void> {

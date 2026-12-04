@@ -1,5 +1,6 @@
 export type ThemePreset = 'default' | 'sepia' | 'soft-gray' | 'dark' | 'custom';
 export type WidthMode = 'fixed' | 'fit-width';
+export type PdfDarkStyle = 'soft' | 'ink';
 
 export interface ReaderSettings {
   scope: string;
@@ -12,6 +13,8 @@ export interface ReaderSettings {
   pdfWidthMode: WidthMode;
   lineHeight: number;
   paragraphSpacingEm: number;
+  pdfTrimMargins: boolean;
+  pdfDarkStyle: PdfDarkStyle;
   updatedAt: number;
 }
 
@@ -28,6 +31,8 @@ export type ReaderSettingsPatch = Partial<
     | 'pdfWidthMode'
     | 'lineHeight'
     | 'paragraphSpacingEm'
+    | 'pdfTrimMargins'
+    | 'pdfDarkStyle'
   >
 >;
 

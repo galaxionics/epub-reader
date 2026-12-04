@@ -1,15 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import { Search, X } from 'lucide-react';
+import type { BookFormat } from '../../types/library';
 import type { TocItem } from '../../types/reader';
-import { SPRING_SMOOTH, TWEEN_EXIT, TWEEN_FADE } from '../../styles/motion';
+import { SPRING_SMOOTH, SPRING_SNAPPY, TWEEN_EXIT, TWEEN_FADE } from '../../styles/motion';
+import { PdfThumbnailGrid, type ThumbnailRenderFn } from './PdfThumbnailGrid';
 import styles from './TocDrawer.module.css';
+
+type DrawerTab = 'contents' | 'thumbnails';
 
 interface TocDrawerProps {
   open: boolean;
+  bookFormat?: BookFormat;
   items: TocItem[];
   activeHref: string | null;
+  totalPages?: number;
+  currentPage?: number;
+  pageLabels?: string[] | null;
+  onRenderThumbnail?: ThumbnailRenderFn;
   onSelect: (href: string) => void;
+  onSelectPage?: (pageNumber: number) => void;
   onClose: () => void;
 }
 
@@ -86,26 +96,48 @@ function TocBranch({
   );
 }
 
-export function TocDrawer({ open, items, activeHref, onSelect, onClose }: TocDrawerProps) {
+export function TocDrawer({
+  open,
+  bookFormat = 'epub',
+  items,
+  activeHref,
+  totalPages = 0,
+  currentPage = 1,
+  pageLabels = null,
+  onRenderThumbnail,
+  onSelect,
+  onSelectPage,
+  onClose,
+}: TocDrawerProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState('');
+  const [activeTab, setActiveTab] = useState<DrawerTab>('contents');
+
+  const supportsThumbnails =
+    bookFormat === 'pdf' && totalPages > 0 && Boolean(onRenderThumbnail && onSelectPage);
 
   useEffect(() => {
     if (!open) {
       setQuery('');
+      return;
     }
-  }, [open]);
+    if (supportsThumbnails && items.length === 0) {
+      setActiveTab('thumbnails');
+    } else if (!supportsThumbnails) {
+      setActiveTab('contents');
+    }
+  }, [open, supportsThumbnails, items.length]);
 
   const filteredItems = useMemo(() => filterTocTree(items, query), [items, query]);
 
   useEffect(() => {
-    if (!open || query || !bodyRef.current) return;
+    if (!open || activeTab !== 'contents' || query || !bodyRef.current) return;
     const raf = requestAnimationFrame(() => {
       const activeEl = bodyRef.current?.querySelector<HTMLElement>('[data-toc-active="true"]');
       activeEl?.scrollIntoView({ block: 'nearest' });
     });
     return () => cancelAnimationFrame(raf);
-  }, [open, activeHref, query]);
+  }, [open, activeTab, activeHref, query]);
 
   return (
     <AnimatePresence>
@@ -124,13 +156,15 @@ export function TocDrawer({ open, items, activeHref, onSelect, onClose }: TocDra
             key="toc-drawer"
             className={styles.drawer}
             role="dialog"
-            aria-label="Table of Contents"
+            aria-label={activeTab === 'thumbnails' ? 'Page Thumbnails' : 'Table of Contents'}
             initial={{ opacity: 0, x: -24, scale: 0.985 }}
             animate={{ opacity: 1, x: 0, scale: 1, transition: SPRING_SMOOTH }}
             exit={{ opacity: 0, x: -18, scale: 0.985, transition: TWEEN_EXIT }}
           >
             <div className={styles.header}>
-              <h2 className={styles.heading}>Contents</h2>
+              <h2 className={styles.heading}>
+                {activeTab === 'thumbnails' ? 'Pages' : 'Contents'}
+              </h2>
               <button
                 type="button"
                 className={styles.closeBtn}
@@ -141,7 +175,38 @@ export function TocDrawer({ open, items, activeHref, onSelect, onClose }: TocDra
               </button>
             </div>
 
-            {items.length > 0 && (
+            {supportsThumbnails && (
+              <div className={styles.tabSwitchWrap}>
+                <div className={styles.tabTrack} role="tablist" aria-label="Sidebar view">
+                  {(['contents', 'thumbnails'] as const).map((tab) => {
+                    const active = activeTab === tab;
+                    return (
+                      <button
+                        key={tab}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className={`${styles.tabBtn} ${active ? styles.tabBtnActive : ''}`}
+                        onClick={() => setActiveTab(tab)}
+                      >
+                        {active && (
+                          <m.span
+                            layoutId="toc-mode-pill"
+                            className={styles.tabPill}
+                            transition={SPRING_SNAPPY}
+                          />
+                        )}
+                        <span className={styles.tabLabel}>
+                          {tab === 'contents' ? 'Contents' : 'Thumbnails'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'contents' && items.length > 0 && (
               <div className={styles.searchBar}>
                 <Search size={13} className={styles.searchIcon} aria-hidden="true" />
                 <input
@@ -175,7 +240,18 @@ export function TocDrawer({ open, items, activeHref, onSelect, onClose }: TocDra
             <div className={styles.divider} aria-hidden="true" />
 
             <div ref={bodyRef} className={styles.body}>
-              {items.length === 0 ? (
+              {activeTab === 'thumbnails' &&
+              supportsThumbnails &&
+              onRenderThumbnail &&
+              onSelectPage ? (
+                <PdfThumbnailGrid
+                  totalPages={totalPages}
+                  currentPage={currentPage}
+                  pageLabels={pageLabels}
+                  onRenderThumbnail={onRenderThumbnail}
+                  onSelectPage={onSelectPage}
+                />
+              ) : items.length === 0 ? (
                 <p className={styles.empty}>This book has no table of contents entries.</p>
               ) : filteredItems.length === 0 ? (
                 <p className={styles.empty}>No chapters match &ldquo;{query}&rdquo;.</p>

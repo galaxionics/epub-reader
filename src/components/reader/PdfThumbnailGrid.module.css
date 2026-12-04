@@ -1,0 +1,81 @@
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 10px;
+  padding: 6px 4px 16px;
+}
+
+.thumbBtn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--chrome-fg);
+  cursor: pointer;
+  transition: background-color 140ms ease, transform 160ms var(--ease-spring),
+    border-color 140ms ease;
+}
+
+.thumbBtn:hover {
+  background: var(--chrome-hover);
+  transform: translateY(-2px);
+}
+
+.thumbBtn:active {
+  transform: scale(0.97);
+}
+
+.thumbActive {
+  background: var(--chrome-accent-soft);
+}
+
+.paperFrame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1.414;
+  border-radius: var(--radius-xs);
+  background: #ffffff;
+  overflow: hidden;
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.1),
+    0 4px 12px rgba(15, 23, 42, 0.1),
+    0 0 0 1px var(--glass-border);
+  transition: box-shadow 160ms ease;
+}
+
+.thumbActive .paperFrame {
+  box-shadow:
+    0 0 0 2px var(--chrome-accent),
+    0 6px 16px color-mix(in oklch, var(--chrome-accent) 26%, transparent);
+}
+
+.canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+  transition: opacity 160ms var(--ease-out);
+}
+
+.canvasReady {
+  opacity: 1;
+}
+
+.pageBadge {
+  font-size: 11px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  color: var(--chrome-fg-muted);
+  line-height: 1.2;
+}
+
+.thumbActive .pageBadge {
+  color: var(--chrome-accent);
+  font-weight: 650;
+}

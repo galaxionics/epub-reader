@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [v2.1.0] - 2026-12-03
+
+### Added
+- **PDF 书内全文搜索与零侵入页内高亮（`Ctrl+F`）**：
+  - 新增 `src/engine/pdfSearch.ts` 惰性分批索引器（支持跨行中文短语匹配、英文忽略大小写与连字归一化）及 `PdfSearchBar` 光学悬浮搜索胶囊（含匹配计数、`Enter`/`Shift+Enter` 逐条居中定位与可折叠上下文摘录列表）。
+  - 通过只读 DOM `Range.getClientRects()` 在独立 `.pdf-search-layer` 渲染柔和双色光块高亮，绝不修改 `TextLayer` DOM，保障文本选区与复制 100% 完好。
+- **PDF 内部链接层与阅读跳转历史栈（`Alt+←/→` / 鼠标侧键）**：
+  - 新增 `src/engine/pdfLinkLayer.ts` 轻量链接热区层：支持 PDF 内部目录、公式/图表/参考文献交叉引用点击精准跳转（含 `XYZ`/`FitH` 纵向落点）及安全外链（仅放行 `http:`/`https:`/`mailto:`，悬停显示底角光学 URL 预览微标），拖拽 > 4px 自动放行划词选区。
+  - 新增 `src/engine/navigationHistory.ts` 跳转历史栈，支持 `Alt+←`/`Alt+→`、Windows 鼠标侧键、悬浮顶栏微按钮，以及跨页跳转后的底部 `← Back to Page X` 光学回跳胶囊与目标行柔光定位脉冲。
+- **快捷跳页（`Ctrl+G`）与纸感懒加载缩略图侧栏**：
+  - 新增 `PdfPageJumpPopover`（按 `Ctrl+G` 或点击顶栏/底部页码直达），自动读取 PDF 印刷页码标签（`getPageLabels()`），同时支持印刷页码与物理页码。
+  - 升级 `TocDrawer` 新增 PDF `Contents | Thumbnails` 液态分段双页签与基于 `IntersectionObserver` 的 `PdfThumbnailGrid` 懒渲染缩略图（并发受控 `<= 2`，无目录 PDF 默认展示缩略图）。
+- **零错位 PDF 智能裁白边与 `Ctrl+滚轮` 缩放**：
+  - 新增 `src/engine/pdfMarginTrim.ts` 离屏奇偶页采样裁边算法与 `.pdf-page-stage` 统一偏移几何，Canvas、文字层、链接层与搜索高亮层共享同一坐标系零漂移。
+  - 支持 `Ctrl + 滚轮` 锚定缩放与底部光学百分比缩放 HUD 胶囊。
+- **单书 PDF 参数记忆与双态夜间视觉**：
+  - 激活 SQLite `settings.scope`（`book:<id>`），每本 PDF 独立持久化缩放、宽屏/固定宽、裁白边（`pdf_trim_margins`）与夜间样式（`pdf_dark_style`），主题全局同步。
+  - 深色模式下新增 PDF `Soft Paper`（护眼微暗纸面）与 `Midnight Ink`（暖炭静谧墨夜）双段切换，并升级纸页双层微阴影、微光加载骨架与双缓冲零闪烁重绘。
+
+### Verification
+- 前端单元测试（`pnpm test`）：58 passed（5 test files，含 `pdf-v2.1.test.ts` 历史栈、印刷页码、裁白边算法、链接安全与跨行中英文搜索测试）
+- Rust 后端单元测试（`cargo test`）：17 passed（含 `pdf_trim_margins` / `pdf_dark_style` 旧库迁移与单书 scope 隔离测试）
+- TypeScript 类型检查（`pnpm exec tsc --noEmit`）、Vite 生产构建（`pnpm build`）与 Windows 正式版主程序/安装包构建（`pnpm tauri build`）全部零错误通过
+
+---
+
 ## [v2.0.0] - 2026-12-03
 
 ### Added

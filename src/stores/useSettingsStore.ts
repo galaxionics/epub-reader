@@ -1,11 +1,19 @@
 import { create } from 'zustand';
 import { ipc, isIpcError } from '../types/ipc';
 import type { BookFormat } from '../types/library';
-import type { ReaderSettings, ReaderSettingsPatch, ThemePreset, WidthMode } from '../types/reader';
+import type {
+  PdfDarkStyle,
+  ReaderSettings,
+  ReaderSettingsPatch,
+  ThemePreset,
+  WidthMode,
+} from '../types/reader';
 
 export const DEFAULT_MAX_WIDTH_PX = 720;
 export const DEFAULT_LINE_HEIGHT = 1.65;
 export const DEFAULT_PARAGRAPH_SPACING_EM = 0.45;
+export const DEFAULT_PDF_TRIM_MARGINS = false;
+export const DEFAULT_PDF_DARK_STYLE: PdfDarkStyle = 'soft';
 
 export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   scope: 'global',
@@ -18,6 +26,8 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   pdfWidthMode: 'fit-width',
   lineHeight: DEFAULT_LINE_HEIGHT,
   paragraphSpacingEm: DEFAULT_PARAGRAPH_SPACING_EM,
+  pdfTrimMargins: DEFAULT_PDF_TRIM_MARGINS,
+  pdfDarkStyle: DEFAULT_PDF_DARK_STYLE,
   updatedAt: 0,
 };
 
@@ -29,6 +39,10 @@ export const MIN_LINE_HEIGHT = 1.35;
 export const MAX_LINE_HEIGHT = 2.1;
 export const MIN_PARAGRAPH_SPACING_EM = 0.0;
 export const MAX_PARAGRAPH_SPACING_EM = 1.2;
+
+export function makeBookSettingsScope(bookId: string): string {
+  return `book:${bookId}`;
+}
 
 function isTauriEnv(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -54,12 +68,36 @@ function clampParagraphSpacing(value: number): number {
   );
 }
 
+/**
+ * Combines global appearance theme/EPUB defaults with a PDF book's per-book view overrides.
+ */
+function mergeGlobalAndPdfBookSettings(
+  globalSettings: ReaderSettings,
+  bookRow: ReaderSettings,
+  bookScope: string,
+): ReaderSettings {
+  return {
+    ...globalSettings,
+    scope: bookScope,
+    fontScale: bookRow.fontScale,
+    maxWidthPx: bookRow.maxWidthPx,
+    pdfWidthMode: bookRow.pdfWidthMode,
+    pdfTrimMargins: bookRow.pdfTrimMargins,
+    pdfDarkStyle: bookRow.pdfDarkStyle,
+    updatedAt: Math.max(globalSettings.updatedAt, bookRow.updatedAt),
+  };
+}
+
 export interface SettingsState {
   settings: ReaderSettings;
+  globalSettings: ReaderSettings;
+  activeScope: string;
   loaded: boolean;
   error: string | null;
 
   loadSettings: () => Promise<ReaderSettings>;
+  loadBookPdfSettings: (bookId: string) => Promise<ReaderSettings>;
+  restoreGlobalSettings: () => void;
   updateSettings: (patch: ReaderSettingsPatch) => Promise<ReaderSettings>;
   setTheme: (theme: ThemePreset) => Promise<ReaderSettings>;
   setCustomBgColor: (hex: string) => Promise<ReaderSettings>;
@@ -73,11 +111,15 @@ export interface SettingsState {
   setWidthModeForFormat: (format: BookFormat, widthMode: WidthMode) => Promise<ReaderSettings>;
   toggleWidthMode: () => Promise<ReaderSettings>;
   toggleWidthModeForFormat: (format: BookFormat) => Promise<ReaderSettings>;
+  setPdfTrimMargins: (enabled: boolean) => Promise<ReaderSettings>;
+  setPdfDarkStyle: (style: PdfDarkStyle) => Promise<ReaderSettings>;
   resetToPublisherDefault: () => Promise<ReaderSettings>;
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: DEFAULT_READER_SETTINGS,
+  globalSettings: DEFAULT_READER_SETTINGS,
+  activeScope: 'global',
   loaded: false,
   error: null,
 
@@ -88,12 +130,25 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
     try {
       const raw = await ipc.getSettings('global');
-      const settings: ReaderSettings = {
+      const globalSettings: ReaderSettings = {
         ...DEFAULT_READER_SETTINGS,
         ...raw,
+        scope: 'global',
       };
-      set({ settings, loaded: true, error: null });
-      return settings;
+      const isGlobalActive = get().activeScope === 'global';
+      set({
+        globalSettings,
+        settings: isGlobalActive
+          ? globalSettings
+          : {
+              ...get().settings,
+              theme: globalSettings.theme,
+              customBgColor: globalSettings.customBgColor,
+            },
+        loaded: true,
+        error: null,
+      });
+      return globalSettings;
     } catch (err) {
       const msg = isIpcError(err) ? `${err.code}: ${err.message}` : String(err);
       set({ loaded: true, error: msg });
@@ -101,8 +156,39 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
+  loadBookPdfSettings: async (bookId: string) => {
+    const scope = makeBookSettingsScope(bookId);
+    const globalSettings = get().globalSettings;
+    if (!isTauriEnv()) {
+      const merged: ReaderSettings = { ...globalSettings, scope };
+      set({ activeScope: scope, settings: merged, error: null });
+      return merged;
+    }
+    try {
+      const raw = await ipc.getSettings(scope);
+      const bookRow: ReaderSettings = { ...DEFAULT_READER_SETTINGS, ...raw };
+      const merged = mergeGlobalAndPdfBookSettings(globalSettings, bookRow, scope);
+      set({ activeScope: scope, settings: merged, error: null });
+      return merged;
+    } catch (err) {
+      const msg = isIpcError(err) ? `${err.code}: ${err.message}` : String(err);
+      const fallback: ReaderSettings = { ...globalSettings, scope };
+      set({ activeScope: scope, settings: fallback, error: msg });
+      return fallback;
+    }
+  },
+
+  restoreGlobalSettings: () => {
+    const globalSettings = get().globalSettings;
+    set({ activeScope: 'global', settings: globalSettings });
+  },
+
   updateSettings: async (patch) => {
     const prev = get().settings;
+    const prevGlobal = get().globalSettings;
+    const activeScope = get().activeScope;
+    const isBookScope = activeScope.startsWith('book:');
+
     const nextFontScale =
       patch.fontScale !== undefined ? clampFontScale(patch.fontScale) : prev.fontScale;
     const nextMaxWidthPx =
@@ -125,34 +211,114 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       pdfWidthMode: patch.pdfWidthMode ?? prev.pdfWidthMode,
       lineHeight: nextLineHeight,
       paragraphSpacingEm: nextParagraphSpacing,
+      pdfTrimMargins: patch.pdfTrimMargins ?? prev.pdfTrimMargins,
+      pdfDarkStyle: patch.pdfDarkStyle ?? prev.pdfDarkStyle,
       updatedAt: Date.now(),
     };
 
-    set({ settings: optimistic, error: null });
+    // Theme changes always stay synchronized globally across library and all books
+    const hasGlobalField =
+      patch.theme !== undefined ||
+      patch.customBgColor !== undefined ||
+      patch.epubWidthMode !== undefined ||
+      patch.lineHeight !== undefined ||
+      patch.paragraphSpacingEm !== undefined ||
+      !isBookScope;
+
+    const hasBookPdfField =
+      isBookScope &&
+      (patch.fontScale !== undefined ||
+        patch.maxWidthPx !== undefined ||
+        patch.pdfWidthMode !== undefined ||
+        patch.pdfTrimMargins !== undefined ||
+        patch.pdfDarkStyle !== undefined ||
+        patch.widthMode !== undefined);
+
+    const nextGlobal: ReaderSettings = hasGlobalField
+      ? {
+          ...prevGlobal,
+          theme: patch.theme ?? prevGlobal.theme,
+          customBgColor: patch.customBgColor
+            ? patch.customBgColor.toUpperCase()
+            : prevGlobal.customBgColor,
+          epubWidthMode: patch.epubWidthMode ?? prevGlobal.epubWidthMode,
+          lineHeight: patch.lineHeight !== undefined ? nextLineHeight : prevGlobal.lineHeight,
+          paragraphSpacingEm:
+            patch.paragraphSpacingEm !== undefined
+              ? nextParagraphSpacing
+              : prevGlobal.paragraphSpacingEm,
+          ...(isBookScope
+            ? {}
+            : {
+                fontScale: nextFontScale,
+                maxWidthPx: nextMaxWidthPx,
+                widthMode: patch.widthMode ?? prevGlobal.widthMode,
+                pdfWidthMode: patch.pdfWidthMode ?? prevGlobal.pdfWidthMode,
+                pdfTrimMargins: patch.pdfTrimMargins ?? prevGlobal.pdfTrimMargins,
+                pdfDarkStyle: patch.pdfDarkStyle ?? prevGlobal.pdfDarkStyle,
+              }),
+          updatedAt: Date.now(),
+        }
+      : prevGlobal;
+
+    set({ settings: optimistic, globalSettings: nextGlobal, error: null });
 
     if (!isTauriEnv()) {
       return optimistic;
     }
 
     try {
-      const persisted = await ipc.updateSettings({
-        scope: 'global',
-        theme: patch.theme,
-        customBgColor: patch.customBgColor,
-        fontScale: patch.fontScale !== undefined ? nextFontScale : undefined,
-        maxWidthPx: patch.maxWidthPx !== undefined ? nextMaxWidthPx : undefined,
-        widthMode: patch.widthMode,
-        epubWidthMode: patch.epubWidthMode,
-        pdfWidthMode: patch.pdfWidthMode,
-        lineHeight: patch.lineHeight !== undefined ? nextLineHeight : undefined,
-        paragraphSpacingEm:
-          patch.paragraphSpacingEm !== undefined ? nextParagraphSpacing : undefined,
-      });
-      set({ settings: { ...DEFAULT_READER_SETTINGS, ...persisted }, error: null });
-      return persisted;
+      let persistedGlobal = nextGlobal;
+      if (hasGlobalField) {
+        const gRaw = await ipc.updateSettings({
+          scope: 'global',
+          theme: patch.theme,
+          customBgColor: patch.customBgColor,
+          epubWidthMode: patch.epubWidthMode,
+          lineHeight: patch.lineHeight !== undefined ? nextLineHeight : undefined,
+          paragraphSpacingEm:
+            patch.paragraphSpacingEm !== undefined ? nextParagraphSpacing : undefined,
+          ...(isBookScope
+            ? {}
+            : {
+                fontScale: patch.fontScale !== undefined ? nextFontScale : undefined,
+                maxWidthPx: patch.maxWidthPx !== undefined ? nextMaxWidthPx : undefined,
+                widthMode: patch.widthMode,
+                pdfWidthMode: patch.pdfWidthMode,
+                pdfTrimMargins: patch.pdfTrimMargins,
+                pdfDarkStyle: patch.pdfDarkStyle,
+              }),
+        });
+        persistedGlobal = { ...DEFAULT_READER_SETTINGS, ...gRaw, scope: 'global' };
+      }
+
+      if (hasBookPdfField) {
+        const bRaw = await ipc.updateSettings({
+          scope: activeScope,
+          fontScale: patch.fontScale !== undefined ? nextFontScale : undefined,
+          maxWidthPx: patch.maxWidthPx !== undefined ? nextMaxWidthPx : undefined,
+          widthMode: patch.widthMode,
+          pdfWidthMode: patch.pdfWidthMode,
+          pdfTrimMargins: patch.pdfTrimMargins,
+          pdfDarkStyle: patch.pdfDarkStyle,
+        });
+        const merged = mergeGlobalAndPdfBookSettings(
+          persistedGlobal,
+          { ...DEFAULT_READER_SETTINGS, ...bRaw },
+          activeScope,
+        );
+        set({ settings: merged, globalSettings: persistedGlobal, error: null });
+        return merged;
+      }
+
+      const finalSettings = isBookScope
+        ? mergeGlobalAndPdfBookSettings(persistedGlobal, optimistic, activeScope)
+        : persistedGlobal;
+      set({ settings: finalSettings, globalSettings: persistedGlobal, error: null });
+      return finalSettings;
     } catch (err) {
       const msg = isIpcError(err) ? `${err.code}: ${err.message}` : String(err);
-      set({ settings: prev, error: msg });
+      set({ settings: prev, globalSettings: prevGlobal, error: msg });
       return prev;
     }
   },
@@ -197,22 +363,43 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     return get().setWidthModeForFormat(format, next);
   },
 
+  setPdfTrimMargins: (enabled) => get().updateSettings({ pdfTrimMargins: enabled }),
+
+  setPdfDarkStyle: (style) => get().updateSettings({ pdfDarkStyle: style }),
+
   resetToPublisherDefault: async () => {
-    const fallback: ReaderSettings = {
+    const activeScope = get().activeScope;
+    const isBookScope = activeScope.startsWith('book:');
+    const fallbackGlobal: ReaderSettings = {
       ...DEFAULT_READER_SETTINGS,
       updatedAt: Date.now(),
     };
-    set({ settings: fallback, error: null });
+    const fallback: ReaderSettings = { ...fallbackGlobal, scope: activeScope };
+    set({ settings: fallback, globalSettings: fallbackGlobal, error: null });
 
     if (!isTauriEnv()) {
       return fallback;
     }
 
     try {
-      const reset = await ipc.resetSettings('global');
-      const merged: ReaderSettings = { ...DEFAULT_READER_SETTINGS, ...reset };
-      set({ settings: merged, error: null });
-      return merged;
+      const resetGlobal = await ipc.resetSettings('global');
+      const mergedGlobal: ReaderSettings = {
+        ...DEFAULT_READER_SETTINGS,
+        ...resetGlobal,
+        scope: 'global',
+      };
+      if (isBookScope) {
+        const resetBook = await ipc.resetSettings(activeScope);
+        const merged = mergeGlobalAndPdfBookSettings(
+          mergedGlobal,
+          { ...DEFAULT_READER_SETTINGS, ...resetBook },
+          activeScope,
+        );
+        set({ settings: merged, globalSettings: mergedGlobal, error: null });
+        return merged;
+      }
+      set({ settings: mergedGlobal, globalSettings: mergedGlobal, error: null });
+      return mergedGlobal;
     } catch (err) {
       const msg = isIpcError(err) ? `${err.code}: ${err.message}` : String(err);
       set({ error: msg });

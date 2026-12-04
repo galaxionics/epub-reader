@@ -100,9 +100,61 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--chrome-fg-muted);
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: 999px;
+  border: 1px solid transparent;
   background: var(--chrome-hover);
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-spring);
+}
+
+.progressPillClickable {
+  cursor: pointer;
+}
+
+.progressPillClickable:hover {
+  background: var(--chrome-active);
+  color: var(--chrome-fg);
+}
+
+.progressPillClickable:active {
+  transform: scale(0.95);
+}
+
+.historyGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: 2px;
+  padding: 0 2px;
+  border-left: 1px solid var(--glass-border);
+}
+
+.historyBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--chrome-fg);
+  cursor: pointer;
+  transition: background-color 140ms ease, opacity 140ms ease, transform 120ms var(--ease-spring);
+}
+
+.historyBtn:hover:not(:disabled) {
+  background: var(--chrome-hover);
+}
+
+.historyBtn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.historyBtn:disabled {
+  opacity: 0.3;
+  cursor: default;
 }
 
 @media (max-width: 780px) {

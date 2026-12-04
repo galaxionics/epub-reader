@@ -24,6 +24,8 @@ function makeSettings(overrides: Partial<ReaderSettings> = {}): ReaderSettings {
     widthMode: 'fixed',
     epubWidthMode: 'fixed',
     pdfWidthMode: 'fit-width',
+    pdfTrimMargins: false,
+    pdfDarkStyle: 'soft',
     updatedAt: 0,
     ...overrides,
   };

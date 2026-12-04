@@ -295,6 +295,8 @@ describe('ReaderEngine vertical line scrolling & renderer width ordering', () =>
         pdfWidthMode: 'fit-width',
         lineHeight: 1.65,
         paragraphSpacingEm: 0.45,
+        pdfTrimMargins: false,
+        pdfDarkStyle: 'soft',
         updatedAt: 0,
       });
       expect(attrOrder).toEqual(['gap', 'max-inline-size']);

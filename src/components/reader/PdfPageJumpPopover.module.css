@@ -1,0 +1,109 @@
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 37;
+  background: transparent;
+}
+
+.popover {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  z-index: 38;
+  width: min(296px, calc(100vw - 28px));
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow-lg);
+  color: var(--chrome-fg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.headerRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--chrome-fg-muted);
+}
+
+.rangeText {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border);
+  background: var(--chrome-hover);
+  color: var(--chrome-fg);
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.input:focus {
+  border-color: color-mix(in oklch, var(--chrome-accent) 60%, transparent);
+  background: var(--chrome-surface);
+}
+
+.inputInvalid {
+  border-color: rgba(198, 40, 40, 0.6);
+}
+
+.submitBtn {
+  height: 34px;
+  padding: 0 14px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--chrome-accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: filter 140ms ease, transform 120ms var(--ease-spring), opacity 140ms ease;
+}
+
+.submitBtn:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.submitBtn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.submitBtn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--chrome-fg-muted);
+}
+
+.hintError {
+  color: var(--chrome-danger);
+}

@@ -67,6 +67,61 @@
   transform: scale(0.92);
 }
 
+.tabSwitchWrap {
+  padding: 0 12px 10px;
+}
+
+.tabTrack {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border);
+  background: var(--chrome-hover);
+}
+
+.tabBtn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--chrome-fg-muted);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.tabBtn:hover {
+  color: var(--chrome-fg);
+}
+
+.tabBtnActive {
+  color: var(--chrome-fg);
+  font-weight: 600;
+}
+
+.tabPill {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-xs);
+  background: var(--chrome-surface);
+  box-shadow: var(--glass-shadow-sm);
+  z-index: 0;
+}
+
+.tabLabel {
+  position: relative;
+  z-index: 1;
+}
+
 .searchBar {
   position: relative;
   margin: 0 12px 10px;

@@ -241,3 +241,85 @@
   background: var(--chrome-accent);
   filter: brightness(1.06);
 }
+
+/* Floating optical zoom HUD pill */
+.zoomHud {
+  position: fixed;
+  left: 50%;
+  bottom: 72px;
+  z-index: 36;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow-md);
+  color: var(--chrome-fg);
+  font-size: 13px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Transient optical jump-back pill after internal link / search jump */
+.jumpBackPill {
+  position: fixed;
+  left: 50%;
+  bottom: 72px;
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow-md);
+  color: var(--chrome-fg);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 140ms ease, transform 120ms var(--ease-spring);
+}
+
+.jumpBackPill:hover {
+  background: var(--chrome-surface);
+}
+
+.jumpBackPill:active {
+  transform: translateX(-50%) scale(0.96);
+}
+
+.jumpBackHint {
+  font-size: 11px;
+  color: var(--chrome-fg-muted);
+}
+
+/* Safari/Arc-style bottom-left external URL hover preview */
+.urlPreviewPill {
+  position: fixed;
+  left: 14px;
+  bottom: 12px;
+  z-index: 34;
+  max-width: min(460px, 68vw);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  box-shadow: var(--glass-shadow-sm);
+  color: var(--chrome-fg-muted);
+  font-family: var(--chrome-font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: none;
+}

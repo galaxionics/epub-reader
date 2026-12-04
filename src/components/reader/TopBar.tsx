@@ -1,5 +1,14 @@
 import { AnimatePresence, m } from 'motion/react';
-import { ArrowLeft, List, Maximize2, Minimize2, SlidersHorizontal } from 'lucide-react';
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  List,
+  Maximize2,
+  Minimize2,
+  Search,
+  SlidersHorizontal,
+} from 'lucide-react';
 import type { WidthMode } from '../../types/reader';
 import { SPRING_SMOOTH, TWEEN_EXIT } from '../../styles/motion';
 import { WindowControls, startWindowDragIfEligible } from '../chrome/WindowControls';
@@ -10,11 +19,19 @@ interface TopBarProps {
   bookTitle: string;
   chapterTitle: string | null;
   progressPercent: number;
+  pageBadgeText?: string | null;
   tocOpen: boolean;
   appearanceOpen: boolean;
+  searchOpen?: boolean;
   widthMode: WidthMode;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   onBack: () => void;
+  onHistoryBack?: () => void;
+  onHistoryForward?: () => void;
   onToggleToc: () => void;
+  onToggleSearch?: () => void;
+  onOpenPageJump?: () => void;
   onToggleAppearance: () => void;
   onToggleWidthMode: () => void;
   onMouseEnter: () => void;
@@ -26,17 +43,26 @@ export function TopBar({
   bookTitle,
   chapterTitle,
   progressPercent,
+  pageBadgeText,
   tocOpen,
   appearanceOpen,
+  searchOpen = false,
   widthMode,
+  canGoBack = false,
+  canGoForward = false,
   onBack,
+  onHistoryBack,
+  onHistoryForward,
   onToggleToc,
+  onToggleSearch,
+  onOpenPageJump,
   onToggleAppearance,
   onToggleWidthMode,
   onMouseEnter,
   onMouseLeave,
 }: TopBarProps) {
   const isFitWidth = widthMode === 'fit-width';
+  const showHistory = Boolean((canGoBack || canGoForward) && (onHistoryBack || onHistoryForward));
 
   return (
     <AnimatePresence>
@@ -71,6 +97,31 @@ export function TopBar({
               <List size={15} />
               <span className={styles.btnLabel}>Contents</span>
             </button>
+
+            {showHistory && (
+              <div className={styles.historyGroup} aria-label="Reading jump history">
+                <button
+                  type="button"
+                  className={styles.historyBtn}
+                  disabled={!canGoBack}
+                  onClick={onHistoryBack}
+                  title="Jump Back (Alt+Left)"
+                  aria-label="Jump Back"
+                >
+                  <ChevronLeft size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={styles.historyBtn}
+                  disabled={!canGoForward}
+                  onClick={onHistoryForward}
+                  title="Jump Forward (Alt+Right)"
+                  aria-label="Jump Forward"
+                >
+                  <ChevronRight size={15} />
+                </button>
+              </div>
+            )}
           </div>
 
           <div className={styles.center}>
@@ -90,7 +141,32 @@ export function TopBar({
           </div>
 
           <div className={styles.group}>
-            <span className={styles.progressPill}>{progressPercent}%</span>
+            {onOpenPageJump ? (
+              <button
+                type="button"
+                className={`${styles.progressPill} ${styles.progressPillClickable}`}
+                onClick={onOpenPageJump}
+                title="Go to Page (Ctrl+G)"
+              >
+                {pageBadgeText ?? `${progressPercent}%`}
+              </button>
+            ) : (
+              <span className={styles.progressPill}>{progressPercent}%</span>
+            )}
+
+            {onToggleSearch && (
+              <button
+                type="button"
+                className={`${styles.iconBtn} ${searchOpen ? styles.iconBtnActive : ''}`}
+                onClick={onToggleSearch}
+                title="Find in Document (Ctrl+F)"
+                aria-expanded={searchOpen}
+                aria-label="Find in Document"
+              >
+                <Search size={14} />
+              </button>
+            )}
+
             <button
               type="button"
               className={`${styles.iconBtn} ${isFitWidth ? styles.iconBtnActive : ''}`}

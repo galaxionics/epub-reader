@@ -37,15 +37,15 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 20px;
-  padding: 56px 24px 80px;
+  gap: 22px;
+  padding: 58px 24px 84px;
   min-width: fit-content;
   margin: 0 auto;
 }
 
 .pdf-scroll-container[data-pdf-width-mode='fit-width'] .pdf-pages-column {
-  padding: 52px 12px 80px;
-  gap: 14px;
+  padding: 54px 12px 84px;
+  gap: 16px;
 }
 
 .pdf-page-slot {
@@ -58,22 +58,72 @@
   position: relative;
   direction: ltr;
   background: #ffffff;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06);
-  border-radius: 2px;
+  border-radius: 4px;
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 6px 20px rgba(15, 23, 42, 0.08),
+    0 0 0 1px rgba(15, 23, 42, 0.06);
   overflow: hidden;
   flex-shrink: 0;
+  transition: background-color 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
+}
+
+/* Subtle paper shimmer skeleton while a page renders its first frame */
+.pdf-page-slot:not([data-rendered='true'])::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 30%,
+    rgba(128, 136, 148, 0.07) 50%,
+    transparent 70%
+  );
+  background-size: 200% 100%;
+  animation: pdfPaperShimmer 1.6s ease-in-out infinite;
+  pointer-events: none;
+  z-index: 1;
+}
+
+@keyframes pdfPaperShimmer {
+  0% {
+    background-position: 180% 0;
+  }
+  100% {
+    background-position: -180% 0;
+  }
+}
+
+.pdf-page-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
 }
 
 .pdf-page-canvas {
   display: block;
   width: 100%;
   height: 100%;
+  opacity: 0;
+  transition: opacity 160ms var(--ease-out), filter 200ms var(--ease-out);
   -webkit-user-select: none;
   user-select: none;
   pointer-events: none;
 }
 
-/* Gentle fidelity paper tint overlays — NEVER invert figures or diagrams */
+.pdf-page-slot[data-rendered='true'] .pdf-page-canvas {
+  opacity: 1;
+}
+
+/* Gentle fidelity paper tint overlays — warm sepia / soft gray paper shadows */
+.pdf-scroll-container[data-pdf-tint='paper'] .pdf-page-slot {
+  box-shadow:
+    0 1px 2px rgba(54, 40, 22, 0.07),
+    0 8px 24px rgba(54, 40, 22, 0.1),
+    0 0 0 1px rgba(92, 72, 44, 0.1);
+}
+
 .pdf-scroll-container[data-pdf-tint='paper'] .pdf-page-slot::after {
   content: '';
   position: absolute;
@@ -82,15 +132,28 @@
   opacity: var(--pdf-paper-tint-opacity, 0.65);
   mix-blend-mode: multiply;
   pointer-events: none;
-  z-index: 3;
+  z-index: 4;
 }
 
+/* Dark theme — Soft Paper (default zero-invert dimmed paper) */
 .pdf-scroll-container[data-pdf-tint='dark'] .pdf-page-slot {
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.36),
+    0 10px 30px rgba(0, 0, 0, 0.42),
+    0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 
 .pdf-scroll-container[data-pdf-tint='dark'] .pdf-page-canvas {
   filter: brightness(0.84) contrast(0.96) sepia(0.06);
+}
+
+/* Dark theme — Midnight Ink (optional hue-preserving dark canvas mode) */
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink'] .pdf-page-slot {
+  background: #1e2026;
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink'] .pdf-page-canvas {
+  filter: invert(0.88) hue-rotate(180deg) brightness(0.96) contrast(0.92);
 }
 
 /*
@@ -194,4 +257,105 @@
 
 .pdf-text-layer.selecting .endOfContent {
   top: 0;
+}
+
+/* Zero-invasive PDF search highlight overlay (never mutates TextLayer DOM) */
+.pdf-search-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.pdf-search-rect {
+  position: absolute;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.32);
+  mix-blend-mode: multiply;
+}
+
+.pdf-search-rect-active {
+  background: rgba(37, 99, 235, 0.36);
+  box-shadow: 0 0 0 1.5px rgba(37, 99, 235, 0.55);
+  animation: pdfSearchPulse 360ms var(--ease-out);
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink'] .pdf-search-rect {
+  mix-blend-mode: normal;
+  background: rgba(251, 191, 36, 0.28);
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink'] .pdf-search-rect-active {
+  background: rgba(96, 165, 250, 0.4);
+  box-shadow: 0 0 0 1.5px rgba(147, 197, 253, 0.72);
+}
+
+@keyframes pdfSearchPulse {
+  0% {
+    transform: scale(1.08);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+/* Lightweight selection-safe PDF link annotation overlay */
+.pdf-link-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.pdf-link-hotspot {
+  position: absolute;
+  display: block;
+  pointer-events: auto;
+  border-radius: 3px;
+  cursor: pointer;
+  text-decoration: none;
+  background: transparent;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.pdf-link-hotspot:hover,
+.pdf-link-hotspot:focus-visible {
+  background: color-mix(in oklch, var(--chrome-accent) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in oklch, var(--chrome-accent) 32%, transparent);
+  outline: none;
+}
+
+/* Soft target-line focus pulse after internal link / search / TOC jump */
+.pdf-focus-pulse {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 36px;
+  z-index: 5;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    color-mix(in oklch, var(--chrome-accent) 22%, transparent) 50%,
+    transparent 100%
+  );
+  animation: pdfFocusBand 750ms var(--ease-out) forwards;
+}
+
+@keyframes pdfFocusBand {
+  0% {
+    opacity: 0;
+    transform: scaleY(0.6);
+  }
+  22% {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleY(1.1);
+  }
 }

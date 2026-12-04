@@ -32,6 +32,8 @@ function makeSettings(overrides: Partial<ReaderSettings> = {}): ReaderSettings {
     pdfWidthMode: 'fit-width',
     lineHeight: 1.65,
     paragraphSpacingEm: 0.45,
+    pdfTrimMargins: false,
+    pdfDarkStyle: 'soft',
     updatedAt: 0,
     ...overrides,
   };

@@ -1,7 +1,8 @@
-import { useEffect } from 'react';
+import { useCallback, useEffect } from 'react';
 import { flushSync } from 'react-dom';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { domMax, LazyMotion, MotionConfig } from 'motion/react';
+import type { BookRecord } from './types/library';
 import { ipc } from './types/ipc';
 import {
   parseCssColor,
@@ -88,31 +89,33 @@ export default function App() {
     }
   }, [settings]);
 
+  const handleExitReader = useCallback(() => {
+    runViewTransition(() => {
+      flushSync(() => {
+        useReaderStore.getState().closeBookSession();
+      });
+    });
+    void loadLibrary();
+  }, [loadLibrary]);
+
+  const handleOpenBook = useCallback(
+    (book: BookRecord) => {
+      runViewTransition(() => {
+        flushSync(() => {
+          startOpeningBook(book);
+        });
+      });
+    },
+    [startOpeningBook],
+  );
+
   return (
     <LazyMotion features={domMax} strict>
       <MotionConfig reducedMotion="user">
         {currentBook ? (
-          <ReaderPage
-            book={currentBook}
-            onExit={() => {
-              runViewTransition(() => {
-                flushSync(() => {
-                  useReaderStore.getState().closeBookSession();
-                });
-              });
-              void loadLibrary();
-            }}
-          />
+          <ReaderPage book={currentBook} onExit={handleExitReader} />
         ) : (
-          <BookshelfPage
-            onOpenBook={(book) => {
-              runViewTransition(() => {
-                flushSync(() => {
-                  startOpeningBook(book);
-                });
-              });
-            }}
-          />
+          <BookshelfPage onOpenBook={handleOpenBook} />
         )}
       </MotionConfig>
     </LazyMotion>

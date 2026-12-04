@@ -16,6 +16,8 @@ pub const DEFAULT_EPUB_WIDTH_MODE: &str = "fixed";
 pub const DEFAULT_PDF_WIDTH_MODE: &str = "fit-width";
 pub const DEFAULT_LINE_HEIGHT: f64 = 1.65;
 pub const DEFAULT_PARAGRAPH_SPACING_EM: f64 = 0.45;
+pub const DEFAULT_PDF_TRIM_MARGINS: bool = false;
+pub const DEFAULT_PDF_DARK_STYLE: &str = "soft";
 
 pub const MIN_FONT_SCALE: i64 = 75;
 pub const MAX_FONT_SCALE: i64 = 200;
@@ -28,6 +30,7 @@ pub const MAX_PARAGRAPH_SPACING_EM: f64 = 1.20;
 
 const VALID_THEMES: &[&str] = &["default", "sepia", "soft-gray", "dark", "custom"];
 const VALID_WIDTH_MODES: &[&str] = &["fixed", "fit-width"];
+const VALID_PDF_DARK_STYLES: &[&str] = &["soft", "ink"];
 
 pub fn now_millis() -> i64 {
     SystemTime::now()
@@ -90,6 +93,8 @@ pub struct ReaderSettings {
     pub pdf_width_mode: String,
     pub line_height: f64,
     pub paragraph_spacing_em: f64,
+    pub pdf_trim_margins: bool,
+    pub pdf_dark_style: String,
     pub updated_at: i64,
 }
 
@@ -106,6 +111,8 @@ pub struct SettingsPatch {
     pub pdf_width_mode: Option<String>,
     pub line_height: Option<f64>,
     pub paragraph_spacing_em: Option<f64>,
+    pub pdf_trim_margins: Option<bool>,
+    pub pdf_dark_style: Option<String>,
 }
 
 pub struct NewBookInput {
@@ -186,6 +193,8 @@ impl Database {
                 pdf_width_mode       TEXT NOT NULL DEFAULT 'fit-width',
                 line_height          REAL NOT NULL DEFAULT 1.65,
                 paragraph_spacing_em REAL NOT NULL DEFAULT 0.45,
+                pdf_trim_margins     INTEGER NOT NULL DEFAULT 0,
+                pdf_dark_style       TEXT NOT NULL DEFAULT 'soft',
                 updated_at           INTEGER NOT NULL
             );
             ",
@@ -222,6 +231,14 @@ impl Database {
                 "paragraph_spacing_em",
                 "ALTER TABLE settings ADD COLUMN paragraph_spacing_em REAL NOT NULL DEFAULT 0.45",
             ),
+            (
+                "pdf_trim_margins",
+                "ALTER TABLE settings ADD COLUMN pdf_trim_margins INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "pdf_dark_style",
+                "ALTER TABLE settings ADD COLUMN pdf_dark_style TEXT NOT NULL DEFAULT 'soft'",
+            ),
         ];
         for (col_name, ddl) in settings_migrations {
             if !settings_cols.iter().any(|c| c == col_name) {
@@ -234,9 +251,9 @@ impl Database {
             "INSERT OR IGNORE INTO settings (
                 scope, theme, custom_bg_color, font_scale, max_width_px,
                 width_mode, epub_width_mode, pdf_width_mode, line_height,
-                paragraph_spacing_em, updated_at
+                paragraph_spacing_em, pdf_trim_margins, pdf_dark_style, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 DEFAULT_SCOPE,
                 DEFAULT_THEME,
@@ -248,6 +265,8 @@ impl Database {
                 DEFAULT_PDF_WIDTH_MODE,
                 DEFAULT_LINE_HEIGHT,
                 DEFAULT_PARAGRAPH_SPACING_EM,
+                if DEFAULT_PDF_TRIM_MARGINS { 1_i64 } else { 0_i64 },
+                DEFAULT_PDF_DARK_STYLE,
                 now_millis()
             ],
         )?;
@@ -571,11 +590,12 @@ impl Database {
             .query_row(
                 "SELECT scope, theme, custom_bg_color, font_scale, max_width_px,
                         width_mode, epub_width_mode, pdf_width_mode, line_height,
-                        paragraph_spacing_em, updated_at
+                        paragraph_spacing_em, pdf_trim_margins, pdf_dark_style, updated_at
                  FROM settings
                  WHERE scope = ?1",
                 params![scope_key],
                 |row| {
+                    let trim_int: i64 = row.get(10)?;
                     Ok(ReaderSettings {
                         scope: row.get(0)?,
                         theme: row.get(1)?,
@@ -587,7 +607,9 @@ impl Database {
                         pdf_width_mode: row.get(7)?,
                         line_height: row.get(8)?,
                         paragraph_spacing_em: row.get(9)?,
-                        updated_at: row.get(10)?,
+                        pdf_trim_margins: trim_int != 0,
+                        pdf_dark_style: row.get(11)?,
+                        updated_at: row.get(12)?,
                     })
                 },
             )
@@ -660,15 +682,22 @@ impl Database {
             None => current.paragraph_spacing_em,
         };
 
+        let pdf_trim_margins = patch.pdf_trim_margins.unwrap_or(current.pdf_trim_margins);
+
+        let pdf_dark_style = match patch.pdf_dark_style.as_deref() {
+            Some(s) => validate_pdf_dark_style(s)?.to_string(),
+            None => current.pdf_dark_style,
+        };
+
         let updated_at = now_millis();
 
         self.conn.execute(
             "INSERT INTO settings (
                 scope, theme, custom_bg_color, font_scale, max_width_px,
                 width_mode, epub_width_mode, pdf_width_mode, line_height,
-                paragraph_spacing_em, updated_at
+                paragraph_spacing_em, pdf_trim_margins, pdf_dark_style, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(scope) DO UPDATE SET
                  theme = excluded.theme,
                  custom_bg_color = excluded.custom_bg_color,
@@ -679,6 +708,8 @@ impl Database {
                  pdf_width_mode = excluded.pdf_width_mode,
                  line_height = excluded.line_height,
                  paragraph_spacing_em = excluded.paragraph_spacing_em,
+                 pdf_trim_margins = excluded.pdf_trim_margins,
+                 pdf_dark_style = excluded.pdf_dark_style,
                  updated_at = excluded.updated_at",
             params![
                 scope_key,
@@ -691,6 +722,8 @@ impl Database {
                 pdf_width_mode,
                 line_height,
                 paragraph_spacing_em,
+                if pdf_trim_margins { 1_i64 } else { 0_i64 },
+                pdf_dark_style,
                 updated_at
             ],
         )?;
@@ -706,6 +739,8 @@ impl Database {
             pdf_width_mode,
             line_height,
             paragraph_spacing_em,
+            pdf_trim_margins,
+            pdf_dark_style,
             updated_at,
         })
     }
@@ -717,9 +752,9 @@ impl Database {
             "INSERT INTO settings (
                 scope, theme, custom_bg_color, font_scale, max_width_px,
                 width_mode, epub_width_mode, pdf_width_mode, line_height,
-                paragraph_spacing_em, updated_at
+                paragraph_spacing_em, pdf_trim_margins, pdf_dark_style, updated_at
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(scope) DO UPDATE SET
                  theme = excluded.theme,
                  custom_bg_color = excluded.custom_bg_color,
@@ -730,6 +765,8 @@ impl Database {
                  pdf_width_mode = excluded.pdf_width_mode,
                  line_height = excluded.line_height,
                  paragraph_spacing_em = excluded.paragraph_spacing_em,
+                 pdf_trim_margins = excluded.pdf_trim_margins,
+                 pdf_dark_style = excluded.pdf_dark_style,
                  updated_at = excluded.updated_at",
             params![
                 scope_key,
@@ -742,6 +779,8 @@ impl Database {
                 DEFAULT_PDF_WIDTH_MODE,
                 DEFAULT_LINE_HEIGHT,
                 DEFAULT_PARAGRAPH_SPACING_EM,
+                if DEFAULT_PDF_TRIM_MARGINS { 1_i64 } else { 0_i64 },
+                DEFAULT_PDF_DARK_STYLE,
                 updated_at
             ],
         )?;
@@ -756,6 +795,8 @@ impl Database {
             pdf_width_mode: DEFAULT_PDF_WIDTH_MODE.to_string(),
             line_height: DEFAULT_LINE_HEIGHT,
             paragraph_spacing_em: DEFAULT_PARAGRAPH_SPACING_EM,
+            pdf_trim_margins: DEFAULT_PDF_TRIM_MARGINS,
+            pdf_dark_style: DEFAULT_PDF_DARK_STYLE.to_string(),
             updated_at,
         })
     }
@@ -786,6 +827,17 @@ fn validate_width_mode(mode: &str) -> AppResult<&str> {
         Err(AppError::InvalidInput(format!(
             "Unsupported width_mode '{mode}'. Expected one of: {}",
             VALID_WIDTH_MODES.join(", ")
+        )))
+    }
+}
+
+fn validate_pdf_dark_style(style: &str) -> AppResult<&str> {
+    if VALID_PDF_DARK_STYLES.contains(&style) {
+        Ok(style)
+    } else {
+        Err(AppError::InvalidInput(format!(
+            "Unsupported pdf_dark_style '{style}'. Expected one of: {}",
+            VALID_PDF_DARK_STYLES.join(", ")
         )))
     }
 }
@@ -845,6 +897,7 @@ mod tests {
                 pdf_width_mode: Some("fixed".into()),
                 line_height: Some(3.5),
                 paragraph_spacing_em: Some(2.5),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(updated.theme, "dark");
@@ -1081,6 +1134,8 @@ mod tests {
         assert_eq!(settings_v11.pdf_width_mode, "fit-width");
         assert!((settings_v11.line_height - 1.65).abs() < 1e-6);
         assert!((settings_v11.paragraph_spacing_em - 0.45).abs() < 1e-6);
+        assert!(!settings_v11.pdf_trim_margins);
+        assert_eq!(settings_v11.pdf_dark_style, "soft");
 
         let books_v11 = db_v11.list_books().unwrap();
         assert_eq!(books_v11.len(), 2);
@@ -1089,5 +1144,45 @@ mod tests {
 
         drop(db_v11);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_book_pdf_settings_persist_independently_from_global() {
+        let db = Database::open_in_memory().unwrap();
+        let global_default = db.get_settings(Some("global")).unwrap();
+        assert!(!global_default.pdf_trim_margins);
+        assert_eq!(global_default.pdf_dark_style, "soft");
+
+        // Requesting an uncustomized book scope falls back to global
+        let fallback = db.get_settings(Some("book:pdf-1")).unwrap();
+        assert_eq!(fallback.font_scale, 100);
+
+        // Saving book-specific PDF view overrides does not alter global
+        let updated = db
+            .update_settings(&SettingsPatch {
+                scope: Some("book:pdf-1".into()),
+                font_scale: Some(135),
+                pdf_trim_margins: Some(true),
+                pdf_dark_style: Some("ink".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.scope, "book:pdf-1");
+        assert_eq!(updated.font_scale, 135);
+        assert!(updated.pdf_trim_margins);
+        assert_eq!(updated.pdf_dark_style, "ink");
+
+        let global_after = db.get_settings(Some("global")).unwrap();
+        assert_eq!(global_after.font_scale, 100);
+        assert!(!global_after.pdf_trim_margins);
+        assert_eq!(global_after.pdf_dark_style, "soft");
+
+        // Reject invalid pdf_dark_style
+        let err = db.update_settings(&SettingsPatch {
+            scope: Some("book:pdf-1".into()),
+            pdf_dark_style: Some("neon".into()),
+            ..Default::default()
+        });
+        assert!(err.is_err());
     }
 }

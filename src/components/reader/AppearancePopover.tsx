@@ -3,7 +3,8 @@ import { useEffect, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import { RotateCcw } from 'lucide-react';
 import type { BookFormat } from '../../types/library';
-import type { ReaderSettings, ThemePreset, WidthMode } from '../../types/reader';
+import type { PdfDarkStyle, ReaderSettings, ThemePreset, WidthMode } from '../../types/reader';
+import { isDarkBackground } from '../../engine/darkModeAdapter';
 import {
   DEFAULT_LINE_HEIGHT,
   MAX_FONT_SCALE,
@@ -49,6 +50,8 @@ interface AppearancePopoverProps {
   onSetParagraphSpacing: (spacingEm: number) => void;
   onSetMaxWidth: (maxWidthPx: number) => void;
   onSetWidthMode: (mode: WidthMode) => void;
+  onSetPdfTrimMargins?: (enabled: boolean) => void;
+  onSetPdfDarkStyle?: (style: PdfDarkStyle) => void;
   onReset: () => void;
 }
 
@@ -64,6 +67,8 @@ export function AppearancePopover({
   onSetParagraphSpacing,
   onSetMaxWidth,
   onSetWidthMode,
+  onSetPdfTrimMargins,
+  onSetPdfDarkStyle,
   onReset,
 }: AppearancePopoverProps) {
   const [hexDraft, setHexDraft] = useState(settings.customBgColor);
@@ -73,6 +78,10 @@ export function AppearancePopover({
   }, [settings.customBgColor]);
 
   const isEpub = bookFormat === 'epub';
+  const isPdf = !isEpub;
+  const isDarkTheme =
+    settings.theme === 'dark' ||
+    (settings.theme === 'custom' && isDarkBackground(settings.customBgColor));
   const activeWidthMode: WidthMode = isEpub ? settings.epubWidthMode : settings.pdfWidthMode;
   const isDefaultLineHeight = Math.abs(settings.lineHeight - DEFAULT_LINE_HEIGHT) < 0.005;
 
@@ -175,6 +184,41 @@ export function AppearancePopover({
                 />
               </div>
             </div>
+
+            {isPdf && isDarkTheme && onSetPdfDarkStyle && (
+              <div className={styles.controlBlock}>
+                <div className={styles.subHeader}>
+                  <span>Night Page Style</span>
+                  <span className={styles.valueText}>
+                    {settings.pdfDarkStyle === 'ink' ? 'Midnight Ink' : 'Soft Paper'}
+                  </span>
+                </div>
+                <div className={styles.segmentedTrack} role="group" aria-label="PDF night page style">
+                  {(['soft', 'ink'] as const).map((styleId) => {
+                    const active = settings.pdfDarkStyle === styleId;
+                    return (
+                      <button
+                        key={styleId}
+                        type="button"
+                        className={`${styles.segmentBtn} ${active ? styles.segmentBtnActive : ''}`}
+                        onClick={() => onSetPdfDarkStyle(styleId)}
+                      >
+                        {active && (
+                          <m.span
+                            layoutId="appearance-pdf-dark-pill"
+                            className={styles.segmentPill}
+                            transition={SPRING_SNAPPY}
+                          />
+                        )}
+                        <span className={styles.segmentLabel}>
+                          {styleId === 'soft' ? 'Soft Paper' : 'Midnight Ink'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <hr className={styles.divider} />
@@ -333,10 +377,33 @@ export function AppearancePopover({
               aria-label="Maximum reading width"
               onChange={(e) => onSetMaxWidth(Number(e.target.value))}
             />
+
+            {isPdf && onSetPdfTrimMargins && (
+              <div className={styles.toggleRow}>
+                <div className={styles.toggleMeta}>
+                  <span className={styles.toggleTitle}>Auto Trim Margins</span>
+                  <span className={styles.toggleDesc}>Crop blank print borders for larger text</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.pdfTrimMargins}
+                  aria-label="Auto Trim Margins"
+                  className={`${styles.switchBtn} ${
+                    settings.pdfTrimMargins ? styles.switchBtnOn : ''
+                  }`}
+                  onClick={() => onSetPdfTrimMargins(!settings.pdfTrimMargins)}
+                >
+                  <span className={styles.switchThumb} />
+                </button>
+              </div>
+            )}
           </div>
 
           <p className={styles.note}>
-            Publisher fonts and hierarchy are preserved. Images are never inverted in dark mode.
+            {isPdf
+              ? 'Zoom, width, and margin settings are remembered independently for each PDF.'
+              : 'Publisher fonts and hierarchy are preserved. Images are never inverted in dark mode.'}
           </p>
 
           <button type="button" className={styles.resetBtn} onClick={onReset}>

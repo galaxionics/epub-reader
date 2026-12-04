@@ -52,6 +52,19 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--chrome-fg-muted);
-  padding: 0 6px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
   user-select: none;
+}
+
+.counterBtn {
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.counterBtn:hover {
+  background: var(--chrome-hover);
+  color: var(--chrome-fg);
 }
