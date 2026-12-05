@@ -73,9 +73,33 @@ export const useReaderStore = create<ReaderState>((set) => ({
     }),
 
   setLocation: (location, nav) =>
-    set({
-      location,
-      nav,
+    set((state) => {
+      const prevLoc = state.location;
+      const prevNav = state.nav;
+      const samePercent =
+        prevLoc !== null &&
+        Math.round(prevLoc.fraction * 100) === Math.round(location.fraction * 100);
+      const sameLocationUi =
+        prevLoc !== null &&
+        samePercent &&
+        prevLoc.sectionIndex === location.sectionIndex &&
+        prevLoc.tocLabel === location.tocLabel &&
+        prevLoc.tocHref === location.tocHref;
+      const sameNav =
+        prevNav.sectionIndex === nav.sectionIndex &&
+        prevNav.totalSections === nav.totalSections &&
+        prevNav.hasPrevSection === nav.hasPrevSection &&
+        prevNav.hasNextSection === nav.hasNextSection &&
+        prevNav.nearSectionEnd === nav.nearSectionEnd;
+
+      // Avoid 60fps full ReaderPage React re-renders during continuous scrolling when no UI badge changes
+      if (sameLocationUi && sameNav) {
+        return state;
+      }
+      return {
+        location,
+        nav,
+      };
     }),
 
   setNearSectionEnd: (nearEnd) =>

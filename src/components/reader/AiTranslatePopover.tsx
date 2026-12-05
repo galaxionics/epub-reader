@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import {
   Check,
@@ -51,7 +51,7 @@ function renderInlineMarkdown(text: string): ReactNode[] {
   return nodes;
 }
 
-function FormattedAiText({ text }: { text: string }) {
+const FormattedAiText = memo(function FormattedAiText({ text }: { text: string }) {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let listItems: string[] = [];
@@ -90,7 +90,56 @@ function FormattedAiText({ text }: { text: string }) {
   flushList();
 
   return <div className={styles.mdBody}>{blocks}</div>;
+});
+
+interface AiTurnItemProps {
+  turn: AiTurn;
+  isStreamingThisTurn: boolean;
+  copied: boolean;
+  onCopy: (turn: AiTurn) => void;
 }
+
+const AiTurnItem = memo(function AiTurnItem({
+  turn,
+  isStreamingThisTurn,
+  copied,
+  onCopy,
+}: AiTurnItemProps) {
+  if (turn.role === 'user') {
+    return <div className={styles.userBubble}>{turn.content}</div>;
+  }
+  const meta = formatTurnMeta(turn);
+  const isEmptyStreaming = isStreamingThisTurn && !turn.content;
+  return (
+    <div className={styles.assistantTurn}>
+      {isEmptyStreaming ? (
+        <div className={styles.thinkingDots} aria-live="polite">
+          <span />
+          <span />
+          <span />
+          <span className={styles.thinkingLabel}>Thinking in context…</span>
+        </div>
+      ) : (
+        <FormattedAiText text={turn.content} />
+      )}
+
+      {!isStreamingThisTurn && turn.content.trim().length > 0 && (
+        <div className={styles.turnFooter}>
+          <span className={styles.turnMeta}>{meta ?? ''}</span>
+          <button
+            type="button"
+            className={styles.copyTurnBtn}
+            onClick={() => onCopy(turn)}
+            title="Copy answer"
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
 
 function formatTurnMeta(turn: AiTurn): string | null {
   if (turn.fromCache) return 'Local Cache · ¥0';
@@ -130,21 +179,40 @@ export function AiTranslatePopover() {
   const [followUpInput, setFollowUpInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
 
   useEffect(() => {
     const el = scrollBodyRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    // Only follow bottom when user hasn't manually scrolled up to read earlier context
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+    if (!nearBottom) return;
+    if (autoScrollRafRef.current !== null) return;
+    autoScrollRafRef.current = requestAnimationFrame(() => {
+      autoScrollRafRef.current = null;
+      if (scrollBodyRef.current) {
+        scrollBodyRef.current.scrollTop = scrollBodyRef.current.scrollHeight;
+      }
+    });
   }, [turns, streaming, error]);
 
-  const handleCopyTurn = async (turn: AiTurn) => {
+  useEffect(() => {
+    return () => {
+      if (autoScrollRafRef.current !== null) {
+        cancelAnimationFrame(autoScrollRafRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyTurn = useCallback((turn: AiTurn) => {
     if (!turn.content.trim()) return;
-    const ok = await writeTextToClipboard(turn.content);
-    if (ok) {
-      setCopiedId(turn.id);
-      setTimeout(() => setCopiedId((cur) => (cur === turn.id ? null : cur)), 1300);
-    }
-  };
+    void writeTextToClipboard(turn.content).then((ok) => {
+      if (ok) {
+        setCopiedId(turn.id);
+        setTimeout(() => setCopiedId((cur) => (cur === turn.id ? null : cur)), 1300);
+      }
+    });
+  }, []);
 
   const handleSubmitFollowUp = () => {
     const q = followUpInput.trim();
@@ -262,46 +330,15 @@ export function AiTranslatePopover() {
           </div>
 
           <div ref={scrollBodyRef} className={styles.body}>
-            {turns.map((turn) => {
-              if (turn.role === 'user') {
-                return (
-                  <div key={turn.id} className={styles.userBubble}>
-                    {turn.content}
-                  </div>
-                );
-              }
-              const meta = formatTurnMeta(turn);
-              const isEmptyStreaming = streaming && !turn.content;
-              return (
-                <div key={turn.id} className={styles.assistantTurn}>
-                  {isEmptyStreaming ? (
-                    <div className={styles.thinkingDots} aria-live="polite">
-                      <span />
-                      <span />
-                      <span />
-                      <span className={styles.thinkingLabel}>Thinking in context…</span>
-                    </div>
-                  ) : (
-                    <FormattedAiText text={turn.content} />
-                  )}
-
-                  {!streaming && turn.content.trim().length > 0 && (
-                    <div className={styles.turnFooter}>
-                      <span className={styles.turnMeta}>{meta ?? ''}</span>
-                      <button
-                        type="button"
-                        className={styles.copyTurnBtn}
-                        onClick={() => void handleCopyTurn(turn)}
-                        title="Copy answer"
-                      >
-                        {copiedId === turn.id ? <Check size={12} /> : <Copy size={12} />}
-                        <span>{copiedId === turn.id ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {turns.map((turn, idx) => (
+              <AiTurnItem
+                key={turn.id}
+                turn={turn}
+                isStreamingThisTurn={streaming && idx === turns.length - 1}
+                copied={copiedId === turn.id}
+                onCopy={handleCopyTurn}
+              />
+            ))}
 
             {error && (
               <div className={styles.errorBox} role="alert">

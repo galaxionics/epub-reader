@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { AnimatePresence, m } from 'motion/react';
@@ -69,7 +69,25 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const [sortBy, setSortBy] = useState<BookshelfSort>('recent');
 
   const pageRef = useRef<HTMLDivElement | null>(null);
+  const scrollSentinelRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Offload sticky header shadow detection from per-frame onScroll to IntersectionObserver
+  useEffect(() => {
+    const root = pageRef.current;
+    const sentinel = scrollSentinelRef.current;
+    if (!root || !sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        setScrolled(!entry.isIntersecting);
+      },
+      { root, threshold: 0 },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     void loadLibrary();
@@ -192,24 +210,23 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     [removeBook],
   );
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const continueBook = useMemo(() => pickContinueReadingBook(books), [books]);
   const visibleBooks = useMemo(
-    () => filterAndSortBooks(books, searchQuery, formatFilter, sortBy),
-    [books, searchQuery, formatFilter, sortBy],
+    () => filterAndSortBooks(books, deferredSearchQuery, formatFilter, sortBy),
+    [books, deferredSearchQuery, formatFilter, sortBy],
   );
 
-  const isFiltered = searchQuery.trim().length > 0 || formatFilter !== 'all';
+  const isFiltered = deferredSearchQuery.trim().length > 0 || formatFilter !== 'all';
   const showContinueHero = Boolean(continueBook) && !isFiltered;
 
   return (
-    <div
-      ref={pageRef}
-      className={styles.page}
-      onScroll={(e) => {
-        const next = e.currentTarget.scrollTop > 8;
-        if (next !== scrolled) setScrolled(next);
-      }}
-    >
+    <div ref={pageRef} className={styles.page}>
+      <div
+        ref={scrollSentinelRef}
+        aria-hidden="true"
+        style={{ position: 'absolute', top: 0, left: 0, width: 1, height: 8, pointerEvents: 'none' }}
+      />
       <header
         className={`${styles.header} ${scrolled ? styles.headerScrolled : ''}`}
         onMouseDown={startWindowDragIfEligible}

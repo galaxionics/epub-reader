@@ -1,11 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::db::{now_millis, BookRecord, Database, NewBookInput, ScanSummary, WatchedFolder};
+use crate::db::{
+    now_millis, BookRecord, Database, NewBookInput, ScanSummary, StoredBook, WatchedFolder,
+};
 use crate::epub_meta::{extract_metadata_and_cover, validate_epub_file};
 use crate::error::{AppError, AppResult};
 use crate::pdf_meta::{extract_pdf_metadata, validate_pdf_file};
@@ -85,6 +88,7 @@ fn file_stat(path: &Path) -> AppResult<(i64, i64)> {
     Ok((size, mtime))
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpsertOutcome {
     Added,
@@ -162,6 +166,7 @@ pub fn copy_book_to_managed_library(
 
 /// Migrates any previously-indexed legacy books whose `file_path` still points outside
 /// `library_dir` into managed library copies (preserving all reading progress & metadata).
+#[cfg(test)]
 pub fn migrate_unmanaged_books(db: &Database, library_dir: &Path) -> AppResult<usize> {
     std::fs::create_dir_all(library_dir)?;
     let books = db.list_stored_books()?;
@@ -204,6 +209,7 @@ pub fn migrate_unmanaged_books(db: &Database, library_dir: &Path) -> AppResult<u
     Ok(migrated)
 }
 
+#[cfg(test)]
 fn upsert_book_file(
     db: &Database,
     path: &Path,
@@ -304,6 +310,7 @@ fn upsert_book_file(
 
 /// Recursively scan a single directory for `.epub` and `.pdf` files and upsert them into SQLite.
 /// Corrupt or unreadable individual files are skipped so they don't abort a library scan.
+#[cfg(test)]
 pub fn scan_directory(
     db: &Database,
     folder_path: &Path,
@@ -344,6 +351,7 @@ pub fn scan_directory(
 
 /// Add a watched folder (validating it exists as a directory), deduplicate by normalized path,
 /// and immediately scan it.
+#[cfg(test)]
 pub fn add_watched_folder_and_scan(
     db: &Database,
     raw_path: &str,
@@ -376,6 +384,7 @@ pub fn add_watched_folder_and_scan(
 /// Full library refresh: scan all watched folders, migrate any legacy unmanaged books into
 /// managed storage, and verify disk presence of all books' managed files.
 /// Missing books are marked `status = 'missing'` while preserving `last_cfi` and `progress`.
+#[cfg(test)]
 pub fn scan_library(
     db: &Database,
     covers_dir: &Path,
@@ -429,6 +438,7 @@ pub fn scan_library(
 
 /// Import one or more individual `.epub` or `.pdf` files (file picker or drag-and-drop).
 /// Copies each file verbatim into managed library storage so originals can be safely deleted.
+#[cfg(test)]
 pub fn add_book_files(
     db: &Database,
     paths: &[String],
@@ -529,6 +539,491 @@ pub fn remove_book_and_cover(
         let _ = std::fs::remove_file(managed);
     }
     Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Lock-Decoupled Bounded-Parallel Scan & Import (v2.4 Backend Performance)
+// -----------------------------------------------------------------------------
+
+fn lock_db_mutex(db: &Mutex<Database>) -> AppResult<std::sync::MutexGuard<'_, Database>> {
+    db.lock()
+        .map_err(|_| AppError::DbError("Database mutex poisoned".to_string()))
+}
+
+fn path_lookup_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+enum PreparedBookAction {
+    Unchanged(BookRecord),
+    RestoreOk {
+        book_id: String,
+    },
+    UpdateExisting {
+        book_id: String,
+        format: String,
+        managed_path: String,
+        source_path: String,
+        file_size: i64,
+        file_mtime: i64,
+        title: String,
+        author: String,
+        cover_path: Option<String>,
+    },
+    InsertNew(NewBookInput),
+}
+
+fn prepare_single_book_io(
+    raw_path: &Path,
+    existing_snapshot: &HashMap<String, StoredBook>,
+    covers_dir: &Path,
+    library_dir: &Path,
+) -> AppResult<PreparedBookAction> {
+    if !raw_path.is_file() {
+        return Err(AppError::FileNotFound(raw_path.display().to_string()));
+    }
+    let Some(format) = detect_book_format(raw_path) else {
+        return Err(AppError::InvalidInput(format!(
+            "Unsupported file extension (expected .epub or .pdf): {}",
+            raw_path.display()
+        )));
+    };
+
+    let normalized_source = normalize_existing_path(raw_path)?;
+    let norm_path_ref = Path::new(&normalized_source);
+    let (file_size, file_mtime) = file_stat(norm_path_ref)?;
+
+    if let Some(existing) = existing_snapshot.get(&path_lookup_key(&normalized_source)) {
+        let cover_missing = existing
+            .record
+            .cover_path
+            .as_deref()
+            .map(|p| !Path::new(p).is_file())
+            .unwrap_or(false);
+        let existing_file = Path::new(&existing.record.file_path);
+        let managed_missing =
+            !existing_file.is_file() || !is_path_inside_dir(existing_file, library_dir);
+        let file_changed = existing.file_size != file_size || existing.file_mtime != file_mtime;
+        let status_was_missing = existing.record.status != "ok";
+        let format_changed = existing.record.format != format;
+
+        if !file_changed
+            && !status_was_missing
+            && !cover_missing
+            && !format_changed
+            && !managed_missing
+        {
+            return Ok(PreparedBookAction::Unchanged(existing.record.clone()));
+        }
+
+        if file_changed || cover_missing || format_changed || managed_missing {
+            let (title, author, extracted_cover) =
+                extract_book_meta(format, norm_path_ref, &existing.record.id, covers_dir)?;
+            let managed_path = copy_book_to_managed_library(
+                norm_path_ref,
+                &existing.record.id,
+                format,
+                library_dir,
+            )?;
+            let final_cover = extracted_cover.or_else(|| {
+                existing
+                    .record
+                    .cover_path
+                    .clone()
+                    .filter(|p| Path::new(p).is_file())
+            });
+            return Ok(PreparedBookAction::UpdateExisting {
+                book_id: existing.record.id.clone(),
+                format: format.to_string(),
+                managed_path,
+                source_path: normalized_source,
+                file_size,
+                file_mtime,
+                title,
+                author,
+                cover_path: final_cover,
+            });
+        }
+
+        return Ok(PreparedBookAction::RestoreOk {
+            book_id: existing.record.id.clone(),
+        });
+    }
+
+    let book_id = Uuid::new_v4().to_string();
+    let (title, author, cover_path) =
+        extract_book_meta(format, norm_path_ref, &book_id, covers_dir)?;
+    let managed_path = copy_book_to_managed_library(norm_path_ref, &book_id, format, library_dir)?;
+    Ok(PreparedBookAction::InsertNew(NewBookInput {
+        id: book_id,
+        format: format.to_string(),
+        file_path: managed_path,
+        source_path: Some(normalized_source),
+        file_size,
+        file_mtime,
+        title,
+        author,
+        cover_path,
+        added_at: now_millis(),
+    }))
+}
+
+fn snapshot_books_by_path(db: &Mutex<Database>) -> AppResult<HashMap<String, StoredBook>> {
+    let stored = {
+        let guard = lock_db_mutex(db)?;
+        guard.list_stored_books()?
+    };
+    let mut map = HashMap::with_capacity(stored.len() * 2);
+    for b in stored {
+        map.insert(path_lookup_key(&b.record.file_path), b.clone());
+        if let Some(src) = &b.source_path {
+            if !src.is_empty() {
+                map.insert(path_lookup_key(src), b);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn run_parallel_prepare(
+    paths: &[PathBuf],
+    existing_snapshot: &HashMap<String, StoredBook>,
+    covers_dir: &Path,
+    library_dir: &Path,
+) -> Vec<(PathBuf, AppResult<PreparedBookAction>)> {
+    if paths.len() <= 1 {
+        return paths
+            .iter()
+            .map(|p| {
+                (
+                    p.clone(),
+                    prepare_single_book_io(p, existing_snapshot, covers_dir, library_dir),
+                )
+            })
+            .collect();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+        .min(paths.len());
+    let chunk_size = (paths.len() + workers - 1) / workers;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in paths.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.clone(),
+                            prepare_single_book_io(p, existing_snapshot, covers_dir, library_dir),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                out.append(&mut part);
+            }
+        }
+        out
+    })
+}
+
+fn apply_prepared_actions(
+    db: &Mutex<Database>,
+    actions: Vec<(PathBuf, AppResult<PreparedBookAction>)>,
+    skip_errors: bool,
+) -> AppResult<(Vec<BookRecord>, usize, usize)> {
+    let mut records = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    let guard = lock_db_mutex(db)?;
+    for (path, res) in actions {
+        let action = match res {
+            Ok(a) => a,
+            Err(err) => {
+                if skip_errors {
+                    eprintln!(
+                        "[epub-reader] Skipping invalid/unreadable book during scan ({}): {}",
+                        path.display(),
+                        err
+                    );
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
+        let record = match action {
+            PreparedBookAction::Unchanged(rec) => rec,
+            PreparedBookAction::RestoreOk { book_id } => {
+                guard.set_book_status(&book_id, "ok")?;
+                updated += 1;
+                guard
+                    .get_book(&book_id)?
+                    .map(|b| b.record)
+                    .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))?
+            }
+            PreparedBookAction::UpdateExisting {
+                book_id,
+                format,
+                managed_path,
+                source_path,
+                file_size,
+                file_mtime,
+                title,
+                author,
+                cover_path,
+            } => {
+                updated += 1;
+                guard.update_book_metadata(
+                    &book_id,
+                    &format,
+                    &managed_path,
+                    Some(&source_path),
+                    file_size,
+                    file_mtime,
+                    &title,
+                    &author,
+                    cover_path.as_deref(),
+                    "ok",
+                )?
+            }
+            PreparedBookAction::InsertNew(input) => {
+                // Re-check deduplication in case two identical paths were submitted in one batch
+                if let Some(src) = &input.source_path {
+                    if let Some(already) = guard.find_book_by_path(src)? {
+                        already.record
+                    } else {
+                        added += 1;
+                        guard.insert_book(&input)?
+                    }
+                } else {
+                    added += 1;
+                    guard.insert_book(&input)?
+                }
+            }
+        };
+
+        if seen_ids.insert(record.id.clone()) {
+            records.push(record);
+        }
+    }
+
+    Ok((records, added, updated))
+}
+
+/// Lock-decoupled batch file import: performs ZIP/PDF metadata parsing & managed copying
+/// outside `Mutex<Database>` across up to 4 worker threads.
+pub fn add_book_files_concurrent(
+    db: &Mutex<Database>,
+    paths: &[String],
+    covers_dir: &Path,
+    library_dir: &Path,
+) -> AppResult<Vec<BookRecord>> {
+    let mut dedup_paths = Vec::with_capacity(paths.len());
+    let mut seen_keys = HashSet::new();
+    for raw in paths {
+        let p = PathBuf::from(raw.trim());
+        let key = path_lookup_key(&normalize_lexical_path(raw));
+        if seen_keys.insert(key) {
+            dedup_paths.push(p);
+        }
+    }
+
+    let snapshot = snapshot_books_by_path(db)?;
+    let prepared = run_parallel_prepare(&dedup_paths, &snapshot, covers_dir, library_dir);
+    let (records, _, _) = apply_prepared_actions(db, prepared, false)?;
+    Ok(records)
+}
+
+fn scan_directory_concurrent(
+    db: &Mutex<Database>,
+    folder_path: &Path,
+    covers_dir: &Path,
+    library_dir: &Path,
+) -> AppResult<(usize, usize)> {
+    if !folder_path.is_dir() {
+        return Ok((0, 0));
+    }
+
+    // Collect supported book paths completely outside DB lock
+    let mut found_paths = Vec::new();
+    for entry in WalkDir::new(folder_path).follow_links(true).into_iter().flatten() {
+        if entry.file_type().is_file() && is_supported_book_path(entry.path()) {
+            found_paths.push(entry.path().to_path_buf());
+        }
+    }
+    if found_paths.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let snapshot = snapshot_books_by_path(db)?;
+    let prepared = run_parallel_prepare(&found_paths, &snapshot, covers_dir, library_dir);
+    let (_, added, updated) = apply_prepared_actions(db, prepared, true)?;
+    Ok((added, updated))
+}
+
+pub fn add_watched_folder_and_scan_concurrent(
+    db: &Mutex<Database>,
+    raw_path: &str,
+    covers_dir: &Path,
+    library_dir: &Path,
+) -> AppResult<WatchedFolder> {
+    let dir_path = Path::new(raw_path.trim());
+    if !dir_path.exists() {
+        return Err(AppError::FileNotFound(raw_path.to_string()));
+    }
+    if !dir_path.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "Path is not a directory: {raw_path}"
+        )));
+    }
+
+    let normalized = normalize_existing_path(dir_path)?;
+    let mut folder = {
+        let guard = lock_db_mutex(db)?;
+        match guard.find_watched_folder_by_path(&normalized)? {
+            Some(existing) => existing,
+            None => {
+                guard.insert_watched_folder(&Uuid::new_v4().to_string(), &normalized, now_millis())?
+            }
+        }
+    };
+
+    scan_directory_concurrent(db, Path::new(&folder.path), covers_dir, library_dir)?;
+    let scanned_at = now_millis();
+    {
+        let guard = lock_db_mutex(db)?;
+        guard.update_folder_last_scanned(&folder.id, scanned_at)?;
+    }
+    folder.last_scanned_at = Some(scanned_at);
+    Ok(folder)
+}
+
+/// Lock-decoupled legacy book migration: copies unmanaged files completely outside `Mutex<Database>`.
+pub fn migrate_unmanaged_books_concurrent(
+    db: &Mutex<Database>,
+    library_dir: &Path,
+) -> AppResult<usize> {
+    std::fs::create_dir_all(library_dir)?;
+    let books = {
+        let guard = lock_db_mutex(db)?;
+        guard.list_stored_books()?
+    };
+
+    let mut migrated_updates: Vec<(String, String, String)> = Vec::new();
+    for book in books {
+        let current_path = Path::new(&book.record.file_path);
+        if is_path_inside_dir(current_path, library_dir) || !current_path.is_file() {
+            continue;
+        }
+        let format = if book.record.format == "pdf" || book.record.format == "epub" {
+            book.record.format.as_str()
+        } else {
+            match detect_book_format(current_path) {
+                Some(fmt) => fmt,
+                None => continue,
+            }
+        };
+        if let Ok(managed_path) =
+            copy_book_to_managed_library(current_path, &book.record.id, format, library_dir)
+        {
+            let original_source = book
+                .source_path
+                .unwrap_or_else(|| book.record.file_path.clone());
+            migrated_updates.push((book.record.id, managed_path, original_source));
+        }
+    }
+
+    if migrated_updates.is_empty() {
+        return Ok(0);
+    }
+
+    let count = migrated_updates.len();
+    let guard = lock_db_mutex(db)?;
+    for (book_id, managed_path, original_source) in migrated_updates {
+        let _ = guard.update_book_storage_path(&book_id, &managed_path, Some(&original_source));
+    }
+    Ok(count)
+}
+
+pub fn scan_library_concurrent(
+    db: &Mutex<Database>,
+    covers_dir: &Path,
+    library_dir: &Path,
+) -> AppResult<ScanSummary> {
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut marked_missing = 0usize;
+
+    let folders = {
+        let guard = lock_db_mutex(db)?;
+        guard.list_watched_folders()?
+    };
+
+    for folder in &folders {
+        let folder_path = Path::new(&folder.path);
+        if folder_path.is_dir() {
+            let (dir_added, dir_updated) =
+                scan_directory_concurrent(db, folder_path, covers_dir, library_dir)?;
+            added += dir_added;
+            updated += dir_updated;
+            let guard = lock_db_mutex(db)?;
+            guard.update_folder_last_scanned(&folder.id, now_millis())?;
+        }
+    }
+
+    updated += migrate_unmanaged_books_concurrent(db, library_dir)?;
+
+    let books = {
+        let guard = lock_db_mutex(db)?;
+        guard.list_stored_books()?
+    };
+    let mut to_mark_missing = Vec::new();
+    let mut to_restore = Vec::new();
+    for book in books {
+        let path = Path::new(&book.record.file_path);
+        if !path.is_file() {
+            if book.record.status != "missing" {
+                to_mark_missing.push(book.record.id);
+            }
+        } else if book.record.status != "ok" {
+            to_restore.push(book.record.id);
+        }
+    }
+
+    let total = {
+        let guard = lock_db_mutex(db)?;
+        for id in to_mark_missing {
+            guard.set_book_status(&id, "missing")?;
+            marked_missing += 1;
+        }
+        for id in to_restore {
+            guard.set_book_status(&id, "ok")?;
+            updated += 1;
+        }
+        guard.count_books()?
+    };
+
+    Ok(ScanSummary {
+        added,
+        updated,
+        marked_missing,
+        total,
+    })
 }
 
 #[cfg(test)]
@@ -753,6 +1248,32 @@ mod tests {
         assert!(!cover_path.exists(), "cached cover should be cleaned up");
         assert!(!managed_path.exists(), "managed library copy should be cleaned up");
         assert!(epub.is_file(), "original .epub file must NEVER be deleted");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_batch_import_processes_multiple_books_in_parallel_cleanly() {
+        let root = temp_dir("parallel_import");
+        let covers_dir = root.join("covers");
+        let managed_dir = root.join("managed_library");
+        let mut paths = Vec::new();
+        for i in 0..6 {
+            let p = root.join(format!("Book_{i}.epub"));
+            write_sample_epub(&p, &format!("Book Title {i}"), &format!("Author {i}"));
+            paths.push(p.to_string_lossy().into_owned());
+        }
+
+        let db = Mutex::new(Database::open_in_memory().unwrap());
+        let imported = add_book_files_concurrent(&db, &paths, &covers_dir, &managed_dir).unwrap();
+        assert_eq!(imported.len(), 6);
+        assert_eq!(db.lock().unwrap().count_books().unwrap(), 6);
+
+        // Re-importing the exact same batch deduplicates completely
+        let reimported =
+            add_book_files_concurrent(&db, &paths, &covers_dir, &managed_dir).unwrap();
+        assert_eq!(reimported.len(), 6);
+        assert_eq!(db.lock().unwrap().count_books().unwrap(), 6);
 
         let _ = std::fs::remove_dir_all(&root);
     }

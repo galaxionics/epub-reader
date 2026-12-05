@@ -7,14 +7,14 @@
 
 一款面向英文计算机技术书、学术论文、小说、社科书与中文技术教材的轻量级本地高保真 Windows 桌面阅读器，基于 **Tauri v2 + React 19 + TypeScript + Rust** 构建。
 
-> 最新版本：**v2.3.1** — 前往 [GitHub Releases](https://github.com/galaxionics/epub-reader/releases/latest) 下载安装，或查看完整 [CHANGELOG.md](./CHANGELOG.md)
+> 最新版本：**v2.4.0** — 前往 [GitHub Releases](https://github.com/galaxionics/epub-reader/releases/latest) 下载安装，或查看完整 [CHANGELOG.md](./CHANGELOG.md)
 
 ## 下载与安装（Windows）
 
 前往 [GitHub Releases](https://github.com/galaxionics/epub-reader/releases/latest) 下载对应安装包：
 
-- **安装版（推荐）**：`EPUB.Reader_2.3.1_x64-setup.exe`（NSIS）或 `EPUB.Reader_2.3.1_x64_en-US.msi`（MSI）
-- **便携单文件版**：`epub-reader-2.3.1-windows-x64-portable.exe`（双击即用，无需安装）
+- **安装版（推荐）**：`EPUB.Reader_2.4.0_x64-setup.exe`（NSIS）或 `EPUB.Reader_2.4.0_x64_en-US.msi`（MSI）
+- **便携单文件版**：`epub-reader-2.4.0-windows-x64-portable.exe`（双击即用，无需安装）
 - **文件校验**：同版本附带 `SHA256SUMS.txt` 可核验完整性
 
 > 运行依赖系统内置 **Microsoft Edge WebView2 Runtime**（Windows 10/11 默认已安装）。导入后的电子书会逐字节原样复制存放在 `%APPDATA%\com.local.epub-reader\library\`，删除原路径文件不影响继续阅读。
@@ -26,6 +26,7 @@
 - **高保真 EPUB 排版与进阶阅读体验（v2.2 齐平）**：基于 `foliate-js`，完整保留出版商 CSS、嵌入式 `@font-face`（含 IDPF / Adobe 字体反混淆）、字体层级与代码缩进；提供出版级默认基线行高（`1.65`）与温和段距（`0.45em`）、上标行盒保护，并对超宽 `<pre>` 代码块与 `<table>` 自动启用局部横向滚动及**代码块悬停一键复制**；独立插图受控于 `min(65vh, 580px)` 等比居中、`Sepia` / `Soft Gray` 无缝融纸与全屏灯箱；内置 **`Ctrl+F` 跨章全文搜索与高亮**、**`Alt+←/→` 跳转历史栈与回跳胶囊**以及**脚注/尾注就地浮层预览**。
 - **大 PDF 瞬开流式读取与精读闭环（v2.1–v2.2）**：基于 `pdfjs-dist` v6，超过 `4 MiB` 的 PDF 自动切换至 Rust 随机寻址 + `PDFDataRangeTransport` 按需分片加载并受控于 `12M` 像素显存预算，同时首次打开后自动在后台缓存**真实首页封面缩略图**；支持离线 CJK CMap、像素级文字层选区与智能去换行复制（`Ctrl+C` / `Ctrl+Shift+C`）、**`Ctrl+F` 跨行中英文搜索**、**内部链接点击跳转 + `Alt+←/→` 历史栈**、**`Ctrl+G` 物理/印刷页码直达**、**`Contents | Thumbnails` 纸感缩略图侧栏**、**零错位智能裁白边**、**`Ctrl+滚轮` 缩放**、**单书独立视图记忆**与深色 **Soft Paper / Midnight Ink** 双态切换。
 - **AI 语境翻译与「AI 问书」（v2.3）**：EPUB 与 PDF 统一划词触发，自动提取书名、章节与前后上下文，流式输出精准中文语境释义/译文与多轮追问（类似微信读书 AI 问书，支持右下角浮卡与右侧伴读抽屉切换）；Rust 后端直连 **DeepSeek 官方 API（默认 `deepseek-flash` 并关闭冗余思考模式）**，内置 SQLite 本地译文缓存（重复查词 0 Token）、固定前缀最大化 DeepSeek 缓存命中、`/user/balance` 零消耗余额查询与本地费用估算面板，亦兼容任意 OpenAI-Compatible 与本地 Ollama 模型。
+- **全链路 60fps 性能优化（v2.4）**：Rust 后端配备无锁 LRU 文件句柄池（Windows `seek_read` 零 DB 锁分片读）、全局 HTTP/2 连接池、SQLite WAL/mmap 调优与锁解耦多线程并发导书；PDF 引入中心页优先渲染调度器（并发 ≤ 2）、两阶段渲染与 `contain: layout style paint`；EPUB 深色模式采用严格 Read/Write 批处理消除 Layout Thrashing；阅读滚动进度发丝直走 GPU 合成层零 React 重渲染，AI 流式输出按 `rAF` 合批。
 - **桌面原生体验与快捷引导**：自动记忆并恢复主窗口尺寸、位置与最大化状态（多显示器越界安全保护）；内置 `?` / `Ctrl+/` 光学快捷键速查浮层。
 - **阅读器悬浮光学交互**：悬浮圆角目录侧栏支持实时章节过滤；外观面板配备弹簧主题色环、液态分段滑块与定制光学 Range Slider；支持顶部 `2px` 自动隐匿阅读进度发丝、底部悬浮章节胶囊与呼吸书徽加载态，并自动遵循系统 `prefers-reduced-motion` 无障碍降级。
 - **独立受管拷贝存储与格式差异化宽度（v2.3.1）**：导入 `.epub` / `.pdf` 时自动将原文件逐字节原样复制至 `$APPDATA/library/` 独立存储（绝不修改原文件），导入后删除桌面/下载目录原文件完全不影响阅读，并自动将历史旧书后台无感迁移至受管目录；移除书籍时仅清理受管副本与封面缓存，绝不触碰原文件；EPUB 默认居中黄金列宽（`720px`），PDF 默认自适应满屏宽度（`fit-width`），按格式独立记忆、互不干扰。
@@ -113,12 +114,12 @@ pnpm tauri build
 │   │   ├── bookshelf/     # 书架卡片、Continue Reading 聚焦条、布面封面与文件夹弹窗
 │   │   ├── chrome/        # 无边框窗口控制、拖拽交互与 AI 设置弹窗
 │   │   └── reader/        # 悬浮岛顶栏、目录/缩略图抽屉、搜索条、脚注浮层、AI 问书浮卡与灯箱
-│   ├── engine/            # EPUB / PDF 引擎、RangeTransport 分片流、AI Prompt、脚注/代码复制与深色适配
+│   ├── engine/            # EPUB / PDF 引擎、RangeTransport 分片流、PDF 优先级调度器、AI Prompt、脚注/代码复制与批处理深色适配
 │   ├── pages/             # 书架页与阅读页
 │   ├── stores/            # Zustand 状态管理（书库、阅读会话、设置、AI 会话与用量）
 │   ├── styles/            # OKLCH 光学设计令牌、全局过渡样式与弹簧动效预设
 │   └── vendor/foliate-js/ # foliate-js 子模块
-├── src-tauri/             # Rust 后端（SQLite、书库扫描、分片读取、封面缓存、AI 流式代理与窗口状态）
+├── src-tauri/             # Rust 后端（SQLite WAL/mmap、LRU 句柄池、并发扫盘、封面缓存、HTTP/2 AI 流式代理与窗口状态）
 └── CHANGELOG.md           # 版本更新日志
 ```
 
@@ -136,6 +137,7 @@ pnpm tauri build
 - [`docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md`](./docs/08-V2.1-PDF-ENHANCEMENT-PLAN.md) — v2.1 PDF 精读流畅闭环与视觉质感增强实施计划
 - [`docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md`](./docs/09-V2.2-PARITY-AND-STREAMING-SPEC.md) — v2.2 EPUB/PDF 体验齐平、大 PDF 分片流式读取与窗口状态规格说明
 - [`docs/10-V2.3-AI-CONTEXT-TRANSLATION-SPEC.md`](./docs/10-V2.3-AI-CONTEXT-TRANSLATION-SPEC.md) — v2.3 AI 语境翻译与「AI 问书」（DeepSeek Flash）规格说明
+- [`docs/11-V2.4-PERFORMANCE-OPTIMIZATION-PLAN.md`](./docs/11-V2.4-PERFORMANCE-OPTIMIZATION-PLAN.md) — v2.4 全链路性能优化架构计划与瓶颈治理规格
 
 ## 开源许可与致谢
 

@@ -58,6 +58,38 @@ function makeRequestId(): string {
 }
 
 let streamUnlistenPromise: Promise<UnlistenFn> | null = null;
+let pendingDeltaReqId: string | null = null;
+let pendingDeltaChunk = '';
+let pendingDeltaRaf: number | null = null;
+
+function clearPendingDeltaBuffer(): void {
+  if (pendingDeltaRaf !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(pendingDeltaRaf);
+  }
+  pendingDeltaRaf = null;
+  pendingDeltaReqId = null;
+  pendingDeltaChunk = '';
+}
+
+function flushPendingDeltaBuffer(): void {
+  const reqId = pendingDeltaReqId;
+  const chunk = pendingDeltaChunk;
+  pendingDeltaRaf = null;
+  pendingDeltaReqId = null;
+  pendingDeltaChunk = '';
+  if (!reqId || !chunk) return;
+  useAiStore.setState((cur) => {
+    if (cur.activeRequestId !== reqId) return cur;
+    const turns = [...cur.turns];
+    const last = turns[turns.length - 1];
+    if (!last || last.role !== 'assistant') return cur;
+    turns[turns.length - 1] = {
+      ...last,
+      content: last.content + chunk,
+    };
+    return { turns };
+  });
+}
 
 function ensureAiStreamListener(): Promise<UnlistenFn | null> {
   if (!isTauriEnv()) return Promise.resolve(null);
@@ -361,6 +393,7 @@ export const useAiStore = create<AiState>((set, get) => ({
   },
 
   stopStream: async () => {
+    flushPendingDeltaBuffer();
     const reqId = get().activeRequestId;
     set({ streaming: false, activeRequestId: null });
     if (reqId && isTauriEnv()) {
@@ -369,6 +402,7 @@ export const useAiStore = create<AiState>((set, get) => ({
   },
 
   closePanel: () => {
+    clearPendingDeltaBuffer();
     const reqId = get().activeRequestId;
     if (reqId && isTauriEnv()) {
       void ipc.aiCancelStream(reqId).catch(() => {});
@@ -393,21 +427,33 @@ export const useAiStore = create<AiState>((set, get) => ({
     }
 
     if (payload.kind === 'delta' && payload.delta) {
-      set((cur) => {
-        const turns = [...cur.turns];
-        const last = turns[turns.length - 1];
-        if (last && last.role === 'assistant') {
-          turns[turns.length - 1] = {
-            ...last,
-            content: last.content + payload.delta,
-          };
+      if (typeof requestAnimationFrame === 'function') {
+        if (pendingDeltaReqId && pendingDeltaReqId !== payload.requestId) {
+          clearPendingDeltaBuffer();
         }
-        return { turns };
-      });
+        pendingDeltaReqId = payload.requestId;
+        pendingDeltaChunk += payload.delta;
+        if (pendingDeltaRaf === null) {
+          pendingDeltaRaf = requestAnimationFrame(flushPendingDeltaBuffer);
+        }
+      } else {
+        set((cur) => {
+          const turns = [...cur.turns];
+          const last = turns[turns.length - 1];
+          if (last && last.role === 'assistant') {
+            turns[turns.length - 1] = {
+              ...last,
+              content: last.content + payload.delta,
+            };
+          }
+          return { turns };
+        });
+      }
       return;
     }
 
     if (payload.kind === 'done') {
+      flushPendingDeltaBuffer();
       const finalContent = payload.fullText ?? '';
       set((cur) => {
         const turns = [...cur.turns];
@@ -438,6 +484,7 @@ export const useAiStore = create<AiState>((set, get) => ({
     }
 
     if (payload.kind === 'error') {
+      flushPendingDeltaBuffer();
       set({
         streaming: false,
         activeRequestId: null,

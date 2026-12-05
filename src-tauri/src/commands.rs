@@ -1,4 +1,6 @@
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -10,20 +12,23 @@ const MAX_RANGE_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COVER_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 use crate::ai::{
-    check_ai_balance_and_connection, run_ai_stream, AiBalanceResult, AiStreamRegistry,
-    AiStreamRequest,
+    build_shared_http_client, check_ai_balance_and_connection, run_ai_stream, AiBalanceResult,
+    AiStreamRegistry, AiStreamRequest,
 };
 use crate::db::{
     now_millis, AiConfig, AiConfigPatch, AiUsageStats, BookRecord, Database, ReaderSettings,
     ScanSummary, SettingsPatch, WatchedFolder,
 };
 use crate::error::{AppError, AppResult};
+use crate::file_cache::{read_file_range_at, BookFileHandleCache};
 use crate::scanner;
 
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
     pub covers_dir: PathBuf,
     pub library_dir: PathBuf,
+    pub file_cache: Arc<BookFileHandleCache>,
+    pub http_client: reqwest::Client,
     pub ai_streams: Arc<AiStreamRegistry>,
 }
 
@@ -33,6 +38,8 @@ impl AppState {
             db: Arc::new(Mutex::new(db)),
             covers_dir,
             library_dir,
+            file_cache: Arc::new(BookFileHandleCache::default()),
+            http_client: build_shared_http_client(),
             ai_streams: Arc::new(AiStreamRegistry::default()),
         }
     }
@@ -121,6 +128,7 @@ pub fn get_book_file_size_core(db: &Mutex<Database>, book_id: &str) -> AppResult
 }
 
 /// Zero-copy random-access byte range read from an indexed local book file.
+#[cfg(test)]
 pub fn read_book_range_core(
     db: &Mutex<Database>,
     book_id: &str,
@@ -176,6 +184,59 @@ pub fn read_book_range_core(
     }
     buf.truncate(total_read);
     Ok(buf)
+}
+
+/// Fast-path cached positional range read: zero SQLite lock and zero `File::open` on cache hit,
+/// using stateless OS positional reads (`seek_read` / `read_at`) for lock-free concurrent chunks.
+pub fn read_book_range_cached(
+    db: &Mutex<Database>,
+    file_cache: &BookFileHandleCache,
+    book_id: &str,
+    offset: u64,
+    length: u64,
+) -> AppResult<Vec<u8>> {
+    let clamped_len = length.min(MAX_RANGE_READ_BYTES);
+    if clamped_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let handle = match file_cache.get(book_id) {
+        Some(cached) => cached,
+        None => {
+            let file_path = {
+                let guard = lock_db(db)?;
+                let stored = guard
+                    .get_book(book_id)?
+                    .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))?;
+                stored.record.file_path
+            };
+            let path = Path::new(&file_path);
+            if !path.is_file() {
+                let guard = lock_db(db)?;
+                let _ = guard.set_book_status(book_id, "missing");
+                return Err(AppError::FileNotFound(file_path));
+            }
+            file_cache.open_and_cache(book_id, &file_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    if let Ok(guard) = lock_db(db) {
+                        let _ = guard.set_book_status(book_id, "missing");
+                    }
+                    AppError::FileNotFound(file_path.clone())
+                } else {
+                    AppError::IoError(format!("Failed to open {file_path}: {e}"))
+                }
+            })?
+        }
+    };
+
+    if offset >= handle.file_len {
+        return Ok(Vec::new());
+    }
+    let to_read = clamped_len.min(handle.file_len - offset) as usize;
+    read_file_range_at(&handle.file, offset, to_read).map_err(|e| {
+        file_cache.invalidate(book_id);
+        AppError::IoError(format!("Failed reading range from {}: {e}", handle.file_path))
+    })
 }
 
 /// Persists a rendered thumbnail cover (e.g. PDF page 1) into `$APPCACHE/covers/` and updates
@@ -251,8 +312,7 @@ pub async fn add_watched_folder(
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = lock_db(&db)?;
-        scanner::add_watched_folder_and_scan(&guard, &path, &covers_dir, &library_dir)
+        scanner::add_watched_folder_and_scan_concurrent(&db, &path, &covers_dir, &library_dir)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -276,8 +336,7 @@ pub async fn scan_library(state: State<'_, AppState>) -> AppResult<ScanSummary> 
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = lock_db(&db)?;
-        scanner::scan_library(&guard, &covers_dir, &library_dir)
+        scanner::scan_library_concurrent(&db, &covers_dir, &library_dir)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -292,8 +351,7 @@ pub async fn add_book_files(
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = lock_db(&db)?;
-        scanner::add_book_files(&guard, &paths, &covers_dir, &library_dir)
+        scanner::add_book_files_concurrent(&db, &paths, &covers_dir, &library_dir)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -301,6 +359,8 @@ pub async fn add_book_files(
 
 #[tauri::command]
 pub fn remove_book(state: State<'_, AppState>, book_id: String) -> AppResult<()> {
+    // Release any cached OS file handle BEFORE deleting the managed library file on Windows
+    state.file_cache.invalidate(&book_id);
     let guard = lock_db(&state.db)?;
     scanner::remove_book_and_cover(&guard, &book_id, &state.covers_dir, &state.library_dir)
 }
@@ -311,6 +371,7 @@ pub async fn relocate_book(
     book_id: String,
     new_path: String,
 ) -> AppResult<BookRecord> {
+    state.file_cache.invalidate(&book_id);
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
@@ -339,9 +400,19 @@ pub async fn read_book_bytes(state: State<'_, AppState>, book_id: String) -> App
 #[tauri::command]
 pub async fn get_book_file_size(state: State<'_, AppState>, book_id: String) -> AppResult<u64> {
     let db = Arc::clone(&state.db);
-    tauri::async_runtime::spawn_blocking(move || get_book_file_size_core(&db, &book_id))
-        .await
-        .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+    let file_cache = Arc::clone(&state.file_cache);
+    tauri::async_runtime::spawn_blocking(move || {
+        let size = get_book_file_size_core(&db, &book_id)?;
+        // Pre-warm file handle cache so the very first PDF range read skips DB lookup + File::open
+        if let Ok(guard) = lock_db(&db) {
+            if let Ok(Some(stored)) = guard.get_book(&book_id) {
+                let _ = file_cache.open_and_cache(&book_id, &stored.record.file_path);
+            }
+        }
+        Ok(size)
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -352,8 +423,9 @@ pub async fn read_book_range(
     length: u64,
 ) -> AppResult<Response> {
     let db = Arc::clone(&state.db);
+    let file_cache = Arc::clone(&state.file_cache);
     let bytes = tauri::async_runtime::spawn_blocking(move || {
-        read_book_range_core(&db, &book_id, offset, length)
+        read_book_range_cached(&db, &file_cache, &book_id, offset, length)
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))??;
@@ -454,7 +526,7 @@ pub async fn ai_check_balance(state: State<'_, AppState>) -> AppResult<AiBalance
         let guard = lock_db(&state.db)?;
         guard.get_ai_config()?
     };
-    check_ai_balance_and_connection(&config).await
+    check_ai_balance_and_connection(&state.http_client, &config).await
 }
 
 #[tauri::command]
@@ -465,8 +537,9 @@ pub async fn ai_stream_chat(
 ) -> AppResult<()> {
     let db = Arc::clone(&state.db);
     let registry = Arc::clone(&state.ai_streams);
+    let client = state.http_client.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = run_ai_stream(app, db, registry, request).await {
+        if let Err(err) = run_ai_stream(app, db, registry, client, request).await {
             eprintln!("[epub-reader] AI stream task failed: {err}");
         }
     });

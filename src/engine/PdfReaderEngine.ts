@@ -43,6 +43,7 @@ import {
   PDF_RANGE_CHUNK_SIZE,
   type PdfRangeReader,
 } from './pdfRangeTransport';
+import { PdfRenderScheduler } from './pdfRenderScheduler';
 import { extractContextWindow } from './aiPrompts';
 import './pdfReader.css';
 
@@ -198,6 +199,11 @@ export class PdfReaderEngine {
 
   private slots: PageSlot[] = [];
   private visiblePages = new Set<number>();
+  private renderedPages = new Set<number>();
+  private readonly renderScheduler = new PdfRenderScheduler(2);
+  private fastScrollTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastScrollTs = 0;
+  private isFastScrolling = false;
   private activeTextLayers = new Map<HTMLDivElement, HTMLDivElement>();
   private selectionAc: AbortController | null = null;
   private isPointerSelecting = false;
@@ -249,6 +255,7 @@ export class PdfReaderEngine {
       options.onSaveProgress ?? (async () => {}),
       options.progressDebounceMs ?? 500,
     );
+    this.renderScheduler.setRunner((pageNum, force) => this.renderPageSlot(pageNum, force));
 
     window.addEventListener('beforeunload', this.handleBeforeUnload);
     window.addEventListener('pagehide', this.handleBeforeUnload);
@@ -432,15 +439,22 @@ export class PdfReaderEngine {
     this.observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          const num = Number((entry.target as HTMLElement).dataset.pageNumber);
+          const el = entry.target as HTMLElement;
+          const num = Number(el.dataset.pageNumber);
           if (!num) continue;
           if (entry.isIntersecting) {
             this.visiblePages.add(num);
-            void this.renderPageSlot(num);
+            el.dataset.visible = 'true';
+            if (!this.isFastScrolling) {
+              this.renderScheduler.enqueue(num);
+            }
           } else {
             this.visiblePages.delete(num);
+            delete el.dataset.visible;
           }
         }
+        this.renderScheduler.setCurrentPage(this.currentPage);
+        this.renderScheduler.pruneNotIn(this.visiblePages);
         this.evictDistantPages();
       },
       {
@@ -496,10 +510,11 @@ export class PdfReaderEngine {
       this.scrollToPageImmediate(1, 0);
     }
 
-    // Kick off immediate render of initial page & neighbor
-    void this.renderPageSlot(this.currentPage);
+    // Kick off immediate render of initial page & neighbor via priority scheduler
+    this.renderScheduler.setCurrentPage(this.currentPage);
+    this.renderScheduler.enqueue(this.currentPage);
     if (this.currentPage + 1 <= pdfDoc.numPages) {
-      void this.renderPageSlot(this.currentPage + 1);
+      this.renderScheduler.enqueue(this.currentPage + 1);
     }
 
     this.emitCurrentLocation(false);
@@ -700,7 +715,7 @@ export class PdfReaderEngine {
 
     if (slot.renderedWidth === 0 || slot.textDivs.length === 0) {
       this.scrollToPageImmediate(match.pageNumber, 0);
-      await this.renderPageSlot(match.pageNumber);
+      await this.renderPageSlot(match.pageNumber, false, true);
       if (this.destroyed) return;
     }
 
@@ -1096,7 +1111,8 @@ export class PdfReaderEngine {
       if (this.currentPage > 1) toRender.add(this.currentPage - 1);
       if (this.pdfDoc && this.currentPage < this.pdfDoc.numPages) toRender.add(this.currentPage + 1);
       for (const pageNum of toRender) {
-        void this.renderPageSlot(pageNum, true);
+        this.renderScheduler.setCurrentPage(this.currentPage);
+        this.renderScheduler.enqueue(pageNum, true);
       }
     }, 140);
   }
@@ -1120,6 +1136,12 @@ export class PdfReaderEngine {
       clearTimeout(this.rerenderTimer);
       this.rerenderTimer = null;
     }
+    if (this.fastScrollTimer !== null) {
+      clearTimeout(this.fastScrollTimer);
+      this.fastScrollTimer = null;
+    }
+    this.isFastScrolling = false;
+    this.renderScheduler.clear();
 
     if (this.scrollEl) {
       this.scrollEl.removeEventListener('scroll', this.handleScroll);
@@ -1154,6 +1176,7 @@ export class PdfReaderEngine {
     }
     this.slots = [];
     this.visiblePages.clear();
+    this.renderedPages.clear();
     this.activeTextLayers.clear();
     this.outlineDestMap.clear();
     this.outlinePageIndex = [];
@@ -1209,6 +1232,7 @@ export class PdfReaderEngine {
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.renderScheduler.destroy();
     window.removeEventListener('beforeunload', this.handleBeforeUnload);
     window.removeEventListener('pagehide', this.handleBeforeUnload);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -1264,11 +1288,34 @@ export class PdfReaderEngine {
       this.scrollRaf = null;
       if (!this.scrollEl || !this.pdfDoc) return;
 
+      const now = performance.now();
       const currentTop = this.scrollEl.scrollTop;
+      const scrollDelta = Math.abs(currentTop - this.lastScrollTop);
       const scrolledDown = currentTop > this.lastScrollTop + 18;
       this.lastScrollTop = currentTop;
 
+      // Detect rapid scrollbar scrubbing and defer intermediate renders for 75ms until settling
+      const dt = now - this.lastScrollTs;
+      this.lastScrollTs = now;
+      if (dt < 120 && scrollDelta > 160) {
+        this.isFastScrolling = true;
+        if (this.fastScrollTimer !== null) {
+          clearTimeout(this.fastScrollTimer);
+        }
+        this.fastScrollTimer = setTimeout(() => {
+          this.fastScrollTimer = null;
+          this.isFastScrolling = false;
+          if (this.destroyed || !this.pdfDoc) return;
+          this.renderScheduler.setCurrentPage(this.currentPage);
+          this.renderScheduler.pruneNotIn(this.visiblePages);
+          for (const pageNum of this.visiblePages) {
+            this.renderScheduler.enqueue(pageNum);
+          }
+        }, 75);
+      }
+
       this.updateCurrentPageFromScroll();
+      this.renderScheduler.setCurrentPage(this.currentPage);
       const nearSectionEnd = this.computeNearBottom();
       this.options.onScrollStateChange?.({ scrolledDown, nearSectionEnd });
       this.emitCurrentLocation(true);
@@ -1373,7 +1420,11 @@ export class PdfReaderEngine {
     }
   }
 
-  private async renderPageSlot(pageNumber: number, force = false): Promise<void> {
+  private async renderPageSlot(
+    pageNumber: number,
+    force = false,
+    awaitInteractiveLayers = false,
+  ): Promise<void> {
     if (this.destroyed || !this.pdfDoc || !this.pdfjs) return;
     const slot = this.slots[pageNumber - 1];
     if (!slot) return;
@@ -1493,71 +1544,85 @@ export class PdfReaderEngine {
       slot.renderedDpr = dpr;
       slot.renderedCropKey = cropKey;
       slot.renderTask = null;
+      this.renderedPages.add(pageNumber);
 
-      // Render selectable CJK/Latin text layer using pdfjs v6 streaming API
-      slot.textLayerEl.replaceChildren();
-      slot.textLayerEl.classList.remove('selecting');
-      slot.textLayerEl.removeAttribute('data-main-rotation');
-      try {
-        const textLayer = new this.pdfjs.TextLayer({
-          textContentSource: page.streamTextContent({
-            includeMarkedContent: true,
-            disableNormalization: true,
-          }),
-          container: slot.textLayerEl,
+      // Two-stage decoupling: Canvas is already crisp & visible; hydrate TextLayer + LinkLayer
+      // asynchronously so the render scheduler immediately frees a slot for adjacent visible pages.
+      const hydrateLayers = async () => {
+        if (this.destroyed || !this.pdfjs || slot.renderToken !== token) return;
+        if (!awaitInteractiveLayers && !this.visiblePages.has(pageNumber) && pageNumber !== this.currentPage) {
+          return;
+        }
+        slot.textLayerEl.replaceChildren();
+        slot.textLayerEl.classList.remove('selecting');
+        slot.textLayerEl.removeAttribute('data-main-rotation');
+        try {
+          const textLayer = new this.pdfjs.TextLayer({
+            textContentSource: page.streamTextContent({
+              includeMarkedContent: true,
+              disableNormalization: true,
+            }),
+            container: slot.textLayerEl,
+            viewport,
+          });
+          slot.textLayer = textLayer;
+          await textLayer.render();
+          if (this.destroyed || slot.renderToken !== token) {
+            textLayer.cancel();
+            return;
+          }
+          const endOfContent = document.createElement('div');
+          endOfContent.className = 'endOfContent';
+          slot.textLayerEl.append(endOfContent);
+          this.activeTextLayers.set(slot.textLayerEl, endOfContent);
+          slot.textDivs = textLayer.textDivs;
+          this.renderSearchHighlightsForSlot(slot);
+        } catch (textErr) {
+          if (
+            textErr instanceof Error &&
+            (textErr.name === 'AbortException' || textErr.message.includes('cancelled'))
+          ) {
+            return;
+          }
+        }
+
+        void renderPdfLinkAnnotations(
+          page,
           viewport,
-        });
-        slot.textLayer = textLayer;
-        await textLayer.render();
-        if (this.destroyed || slot.renderToken !== token) {
-          textLayer.cancel();
-          return;
-        }
-        const endOfContent = document.createElement('div');
-        endOfContent.className = 'endOfContent';
-        slot.textLayerEl.append(endOfContent);
-        this.activeTextLayers.set(slot.textLayerEl, endOfContent);
-        slot.textDivs = textLayer.textDivs;
-        this.renderSearchHighlightsForSlot(slot);
-      } catch (textErr) {
-        if (
-          textErr instanceof Error &&
-          (textErr.name === 'AbortException' || textErr.message.includes('cancelled'))
-        ) {
-          return;
-        }
-        // Non-fatal: canvas remains crisp even if a page has no extractable text layer
-      }
-
-      // Render lightweight selection-safe internal/external PDF link hotspots
-      void renderPdfLinkAnnotations(
-        page,
-        viewport,
-        slot.linkLayerEl,
-        {
-          onInternalDest: (dest) => {
-            if (!this.pdfDoc) return;
-            void this.resolveDestToTarget(this.pdfDoc, dest).then((resolved) => {
-              if (resolved && !this.destroyed) {
-                void this.jumpToPage(resolved.pageNumber, resolved.yRatio, true, true);
+          slot.linkLayerEl,
+          {
+            onInternalDest: (dest) => {
+              if (!this.pdfDoc) return;
+              void this.resolveDestToTarget(this.pdfDoc, dest).then((resolved) => {
+                if (resolved && !this.destroyed) {
+                  void this.jumpToPage(resolved.pageNumber, resolved.yRatio, true, true);
+                }
+              });
+            },
+            onExternalUrl: (url) => {
+              try {
+                window.open(url, '_blank', 'noopener,noreferrer');
+              } catch {
+                // Ignore blocked popups
               }
-            });
+            },
+            onHoverUrl: (url) => {
+              if (!this.destroyed) {
+                this.options.onLinkHoverUrl?.(url);
+              }
+            },
           },
-          onExternalUrl: (url) => {
-            try {
-              window.open(url, '_blank', 'noopener,noreferrer');
-            } catch {
-              // Ignore blocked popups
-            }
-          },
-          onHoverUrl: (url) => {
-            if (!this.destroyed) {
-              this.options.onLinkHoverUrl?.(url);
-            }
-          },
-        },
-        () => this.destroyed || slot.renderToken !== token,
-      ).catch(() => {});
+          () => this.destroyed || slot.renderToken !== token,
+        ).catch(() => {});
+      };
+
+      if (awaitInteractiveLayers) {
+        await hydrateLayers();
+      } else {
+        setTimeout(() => {
+          void hydrateLayers();
+        }, 0);
+      }
     } catch (err) {
       if (
         err instanceof Error &&
@@ -1572,12 +1637,18 @@ export class PdfReaderEngine {
   }
 
   private evictDistantPages(): void {
+    if (this.renderedPages.size === 0) return;
     const selection = document.getSelection();
-    for (const slot of this.slots) {
+    for (const pageNumber of Array.from(this.renderedPages)) {
+      const slot = this.slots[pageNumber - 1];
+      if (!slot) {
+        this.renderedPages.delete(pageNumber);
+        continue;
+      }
       if (
         slot.renderedWidth > 0 &&
-        !this.visiblePages.has(slot.pageNumber) &&
-        Math.abs(slot.pageNumber - this.currentPage) > EVICT_DISTANCE_PAGES
+        !this.visiblePages.has(pageNumber) &&
+        Math.abs(pageNumber - this.currentPage) > EVICT_DISTANCE_PAGES
       ) {
         // Never evict a page while the user holds an active text selection on it
         if (isSelectionInsideContainer(selection, slot.textLayerEl)) {
@@ -1606,6 +1677,7 @@ export class PdfReaderEngine {
         slot.renderedWidth = 0;
         slot.renderedDpr = 0;
         slot.renderedCropKey = '';
+        this.renderedPages.delete(pageNumber);
       }
     }
   }

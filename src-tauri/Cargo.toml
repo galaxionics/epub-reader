@@ -1,6 +1,6 @@
 [package]
 name = "epub-reader"
-version = "2.3.1"
+version = "2.4.0"
 description = "High-fidelity local EPUB & PDF desktop reader with AI context translation"
 authors = ["Local User"]
 edition = "2021"

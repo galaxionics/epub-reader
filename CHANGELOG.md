@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [v2.4.0] - 2026-12-05
+
+### Performance
+- **Rust 后端 I/O 句柄缓存与 HTTP/2 连接池复用**：
+  - 新增 `src-tauri/src/file_cache.rs`（`BookFileHandleCache`，8 槽位 LRU + Windows `seek_read` / Unix `read_at` 无锁位置读）：大 PDF 分片读取在缓存命中时实现 **0 次 DB 锁、0 次 SQL 查询、0 次重复 `File::open`**；并在 `get_book_file_size` 预热句柄，在移除/重定位书籍前精准释放句柄防占用。
+  - 在 `AppState` 中复用全局 `reqwest::Client`（HTTP/2 + Keep-Alive + TLS session 复用），显著降低连续划词翻译与多轮追问的 TTFT 首字延迟。
+- **SQLite 引擎调优与扫盘并发无锁化**：
+  - `src-tauri/src/db.rs` 补齐 `synchronous=NORMAL`、`busy_timeout=5000`、`cache_size=-16000`（16 MiB）、`temp_store=MEMORY`、`mmap_size=64MiB` 及 `idx_books_source_path` 索引。
+  - `src-tauri/src/scanner.rs` 新增锁解耦有界并发管线（`<= 4` 工作线程）：将 `WalkDir`、ZIP/PDF 元数据提取、受管目录拷贝与旧书迁移全部移出 `Mutex<Database>` 锁外并行执行，导书与扫盘期间 UI 读写零阻塞。
+- **PDF 60fps 优先级渲染调度与合成层治理**：
+  - 新增 `src/engine/pdfRenderScheduler.ts`（并发上限 `≤ 2`、按距当前页距离动态排序、离屏自动剪枝、快速拖滚 75ms 防抖）；将 Canvas 绘制与 TextLayer / LinkLayer 解耦为两阶段渲染；维护 `renderedPages` 集合将内存回收降至 `O(RenderedPages)`。
+  - `src/engine/pdfReader.css` 为 `.pdf-page-slot` 启用 `contain: layout style paint`，并将微光骨架动画严格收敛至仅在屏未渲染页（`[data-visible='true']`），消除数百个离屏页的无效合成器动画开销。
+- **EPUB 深色模式零 Layout Thrashing 与 React 19 滚动隔离**：
+  - `src/engine/darkModeAdapter.ts` 重构为严格 Read-Batch → Write-Batch 批处理并增加颜色解析与对比度修复缓存，彻底消除长章节切章的数千次强制同步样式重算。
+  - `src/stores/useReaderStore.ts` 为 `setLocation` 增加 UI 语义去重；`ReaderPage` 顶部 2px 进度发丝改由 GPU ref 直接更新（滚动 0 次 React 重渲染），`TopBar` 与 `PdfSearchBar` 包裹 `React.memo`。
+- **AI 流式 rAF 帧合批与书架流畅响应**：
+  - `src/stores/useAiStore.ts` 对高频 SSE `delta` 启用 `requestAnimationFrame` 帧合批；`AiTranslatePopover` 拆分 `React.memo` 轮次组件冻结历史 Markdown 渲染并支持用户上滚查看时不强拉回底部。
+  - `BookshelfPage` 引入 React 19 `useDeferredValue` 实时搜索分流与 `IntersectionObserver` 吸顶哨兵替代高频 `onScroll`。
+
+### Verification
+- 前端单元测试（`pnpm test`）：76 passed（8 test files，含 `v2.4-perf.test.ts` 调度器并发与优先级、语义去重与零 Layout Thrashing 验证）
+- Rust 后端单元测试（`cargo test`）：26 passed（含无锁并发 `seek_read` 句柄缓存、LRU 释放与多线程并发导书测试），0 警告
+- TypeScript 类型检查（`pnpm exec tsc --noEmit`）、Vite 生产构建（`pnpm build`）与 Windows `v2.4.0` 正式包构建（`pnpm tauri build`）全部零错误零警告通过
+
+---
+
 ## [v2.3.1] - 2026-12-04
 
 ### Changed
@@ -177,6 +203,7 @@ All notable changes to this project are documented in this file.
 - 初始版本：基于 Tauri v2 + React 19 + TypeScript + Rust + `foliate-js` 构建的本地高保真 EPUB 阅读器。
 - 实现零复制无损导入与本地 SQLite 书库索引、技术书 `<pre>` / `<table>` 防溢出保护、等比字号缩放（`75%–200%`）、4 套预设主题与 WCAG 2.1 温和深色适配、沉浸式极简 UI 以及 EPUB CFI 断点续读。
 
+[v2.4.0]: https://github.com/galaxionics/epub-reader/compare/v2.3.1...v2.4.0
 [v2.3.1]: https://github.com/galaxionics/epub-reader/compare/v2.3.0...v2.3.1
 [v2.3.0]: https://github.com/galaxionics/epub-reader/compare/v2.2.0...v2.3.0
 [v2.2.0]: https://github.com/galaxionics/epub-reader/compare/v2.1.0...v2.2.0

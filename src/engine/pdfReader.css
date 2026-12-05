@@ -65,11 +65,12 @@
     0 0 0 1px rgba(15, 23, 42, 0.06);
   overflow: hidden;
   flex-shrink: 0;
+  contain: layout style paint;
   transition: background-color 220ms var(--ease-out), box-shadow 220ms var(--ease-out);
 }
 
-/* Subtle paper shimmer skeleton while a page renders its first frame */
-.pdf-page-slot:not([data-rendered='true'])::before {
+/* Subtle paper shimmer skeleton ONLY on currently-visible unrendered pages (zero off-screen compositor load) */
+.pdf-page-slot[data-visible='true']:not([data-rendered='true'])::before {
   content: '';
   position: absolute;
   inset: 0;

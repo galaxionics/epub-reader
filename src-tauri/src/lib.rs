@@ -3,6 +3,7 @@ mod commands;
 mod db;
 mod epub_meta;
 mod error;
+mod file_cache;
 mod pdf_meta;
 mod scanner;
 mod window_state;
@@ -53,10 +54,8 @@ pub fn run() {
 
             // Quietly copy any previously-indexed legacy books into managed library storage in background
             tauri::async_runtime::spawn_blocking(move || {
-                if let Ok(guard) = migrate_db.lock() {
-                    if let Err(err) = scanner::migrate_unmanaged_books(&guard, &library_dir) {
-                        eprintln!("[epub-reader] Background library migration warning: {err}");
-                    }
+                if let Err(err) = scanner::migrate_unmanaged_books_concurrent(&migrate_db, &library_dir) {
+                    eprintln!("[epub-reader] Background library migration warning: {err}");
                 }
             });
 

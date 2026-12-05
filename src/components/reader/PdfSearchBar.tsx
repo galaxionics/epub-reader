@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import { ChevronDown, ChevronUp, ListFilter, Search, X } from 'lucide-react';
 import { SPRING_SNAPPY, TWEEN_EXIT } from '../../styles/motion';
@@ -28,7 +28,7 @@ interface PdfSearchBarProps {
   onClose: () => void;
 }
 
-export function PdfSearchBar({
+export const PdfSearchBar = memo(function PdfSearchBar({
   open,
   query,
   searching,
@@ -198,4 +198,4 @@ export function PdfSearchBar({
       )}
     </AnimatePresence>
   );
-}
+});

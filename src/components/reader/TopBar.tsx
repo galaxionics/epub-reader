@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import {
   ArrowLeft,
@@ -43,7 +44,7 @@ interface TopBarProps {
   onMouseLeave: () => void;
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   visible,
   bookTitle,
   chapterTitle,
@@ -224,4 +225,4 @@ export function TopBar({
       )}
     </AnimatePresence>
   );
-}
+});

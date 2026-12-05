@@ -195,6 +195,11 @@ impl Database {
         self.conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA cache_size = -16000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 67108864;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS watched_folders (
@@ -288,6 +293,10 @@ impl Database {
             self.conn
                 .execute("ALTER TABLE books ADD COLUMN source_path TEXT", [])?;
         }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_books_source_path ON books (source_path)",
+            [],
+        )?;
 
         let settings_cols = self.table_columns("settings")?;
         let settings_migrations: &[(&str, &str)] = &[

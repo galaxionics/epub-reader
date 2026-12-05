@@ -339,12 +339,26 @@ fn emit_stream_event(app: &AppHandle, payload: AiStreamEventPayload) {
     let _ = app.emit(AI_STREAM_EVENT_NAME, payload);
 }
 
+/// Builds a shared HTTP/2 + Keep-Alive `reqwest::Client` reused across all AI calls
+/// to avoid repeating DNS + TCP + TLS 1.3 handshakes on every translation or follow-up.
+pub fn build_shared_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Runs a streaming AI chat completion via Rust `reqwest` + SSE, emitting incremental chunks
 /// over Tauri events and persisting cache & usage statistics cleanly in SQLite.
 pub async fn run_ai_stream(
     app: AppHandle,
     db: Arc<Mutex<Database>>,
     registry: Arc<AiStreamRegistry>,
+    client: reqwest::Client,
     req: AiStreamRequest,
 ) -> AppResult<()> {
     let request_id = req.request_id.clone();
@@ -408,12 +422,6 @@ pub async fn run_ai_stream(
     let url = build_chat_completions_url(&config.base_url);
     let payload = build_chat_payload(&config, &req);
     let is_peak = is_china_peak_hour_now();
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| AppError::IoError(format!("Failed to initialize HTTP client: {e}")))?;
 
     let mut builder = client
         .post(&url)
@@ -611,13 +619,10 @@ pub async fn run_ai_stream(
 
 /// Checks API key validity & retrieves live account balance from DeepSeek `/user/balance`
 /// (zero token cost!), falling back to `/models` for third-party OpenAI-compatible endpoints.
-pub async fn check_ai_balance_and_connection(config: &AiConfig) -> AppResult<AiBalanceResult> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| AppError::IoError(format!("Failed to build HTTP client: {e}")))?;
-
+pub async fn check_ai_balance_and_connection(
+    client: &reqwest::Client,
+    config: &AiConfig,
+) -> AppResult<AiBalanceResult> {
     let is_deepseek = is_deepseek_target(&config.base_url, &config.model);
 
     if is_deepseek {

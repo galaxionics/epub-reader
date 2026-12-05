@@ -122,6 +122,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const progressHairlineFillRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ReaderEngine | PdfReaderEngine | null>(null);
   const hideBarTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -620,6 +621,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       },
       onRelocate: (loc, sectionNav) => {
         if (!cancelled) {
+          // Update 2px GPU progress hairline directly via DOM ref (60fps, zero React re-renders)
+          if (progressHairlineFillRef.current) {
+            const clamped = Math.max(0, Math.min(1, loc.fraction));
+            progressHairlineFillRef.current.style.transform = `scaleX(${clamped.toFixed(4)})`;
+          }
           useReaderStore.getState().setLocation(loc, sectionNav);
         }
       },
@@ -960,6 +966,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         aria-hidden="true"
       >
         <div
+          ref={progressHairlineFillRef}
           className={styles.progressHairlineFill}
           style={{ transform: `scaleX(${progressFraction.toFixed(4)})` }}
         />
