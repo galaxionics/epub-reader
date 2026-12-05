@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest an improvement or new capability for EPUB Reader
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the reading workflow or pain point this feature would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How would you expect this feature to behave in the UI or keyboard flow?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or References
+      description: Optional examples from other readers or workarounds you have tried.

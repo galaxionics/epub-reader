@@ -35,3 +35,7 @@ Thumbs.db
 *.db-wal
 *.db-shm
 SHA256SUMS.txt
+
+# Internal development notes & AI context (kept local only)
+AGENTS.md
+.internal/

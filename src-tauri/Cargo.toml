@@ -1,8 +1,10 @@
 [package]
 name = "epub-reader"
 version = "2.4.0"
-description = "High-fidelity local EPUB & PDF desktop reader with AI context translation"
-authors = ["Local User"]
+description = "A fast, high-fidelity local EPUB & PDF desktop reader for Windows with AI context translation"
+authors = ["galaxionics"]
+license = "MIT"
+repository = "https://github.com/galaxionics/epub-reader"
 edition = "2021"
 
 [lib]
