@@ -336,13 +336,22 @@ export function AppearancePopover({
             <div className={styles.sectionHeader}>
               <span>{isEpub ? 'EPUB Width' : 'PDF Width'}</span>
               <span className={styles.valueText}>
-                {activeWidthMode === 'fit-width' ? 'Fit Screen' : `${settings.maxWidthPx}px`}
+                {activeWidthMode === 'auto'
+                  ? 'Auto (900px)'
+                  : activeWidthMode === 'fit-width'
+                    ? 'Fit Screen'
+                    : `${settings.maxWidthPx}px`}
               </span>
             </div>
 
             <div className={styles.segmentedTrack} role="group" aria-label="Reading width mode">
-              {(['fixed', 'fit-width'] as const).map((mode) => {
+              {(isPdf
+                ? (['auto', 'fit-width', 'fixed'] as const)
+                : (['fixed', 'fit-width'] as const)
+              ).map((mode) => {
                 const active = activeWidthMode === mode;
+                const label =
+                  mode === 'auto' ? 'Auto' : mode === 'fit-width' ? 'Fit Width' : 'Fixed';
                 return (
                   <button
                     key={mode}
@@ -357,9 +366,7 @@ export function AppearancePopover({
                         transition={SPRING_SNAPPY}
                       />
                     )}
-                    <span className={styles.segmentLabel}>
-                      {mode === 'fixed' ? 'Fixed' : 'Fit Width'}
-                    </span>
+                    <span className={styles.segmentLabel}>{label}</span>
                   </button>
                 );
               })}
@@ -372,7 +379,7 @@ export function AppearancePopover({
               min={MIN_MAX_WIDTH_PX}
               max={MAX_MAX_WIDTH_PX}
               step={20}
-              disabled={activeWidthMode === 'fit-width'}
+              disabled={activeWidthMode !== 'fixed'}
               value={settings.maxWidthPx}
               aria-label="Maximum reading width"
               onChange={(e) => onSetMaxWidth(Number(e.target.value))}

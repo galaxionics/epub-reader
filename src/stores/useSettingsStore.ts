@@ -23,7 +23,7 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   maxWidthPx: DEFAULT_MAX_WIDTH_PX,
   widthMode: 'fit-width',
   epubWidthMode: 'fixed',
-  pdfWidthMode: 'fit-width',
+  pdfWidthMode: 'auto',
   lineHeight: DEFAULT_LINE_HEIGHT,
   paragraphSpacingEm: DEFAULT_PARAGRAPH_SPACING_EM,
   pdfTrimMargins: DEFAULT_PDF_TRIM_MARGINS,
@@ -31,10 +31,10 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   updatedAt: 0,
 };
 
-export const MIN_FONT_SCALE = 75;
+export const MIN_FONT_SCALE = 50;
 export const MAX_FONT_SCALE = 200;
 export const MIN_MAX_WIDTH_PX = 560;
-export const MAX_MAX_WIDTH_PX = 960;
+export const MAX_MAX_WIDTH_PX = 1400;
 export const MIN_LINE_HEIGHT = 1.35;
 export const MAX_LINE_HEIGHT = 2.1;
 export const MIN_PARAGRAPH_SPACING_EM = 0.0;
@@ -359,7 +359,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   toggleWidthModeForFormat: (format) => {
     const current =
       format === 'pdf' ? get().settings.pdfWidthMode : get().settings.epubWidthMode;
-    const next: WidthMode = current === 'fit-width' ? 'fixed' : 'fit-width';
+    let next: WidthMode;
+    if (format === 'pdf') {
+      next = current === 'auto' ? 'fit-width' : current === 'fit-width' ? 'fixed' : 'auto';
+    } else {
+      next = current === 'fit-width' ? 'fixed' : 'fit-width';
+    }
     return get().setWidthModeForFormat(format, next);
   },
 

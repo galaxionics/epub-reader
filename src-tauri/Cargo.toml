@@ -1,6 +1,6 @@
 [package]
 name = "epub-reader"
-version = "2.5.0"
+version = "2.5.1"
 description = "A fast, high-fidelity local EPUB & PDF desktop reader for Windows with AI context translation"
 authors = ["galaxionics"]
 license = "MIT"

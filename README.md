@@ -72,7 +72,7 @@ Grab the latest Windows x64 build from [**GitHub Releases**](https://github.com/
 | `/` or `Ctrl + F` | Bookshelf: focus library search |
 | `T` | Toggle Table of Contents / PDF Thumbnails drawer |
 | `S` | Toggle Appearance settings panel |
-| `W` | Toggle reading width (`Fixed` / `Fit Width`) |
+| `W` | Cycle reading width (PDF: `Auto` / `Fit Width` / `Fixed`; EPUB: `Fixed` / `Fit Width`) |
 | `Ctrl + F` | In-book full-text search (`Enter` / `Shift+Enter` to cycle matches) |
 | `Alt + T` / `Alt + A` | Trigger AI context translation / Ask AI on selection |
 | `Ctrl + G` | PDF: jump to physical or printed page number |

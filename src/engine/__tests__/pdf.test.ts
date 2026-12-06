@@ -27,8 +27,48 @@ describe('PdfReaderEngine anchor codec', () => {
   });
 });
 
-describe('computePdfPageWidth (Fit Width + Scheme A zoom)', () => {
-  it('fills full viewport width minus minimal gutter at 100% scale', () => {
+describe('computePdfPageWidth (Auto, Fit Width & Fixed zoom)', () => {
+  it('caps auto mode at comfortable 900px baseline on wide viewports and shrinks on narrow viewports', () => {
+    expect(
+      computePdfPageWidth({
+        widthMode: 'auto',
+        maxWidthPx: 760,
+        fontScale: 100,
+        viewportWidth: 1920,
+      }),
+    ).toBe(900);
+
+    expect(
+      computePdfPageWidth({
+        widthMode: 'auto',
+        maxWidthPx: 760,
+        fontScale: 100,
+        viewportWidth: 1200,
+      }),
+    ).toBe(900);
+
+    // Narrow viewport (800 - 48 = 752 < 900) adapts cleanly to available width
+    expect(
+      computePdfPageWidth({
+        widthMode: 'auto',
+        maxWidthPx: 760,
+        fontScale: 100,
+        viewportWidth: 800,
+      }),
+    ).toBe(752);
+
+    // Supports zooming down to 50%
+    expect(
+      computePdfPageWidth({
+        widthMode: 'auto',
+        maxWidthPx: 760,
+        fontScale: 50,
+        viewportWidth: 1920,
+      }),
+    ).toBe(450);
+  });
+
+  it('fills full viewport width minus minimal gutter at 100% scale in fit-width mode', () => {
     expect(
       computePdfPageWidth({
         widthMode: 'fit-width',
@@ -39,7 +79,7 @@ describe('computePdfPageWidth (Fit Width + Scheme A zoom)', () => {
     ).toBe(1896);
   });
 
-  it('scales proportionally relative to full viewport width under Scheme A', () => {
+  it('scales proportionally relative to full viewport width under fit-width', () => {
     // Base width on 1224px viewport = 1200px
     expect(
       computePdfPageWidth({
@@ -54,10 +94,10 @@ describe('computePdfPageWidth (Fit Width + Scheme A zoom)', () => {
       computePdfPageWidth({
         widthMode: 'fit-width',
         maxWidthPx: 760,
-        fontScale: 80,
+        fontScale: 50,
         viewportWidth: 1224,
       }),
-    ).toBe(960);
+    ).toBe(600);
   });
 
   it('uses maxWidthPx in fixed mode and respects minimum width clamp', () => {
@@ -74,7 +114,7 @@ describe('computePdfPageWidth (Fit Width + Scheme A zoom)', () => {
       computePdfPageWidth({
         widthMode: 'fit-width',
         maxWidthPx: 760,
-        fontScale: 75,
+        fontScale: 50,
         viewportWidth: 360,
       }),
     ).toBe(320);

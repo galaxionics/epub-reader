@@ -1,5 +1,5 @@
 export type ThemePreset = 'default' | 'sepia' | 'soft-gray' | 'dark' | 'custom';
-export type WidthMode = 'fixed' | 'fit-width';
+export type WidthMode = 'auto' | 'fixed' | 'fit-width';
 export type PdfDarkStyle = 'soft' | 'ink';
 
 export interface ReaderSettings {

@@ -2,6 +2,13 @@
 
 All notable user-facing changes to **EPUB Reader** are documented in this file.
 
+## [v2.5.1] - 2026-12-06
+
+### Fixed & Improved
+- **Comfortable Default PDF Auto-Fit (`Auto` Mode)**: Added a new default **`Auto`** PDF width mode that shrinks smoothly on narrow windows while capping the 100% baseline at a comfortable **`900px`** on wide and maximized monitors (preventing PDFs from over-zooming to 1800px+ on startup).
+- **3-Mode PDF Width Selector & Wider Controls**: PDF readers now offer **`Auto` / `Fit Width` / `Fixed`** width modes (cycled via `W` or the Appearance panel), lowered the minimum zoom scale from `75%` to **`50%`**, and expanded `Fixed` max column width up to **`1400px`**.
+- **Seamless Legacy Migration**: Automatically upgrades existing global `pdf_width_mode = 'fit-width'` defaults to `'auto'` via a one-time SQLite `user_version` migration without touching per-book PDF settings you already customized.
+
 ## [v2.5.0] - 2026-12-06
 
 ### Added

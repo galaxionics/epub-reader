@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(settings_json["fontScale"], 100);
         assert_eq!(settings_json["maxWidthPx"], 720);
         assert_eq!(settings_json["epubWidthMode"], "fixed");
-        assert_eq!(settings_json["pdfWidthMode"], "fit-width");
+        assert_eq!(settings_json["pdfWidthMode"], "auto");
         assert_eq!(settings_json["lineHeight"], 1.65);
         assert_eq!(settings_json["paragraphSpacingEm"], 0.45);
 

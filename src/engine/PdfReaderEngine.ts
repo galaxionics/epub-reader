@@ -84,6 +84,8 @@ export interface PdfReaderEngineOptions
 }
 
 const DEFAULT_MAX_WIDTH_PX = 720;
+export const AUTO_PDF_MAX_WIDTH_PX = 900;
+const AUTO_PDF_HORIZONTAL_GUTTER_PX = 48; // 24px left + 24px right padding
 const FIT_WIDTH_HORIZONTAL_GUTTER_PX = 24; // 12px left + 12px right padding
 const MIN_PDF_PAGE_WIDTH_PX = 320;
 const PDF_ANCHOR_PREFIX = 'pdf:';
@@ -98,16 +100,32 @@ export interface PdfWidthCalcInput {
 
 /**
  * Pure page CSS width calculator for PDF rendering.
- * - `fit-width` (Scheme A): 100% fills viewport width cleanly (minus minimal 24px gutter);
- *   `fontScale` (75..200%) proportionally multiplies that full-width baseline.
+ * - `auto` (default): adapts to narrow viewports (`viewportWidth - 48px`) while capping the
+ *   100% baseline at a comfortable `900px` on wide/maximized monitors; `fontScale` (50..200%)
+ *   scales proportionally from that baseline.
+ * - `fit-width`: fills full viewport width (`viewportWidth - 24px`) * `fontScale / 100`.
  * - `fixed`: `maxWidthPx * (fontScale / 100)`.
  */
 export function computePdfPageWidth(input: PdfWidthCalcInput): number {
-  const scale = Math.max(75, Math.min(200, input.fontScale)) / 100;
-  const baseWidth =
-    input.widthMode === 'fit-width' && input.viewportWidth > MIN_PDF_PAGE_WIDTH_PX
-      ? Math.max(MIN_PDF_PAGE_WIDTH_PX, Math.floor(input.viewportWidth - FIT_WIDTH_HORIZONTAL_GUTTER_PX))
-      : input.maxWidthPx;
+  const scale = Math.max(50, Math.min(200, input.fontScale)) / 100;
+  let baseWidth: number;
+  if (input.widthMode === 'fit-width' && input.viewportWidth > MIN_PDF_PAGE_WIDTH_PX) {
+    baseWidth = Math.max(
+      MIN_PDF_PAGE_WIDTH_PX,
+      Math.floor(input.viewportWidth - FIT_WIDTH_HORIZONTAL_GUTTER_PX),
+    );
+  } else if (input.widthMode === 'auto') {
+    const available =
+      input.viewportWidth > MIN_PDF_PAGE_WIDTH_PX
+        ? Math.max(
+            MIN_PDF_PAGE_WIDTH_PX,
+            Math.floor(input.viewportWidth - AUTO_PDF_HORIZONTAL_GUTTER_PX),
+          )
+        : AUTO_PDF_MAX_WIDTH_PX;
+    baseWidth = Math.min(AUTO_PDF_MAX_WIDTH_PX, available);
+  } else {
+    baseWidth = input.maxWidthPx;
+  }
   return Math.max(MIN_PDF_PAGE_WIDTH_PX, Math.round(baseWidth * scale));
 }
 
@@ -470,12 +488,12 @@ export class PdfReaderEngine {
 
     scrollEl.addEventListener('scroll', this.handleScroll, { passive: true });
 
-    // Dynamically adapt page widths when window is resized or maximized in `fit-width` mode
+    // Dynamically adapt page widths when window is resized or maximized in `auto` / `fit-width` modes
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         if (this.destroyed || !this.pdfDoc) return;
-        const mode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'fit-width';
-        if (mode !== 'fit-width') return;
+        const mode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'auto';
+        if (mode !== 'fit-width' && mode !== 'auto') return;
         this.relayoutPagesForCurrentWidth();
       });
       this.resizeObserver.observe(scrollEl);
@@ -1240,7 +1258,7 @@ export class PdfReaderEngine {
   }
 
   private computePageCssWidth(): number {
-    const widthMode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'fit-width';
+    const widthMode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'auto';
     const maxWidthPx = this.currentSettings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
     const fontScale = this.currentSettings?.fontScale ?? 100;
     const viewportWidth = this.scrollEl?.clientWidth || this.container.clientWidth || 0;
@@ -1254,7 +1272,7 @@ export class PdfReaderEngine {
 
   private applyThemeVisuals(): void {
     if (!this.scrollEl) return;
-    const widthMode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'fit-width';
+    const widthMode: WidthMode = this.currentSettings?.pdfWidthMode ?? 'auto';
     this.scrollEl.setAttribute('data-pdf-width-mode', widthMode);
     const palette = resolveThemePalette(this.currentSettings);
 

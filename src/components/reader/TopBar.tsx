@@ -71,6 +71,14 @@ export const TopBar = memo(function TopBar({
   onMouseLeave,
 }: TopBarProps) {
   const isFitWidth = widthMode === 'fit-width';
+  const widthModeLabel =
+    widthMode === 'auto' ? 'Auto' : widthMode === 'fit-width' ? 'Fit' : 'Fixed';
+  const widthModeTitle =
+    widthMode === 'auto'
+      ? 'Auto Comfortable Width — click for Fit Width (W)'
+      : widthMode === 'fit-width'
+        ? 'Fit to Screen Width — click for Fixed Width (W)'
+        : 'Fixed Width — click to switch width mode (W)';
   const showHistory = Boolean((canGoBack || canGoForward) && (onHistoryBack || onHistoryForward));
 
   return (
@@ -180,11 +188,11 @@ export const TopBar = memo(function TopBar({
               type="button"
               className={`${styles.iconBtn} ${isFitWidth ? styles.iconBtnActive : ''}`}
               onClick={onToggleWidthMode}
-              title={isFitWidth ? 'Switch to Fixed Width (W)' : 'Fit to Screen Width (W)'}
+              title={widthModeTitle}
               aria-pressed={isFitWidth}
             >
               {isFitWidth ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-              <span className={styles.btnLabel}>{isFitWidth ? 'Fit' : 'Fixed'}</span>
+              <span className={styles.btnLabel}>{widthModeLabel}</span>
             </button>
             <button
               type="button"

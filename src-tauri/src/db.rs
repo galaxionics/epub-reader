@@ -13,7 +13,7 @@ pub const DEFAULT_FONT_SCALE: i64 = 100;
 pub const DEFAULT_MAX_WIDTH_PX: i64 = 720;
 pub const DEFAULT_WIDTH_MODE: &str = "fit-width";
 pub const DEFAULT_EPUB_WIDTH_MODE: &str = "fixed";
-pub const DEFAULT_PDF_WIDTH_MODE: &str = "fit-width";
+pub const DEFAULT_PDF_WIDTH_MODE: &str = "auto";
 pub const DEFAULT_LINE_HEIGHT: f64 = 1.65;
 pub const DEFAULT_PARAGRAPH_SPACING_EM: f64 = 0.45;
 pub const DEFAULT_PDF_TRIM_MARGINS: bool = false;
@@ -22,17 +22,17 @@ pub const DEFAULT_AI_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_AI_MODEL: &str = "deepseek-flash";
 pub const DEFAULT_AI_TARGET_LANG: &str = "zh-CN";
 
-pub const MIN_FONT_SCALE: i64 = 75;
+pub const MIN_FONT_SCALE: i64 = 50;
 pub const MAX_FONT_SCALE: i64 = 200;
 pub const MIN_MAX_WIDTH_PX: i64 = 560;
-pub const MAX_MAX_WIDTH_PX: i64 = 960;
+pub const MAX_MAX_WIDTH_PX: i64 = 1400;
 pub const MIN_LINE_HEIGHT: f64 = 1.35;
 pub const MAX_LINE_HEIGHT: f64 = 2.10;
 pub const MIN_PARAGRAPH_SPACING_EM: f64 = 0.0;
 pub const MAX_PARAGRAPH_SPACING_EM: f64 = 1.20;
 
 const VALID_THEMES: &[&str] = &["default", "sepia", "soft-gray", "dark", "custom"];
-const VALID_WIDTH_MODES: &[&str] = &["fixed", "fit-width"];
+const VALID_WIDTH_MODES: &[&str] = &["auto", "fixed", "fit-width"];
 const VALID_PDF_DARK_STYLES: &[&str] = &["soft", "ink"];
 
 pub fn now_millis() -> i64 {
@@ -237,7 +237,7 @@ impl Database {
                 max_width_px         INTEGER NOT NULL DEFAULT 720,
                 width_mode           TEXT NOT NULL DEFAULT 'fit-width',
                 epub_width_mode      TEXT NOT NULL DEFAULT 'fixed',
-                pdf_width_mode       TEXT NOT NULL DEFAULT 'fit-width',
+                pdf_width_mode       TEXT NOT NULL DEFAULT 'auto',
                 line_height          REAL NOT NULL DEFAULT 1.65,
                 paragraph_spacing_em REAL NOT NULL DEFAULT 0.45,
                 pdf_trim_margins     INTEGER NOT NULL DEFAULT 0,
@@ -310,7 +310,7 @@ impl Database {
             ),
             (
                 "pdf_width_mode",
-                "ALTER TABLE settings ADD COLUMN pdf_width_mode TEXT NOT NULL DEFAULT 'fit-width'",
+                "ALTER TABLE settings ADD COLUMN pdf_width_mode TEXT NOT NULL DEFAULT 'auto'",
             ),
             (
                 "line_height",
@@ -359,6 +359,20 @@ impl Database {
                 now_millis()
             ],
         )?;
+
+        // One-time migration (schema v2): upgrade legacy global `pdf_width_mode = 'fit-width'`
+        // to comfortable `'auto'` so newly opened PDFs don't over-zoom on wide monitors.
+        let user_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if user_version < 2 {
+            self.conn.execute(
+                "UPDATE settings SET pdf_width_mode = 'auto' WHERE scope = 'global' AND pdf_width_mode = 'fit-width'",
+                [],
+            )?;
+            self.conn.execute_batch("PRAGMA user_version = 2;")?;
+        }
 
         self.conn.execute(
             "INSERT OR IGNORE INTO ai_config (
@@ -1277,7 +1291,7 @@ mod tests {
         assert_eq!(initial.max_width_px, 720);
         assert_eq!(initial.width_mode, "fit-width");
         assert_eq!(initial.epub_width_mode, "fixed");
-        assert_eq!(initial.pdf_width_mode, "fit-width");
+        assert_eq!(initial.pdf_width_mode, "auto");
         assert!((initial.line_height - 1.65).abs() < 1e-6);
         assert!((initial.paragraph_spacing_em - 0.45).abs() < 1e-6);
 
@@ -1371,7 +1385,7 @@ mod tests {
         assert_eq!(reset.max_width_px, 720);
         assert_eq!(reset.width_mode, "fit-width");
         assert_eq!(reset.epub_width_mode, "fixed");
-        assert_eq!(reset.pdf_width_mode, "fit-width");
+        assert_eq!(reset.pdf_width_mode, "auto");
         assert!((reset.line_height - 1.65).abs() < 1e-6);
         assert!((reset.paragraph_spacing_em - 0.45).abs() < 1e-6);
     }
@@ -1470,7 +1484,7 @@ mod tests {
         assert_eq!(settings_v10.max_width_px, 820);
         assert_eq!(settings_v10.width_mode, "fit-width");
         assert_eq!(settings_v10.epub_width_mode, "fixed");
-        assert_eq!(settings_v10.pdf_width_mode, "fit-width");
+        assert_eq!(settings_v10.pdf_width_mode, "auto");
         assert!((settings_v10.line_height - 1.65).abs() < 1e-6);
         assert!((settings_v10.paragraph_spacing_em - 0.45).abs() < 1e-6);
 
@@ -1529,7 +1543,7 @@ mod tests {
         assert_eq!(settings_v11.font_scale, 110);
         assert_eq!(settings_v11.max_width_px, 760);
         assert_eq!(settings_v11.epub_width_mode, "fixed");
-        assert_eq!(settings_v11.pdf_width_mode, "fit-width");
+        assert_eq!(settings_v11.pdf_width_mode, "auto");
         assert!((settings_v11.line_height - 1.65).abs() < 1e-6);
         assert!((settings_v11.paragraph_spacing_em - 0.45).abs() < 1e-6);
         assert!(!settings_v11.pdf_trim_margins);

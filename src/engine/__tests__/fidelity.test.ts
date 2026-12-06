@@ -184,7 +184,7 @@ describe('useSettingsStore format-aware width & typography defaults', () => {
     await store.resetToPublisherDefault();
 
     expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fixed');
-    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fit-width');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('auto');
     expect(useSettingsStore.getState().settings.maxWidthPx).toBe(720);
     expect(useSettingsStore.getState().settings.lineHeight).toBe(1.65);
     expect(useSettingsStore.getState().settings.paragraphSpacingEm).toBe(0.45);
@@ -192,12 +192,16 @@ describe('useSettingsStore format-aware width & typography defaults', () => {
     // Toggling EPUB width must NOT affect PDF width
     await useSettingsStore.getState().toggleWidthModeForFormat('epub');
     expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fit-width');
-    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fit-width');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('auto');
 
-    // Toggling PDF width must NOT affect EPUB width
+    // Toggling PDF width cycles auto -> fit-width -> fixed -> auto without affecting EPUB
+    await useSettingsStore.getState().toggleWidthModeForFormat('pdf');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fit-width');
+    expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fit-width');
     await useSettingsStore.getState().toggleWidthModeForFormat('pdf');
     expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fixed');
-    expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fit-width');
+    await useSettingsStore.getState().toggleWidthModeForFormat('pdf');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('auto');
 
     // Clamps line height & paragraph spacing safely
     await useSettingsStore.getState().setLineHeight(9.9);
@@ -208,7 +212,7 @@ describe('useSettingsStore format-aware width & typography defaults', () => {
     // Reset restores both format defaults and editorial typography baseline
     await useSettingsStore.getState().resetToPublisherDefault();
     expect(useSettingsStore.getState().settings.epubWidthMode).toBe('fixed');
-    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('fit-width');
+    expect(useSettingsStore.getState().settings.pdfWidthMode).toBe('auto');
     expect(useSettingsStore.getState().settings.lineHeight).toBe(1.65);
     expect(useSettingsStore.getState().settings.paragraphSpacingEm).toBe(0.45);
   });
