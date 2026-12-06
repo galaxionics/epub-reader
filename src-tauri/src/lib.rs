@@ -3,6 +3,7 @@ mod commands;
 mod db;
 mod epub_meta;
 mod error;
+mod file_assoc;
 mod file_cache;
 mod pdf_meta;
 mod scanner;
@@ -10,7 +11,7 @@ mod window_state;
 
 use std::sync::{Arc, Mutex};
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::commands::AppState;
 use crate::db::Database;
@@ -21,7 +22,25 @@ use crate::window_state::{
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+        let paths = file_assoc::extract_book_paths_from_args(&argv, Some(&cwd));
+        if !paths.is_empty() {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.push_pending_open_paths(paths);
+            }
+            let _ = app.emit("external-files-opened", ());
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_data_dir = app
@@ -49,8 +68,22 @@ pub fn run() {
             };
 
             let app_state = AppState::new(database, covers_dir, library_dir.clone());
+            let initial_paths = file_assoc::extract_book_paths_from_args(std::env::args(), None);
+            if !initial_paths.is_empty() {
+                app_state.push_pending_open_paths(initial_paths);
+            }
             let migrate_db = Arc::clone(&app_state.db);
             app.manage(app_state);
+
+            // In release builds on Windows, keep existing shell context menu synced if exe moved
+            #[cfg(all(windows, not(debug_assertions)))]
+            tauri::async_runtime::spawn_blocking(|| {
+                if let Ok(status) = file_assoc::get_shell_integration_status() {
+                    if status.registered && !status.points_to_current_exe {
+                        let _ = file_assoc::set_shell_integration(true);
+                    }
+                }
+            });
 
             // Quietly copy any previously-indexed legacy books into managed library storage in background
             tauri::async_runtime::spawn_blocking(move || {
@@ -118,6 +151,10 @@ pub fn run() {
             commands::ai_check_balance,
             commands::ai_stream_chat,
             commands::ai_cancel_stream,
+            commands::take_pending_open_files,
+            commands::open_external_files,
+            commands::get_shell_integration_status,
+            commands::set_shell_integration,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

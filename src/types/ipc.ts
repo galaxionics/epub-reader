@@ -79,6 +79,14 @@ export interface AiBalanceResult {
   message: string;
 }
 
+export interface ShellIntegrationStatus {
+  supported: boolean;
+  registered: boolean;
+  pointsToCurrentExe: boolean;
+  currentExePath: string;
+  registeredCommand?: string | null;
+}
+
 export interface IpcError {
   code: string;
   message: string;
@@ -198,5 +206,21 @@ export const ipc = {
 
   aiCancelStream(requestId: string): Promise<boolean> {
     return invoke<boolean>('ai_cancel_stream', { requestId });
+  },
+
+  takePendingOpenFiles(): Promise<string[]> {
+    return invoke<string[]>('take_pending_open_files');
+  },
+
+  openExternalFiles(paths: string[]): Promise<BookRecord[]> {
+    return invoke<BookRecord[]>('open_external_files', { paths });
+  },
+
+  getShellIntegrationStatus(): Promise<ShellIntegrationStatus> {
+    return invoke<ShellIntegrationStatus>('get_shell_integration_status');
+  },
+
+  setShellIntegration(enabled: boolean): Promise<ShellIntegrationStatus> {
+    return invoke<ShellIntegrationStatus>('set_shell_integration', { enabled });
   },
 };

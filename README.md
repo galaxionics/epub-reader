@@ -23,6 +23,7 @@
 - **Smooth Large-PDF Deep Reading** — Streams large PDFs on demand with prioritized page rendering, offline CJK font support, smart margin trimming, printed page labels (`Ctrl+G`), clickable internal cross-references, navigation history (`Alt+←/→`), thumbnail sidebar, full-text search (`Ctrl+F`), and smart line-join copy (`Ctrl+Shift+C`).
 - **Context-Aware AI Translation & Ask Book** — Select any word or passage in EPUB or PDF to translate in context or start a multi-turn Q&A right beside the page (floating card or pinned side drawer). Ships with a ready-to-use **DeepSeek** preset, local translation caching (0 tokens on repeat lookups), live balance checking, and support for any OpenAI-compatible API or local **Ollama** model.
 - **Private, Self-Contained Library** — Imported books are copied verbatim into your local app data folder without modifying the original files, so you can safely tidy up Desktop/Downloads afterward. No cloud sync, no telemetry, no account required.
+- **Windows Right-Click & Default Reader Integration** — Right-click any `.pdf` or `.epub` in File Explorer to open it directly in EPUB Reader (or set EPUB Reader as your default PDF reader). Supports single-instance handoff when the app is already running, plus a one-click per-user context menu toggle in the bookshelf toolbar (no admin rights required).
 - **Calm, Native Desktop Experience** — Frameless Windows UI that fades away while reading, gentle themes (`Default`, `Sepia`, `Soft Gray`, `Dark`), per-book PDF view memory, multi-monitor-safe window restoration, and a lightweight Rust + Tauri v2 backend.
 
 ---
@@ -39,6 +40,12 @@ Grab the latest Windows x64 build from [**GitHub Releases**](https://github.com/
 | **`SHA256SUMS.txt`** | SHA-256 checksums for verifying downloads |
 
 > **Requirements:** Windows 10/11 (64-bit) with Microsoft Edge WebView2 Runtime (pre-installed on modern Windows).
+
+### Open PDF / EPUB from File Explorer
+
+- **Installer builds (NSIS / MSI)** automatically register `.pdf` and `.epub` file associations so **EPUB Reader** appears in Windows **"Open with"** and can be set as your default PDF reader in Windows Settings.
+- **Right-click context menu (Installer & Portable)**: Click the **`📄+` (Windows Right-Click Menu)** icon in the top-right bookshelf toolbar to enable or remove **"Open with EPUB Reader"** on `.pdf` and `.epub` files (stored under `HKCU`, no admin privileges needed).
+- Opening a file while EPUB Reader is already running automatically focuses the existing window and opens the book directly while preserving any existing reading progress.
 
 ---
 

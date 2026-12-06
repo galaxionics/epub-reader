@@ -2,6 +2,13 @@
 
 All notable user-facing changes to **EPUB Reader** are documented in this file.
 
+## [v2.5.0] - 2026-12-06
+
+### Added
+- **Windows Right-Click & File Association Support (PDF & EPUB)**: Added native Windows file associations (`.pdf` and `.epub`) in the NSIS and MSI installers so EPUB Reader appears in **"Open with"** and can be set as your default PDF/EPUB reader in Windows Settings.
+- **One-Click Windows Context Menu Toggle**: Added a per-user (`HKCU`, no admin rights required) right-click **"Open with EPUB Reader"** context menu toggle in the bookshelf toolbar for both installed and portable builds, with instant File Explorer refresh (`SHChangeNotify`).
+- **Single-Instance External File Opening**: Opening a PDF or EPUB from File Explorer launches directly into the reader on cold start, or focuses the existing window and switches cleanly to the newly opened file when EPUB Reader is already running (deduplicating against the managed library to preserve reading progress).
+
 ## [v2.4.0] - 2026-12-05
 
 ### Performance

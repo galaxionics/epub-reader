@@ -5,6 +5,8 @@ import { AnimatePresence, m } from 'motion/react';
 import {
   ArrowUpDown,
   BookOpen,
+  FileCheck2,
+  FilePlus2,
   FolderOpen,
   Plus,
   RefreshCw,
@@ -13,6 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { ipc, type ShellIntegrationStatus } from '../types/ipc';
 import type { BookRecord } from '../types/library';
 import { useLibraryStore } from '../stores/useLibraryStore';
 import { useAiStore } from '../stores/useAiStore';
@@ -67,6 +70,9 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [formatFilter, setFormatFilter] = useState<BookshelfFormatFilter>('all');
   const [sortBy, setSortBy] = useState<BookshelfSort>('recent');
+  const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus | null>(null);
+  const [shellBusy, setShellBusy] = useState(false);
+  const [shellToast, setShellToast] = useState<string | null>(null);
 
   const pageRef = useRef<HTMLDivElement | null>(null);
   const scrollSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -92,6 +98,41 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   useEffect(() => {
     void loadLibrary();
   }, [loadLibrary]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    void ipc
+      .getShellIntegrationStatus()
+      .then((status) => setShellStatus(status))
+      .catch(() => {});
+  }, [isTauri]);
+
+  useEffect(() => {
+    if (!shellToast) return;
+    const timer = setTimeout(() => setShellToast(null), 4000);
+    return () => clearTimeout(timer);
+  }, [shellToast]);
+
+  const handleToggleShellIntegration = useCallback(async () => {
+    if (!isTauri || shellBusy) return;
+    setShellBusy(true);
+    try {
+      const currentlyActive = Boolean(
+        shellStatus?.registered && shellStatus?.pointsToCurrentExe,
+      );
+      const next = await ipc.setShellIntegration(!currentlyActive);
+      setShellStatus(next);
+      setShellToast(
+        next.registered
+          ? 'Windows right-click menu enabled for PDF & EPUB'
+          : 'Windows right-click menu removed',
+      );
+    } catch (err) {
+      setShellToast(`Failed to update Windows right-click menu: ${String(err)}`);
+    } finally {
+      setShellBusy(false);
+    }
+  }, [isTauri, shellBusy, shellStatus]);
 
   // Auto-dismiss non-error scan summary toast cleanly after 4.5s
   useEffect(() => {
@@ -348,6 +389,32 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             <RefreshCw size={14} className={scanning ? styles.spin : undefined} />
           </button>
 
+          {shellStatus?.supported && (
+            <button
+              type="button"
+              className={`${styles.toolbarBtn} ${styles.iconOnlyBtn}`}
+              disabled={shellBusy}
+              onClick={() => void handleToggleShellIntegration()}
+              title={
+                shellStatus.registered && shellStatus.pointsToCurrentExe
+                  ? 'Windows right-click "Open with EPUB Reader" enabled for PDF & EPUB (click to remove)'
+                  : 'Add "Open with EPUB Reader" to Windows right-click menu for PDF & EPUB'
+              }
+              aria-label="Toggle Windows right-click menu for PDF and EPUB"
+              style={
+                shellStatus.registered && shellStatus.pointsToCurrentExe
+                  ? { color: 'var(--accent)' }
+                  : undefined
+              }
+            >
+              {shellStatus.registered && shellStatus.pointsToCurrentExe ? (
+                <FileCheck2 size={14} />
+              ) : (
+                <FilePlus2 size={14} />
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             className={`${styles.toolbarBtn} ${styles.iconOnlyBtn}`}
@@ -470,6 +537,27 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
                 type="button"
                 className={styles.dismissBtn}
                 onClick={clearError}
+                aria-label="Dismiss"
+              >
+                <X size={14} />
+              </button>
+            </m.div>
+          )}
+
+          {shellToast && (
+            <m.div
+              key="shell-integration-toast"
+              className={styles.toast}
+              role="status"
+              initial={{ opacity: 0, y: 12, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_SMOOTH }}
+              exit={{ opacity: 0, y: 8, scale: 0.96, transition: TWEEN_EXIT }}
+            >
+              <span>{shellToast}</span>
+              <button
+                type="button"
+                className={styles.dismissBtn}
+                onClick={() => setShellToast(null)}
                 aria-label="Dismiss"
               >
                 <X size={14} />

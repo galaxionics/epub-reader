@@ -1,6 +1,6 @@
 [package]
 name = "epub-reader"
-version = "2.4.0"
+version = "2.5.0"
 description = "A fast, high-fidelity local EPUB & PDF desktop reader for Windows with AI context translation"
 authors = ["galaxionics"]
 license = "MIT"
@@ -29,3 +29,6 @@ thiserror = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
 tokio = { version = "1", features = ["sync", "time", "macros"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"

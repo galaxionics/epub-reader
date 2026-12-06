@@ -1,5 +1,6 @@
 import { useCallback, useEffect } from 'react';
 import { flushSync } from 'react-dom';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { domMax, LazyMotion, MotionConfig } from 'motion/react';
 import type { BookRecord } from './types/library';
@@ -39,6 +40,43 @@ export default function App() {
     void loadSettings();
     void loadAiConfig();
   }, [loadSettings, loadAiConfig]);
+
+  // Open PDF/EPUB files launched via Windows right-click / "Open with" (cold launch & single-instance)
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+      return;
+    }
+    let disposed = false;
+
+    const drainPendingExternalFiles = async () => {
+      try {
+        const pendingPaths = await ipc.takePendingOpenFiles();
+        if (disposed || pendingPaths.length === 0) return;
+        const importedBooks = await ipc.openExternalFiles(pendingPaths);
+        if (disposed) return;
+        void loadLibrary();
+        const firstBook = importedBooks[0];
+        if (!firstBook) return;
+        const activeId = useReaderStore.getState().currentBook?.id;
+        if (activeId !== firstBook.id) {
+          startOpeningBook(firstBook);
+        }
+      } catch (err) {
+        console.warn('[App] Failed to open external book files:', err);
+      }
+    };
+
+    void drainPendingExternalFiles();
+
+    const unlistenPromise = listen('external-files-opened', () => {
+      void drainPendingExternalFiles();
+    });
+
+    return () => {
+      disposed = true;
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, [loadLibrary, startOpeningBook]);
 
   // Keep host UI chrome palette, optical glass tokens, scrollbars, and native window theme synced
   useEffect(() => {
@@ -117,7 +155,7 @@ export default function App() {
     <LazyMotion features={domMax} strict>
       <MotionConfig reducedMotion="user">
         {currentBook ? (
-          <ReaderPage book={currentBook} onExit={handleExitReader} />
+          <ReaderPage key={currentBook.id} book={currentBook} onExit={handleExitReader} />
         ) : (
           <BookshelfPage onOpenBook={handleOpenBook} />
         )}

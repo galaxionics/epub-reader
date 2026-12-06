@@ -20,6 +20,10 @@ use crate::db::{
     ScanSummary, SettingsPatch, WatchedFolder,
 };
 use crate::error::{AppError, AppResult};
+use crate::file_assoc::{
+    get_shell_integration_status as query_shell_integration_status,
+    set_shell_integration as update_shell_integration, ShellIntegrationStatus,
+};
 use crate::file_cache::{read_file_range_at, BookFileHandleCache};
 use crate::scanner;
 
@@ -30,6 +34,7 @@ pub struct AppState {
     pub file_cache: Arc<BookFileHandleCache>,
     pub http_client: reqwest::Client,
     pub ai_streams: Arc<AiStreamRegistry>,
+    pub pending_open_paths: Mutex<Vec<String>>,
 }
 
 impl AppState {
@@ -41,6 +46,33 @@ impl AppState {
             file_cache: Arc::new(BookFileHandleCache::default()),
             http_client: build_shared_http_client(),
             ai_streams: Arc::new(AiStreamRegistry::default()),
+            pending_open_paths: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn push_pending_open_paths(&self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.pending_open_paths.lock() {
+            for p in paths {
+                if !guard.iter().any(|existing| {
+                    if cfg!(windows) {
+                        existing.eq_ignore_ascii_case(&p)
+                    } else {
+                        existing == &p
+                    }
+                }) {
+                    guard.push(p);
+                }
+            }
+        }
+    }
+
+    pub fn take_pending_open_paths(&self) -> Vec<String> {
+        match self.pending_open_paths.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => Vec::new(),
         }
     }
 }
@@ -549,6 +581,54 @@ pub async fn ai_stream_chat(
 #[tauri::command]
 pub fn ai_cancel_stream(state: State<'_, AppState>, request_id: String) -> AppResult<bool> {
     Ok(state.ai_streams.cancel(&request_id))
+}
+
+// -----------------------------------------------------------------------------
+// External File Open & Windows Shell Context Menu Integration
+// -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn take_pending_open_files(state: State<'_, AppState>) -> AppResult<Vec<String>> {
+    Ok(state.take_pending_open_paths())
+}
+
+#[tauri::command]
+pub async fn open_external_files(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> AppResult<Vec<BookRecord>> {
+    let valid_paths: Vec<String> = paths
+        .into_iter()
+        .filter(|raw| {
+            let p = Path::new(raw.trim());
+            p.is_file() && scanner::is_supported_book_path(p)
+        })
+        .collect();
+    if valid_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = Arc::clone(&state.db);
+    let covers_dir = state.covers_dir.clone();
+    let library_dir = state.library_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        scanner::add_book_files_concurrent(&db, &valid_paths, &covers_dir, &library_dir)
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn get_shell_integration_status() -> AppResult<ShellIntegrationStatus> {
+    tauri::async_runtime::spawn_blocking(query_shell_integration_status)
+        .await
+        .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn set_shell_integration(enabled: bool) -> AppResult<ShellIntegrationStatus> {
+    tauri::async_runtime::spawn_blocking(move || update_shell_integration(enabled))
+        .await
+        .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
 }
 
 #[cfg(test)]
