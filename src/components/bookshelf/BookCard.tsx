@@ -1,29 +1,50 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { AnimatePresence, m } from 'motion/react';
-import { AlertTriangle, BookOpen, FolderSearch, MoreHorizontal, Trash2 } from 'lucide-react';
-import type { BookRecord } from '../../types/library';
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  FolderInput,
+  FolderSearch,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
+} from 'lucide-react';
+import type { BookRecord, ShelfRecord } from '../../types/library';
 import { SPRING_SNAPPY, TWEEN_EXIT } from '../../styles/motion';
 import { DefaultCover } from './DefaultCover';
 import styles from './BookCard.module.css';
 
 interface BookCardProps {
   book: BookRecord;
+  shelves: ShelfRecord[];
+  isDragging?: boolean;
   onOpen: (book: BookRecord) => void;
+  onEditInfo: (book: BookRecord) => void;
+  onMoveToShelf: (book: BookRecord, shelfId: string | null) => void;
   onRelocate: (book: BookRecord) => void;
   onRemove: (book: BookRecord) => void;
+  onDragStartCandidate?: (book: BookRecord, startX: number, startY: number) => void;
 }
 
 export const BookCard = memo(function BookCard({
   book,
+  shelves,
+  isDragging = false,
   onOpen,
+  onEditInfo,
+  onMoveToShelf,
   onRelocate,
   onRemove,
+  onDragStartCandidate,
 }: BookCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [menuView, setMenuView] = useState<'main' | 'move' | 'remove'>('main');
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -36,13 +57,13 @@ export const BookCard = memo(function BookCard({
     const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
-        setConfirmRemove(false);
+        setMenuView('main');
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setMenuOpen(false);
-        setConfirmRemove(false);
+        setMenuView('main');
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
@@ -55,7 +76,12 @@ export const BookCard = memo(function BookCard({
 
   const isMissing = book.status === 'missing';
   const pct = Math.round(Math.max(0, Math.min(1, book.progress)) * 100);
-  const progressText = book.lastCfi || pct > 0 ? `${pct}%` : 'New';
+  const progressText =
+    book.readingStatus === 'finished'
+      ? 'Done'
+      : book.lastCfi || pct > 0
+        ? `${pct}%`
+        : 'New';
 
   const coverSrc =
     book.coverPath && !imgFailed && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -63,12 +89,21 @@ export const BookCard = memo(function BookCard({
       : null;
 
   return (
-    <article className={`${styles.card} ${menuOpen ? styles.cardMenuOpen : ''}`}>
+    <article
+      className={`${styles.card} ${menuOpen ? styles.cardMenuOpen : ''} ${
+        isDragging ? styles.cardDragging : ''
+      }`}
+    >
       <div className={styles.coverStage} ref={menuRef}>
         <button
           type="button"
           className={styles.coverButton}
           disabled={isMissing}
+          onPointerDown={(e) => {
+            if (e.button === 0 && !isMissing) {
+              onDragStartCandidate?.(book, e.clientX, e.clientY);
+            }
+          }}
           onClick={() => onOpen(book)}
           title={isMissing ? `Missing file: ${book.filePath}` : `Read "${book.title}"`}
         >
@@ -80,6 +115,7 @@ export const BookCard = memo(function BookCard({
                 className={`${styles.coverImage} ${imgLoaded ? styles.coverImageLoaded : ''}`}
                 loading="lazy"
                 decoding="async"
+                draggable={false}
                 onLoad={() => setImgLoaded(true)}
                 onError={() => setImgFailed(true)}
               />
@@ -108,7 +144,7 @@ export const BookCard = memo(function BookCard({
             e.stopPropagation();
             setMenuOpen((prev) => {
               const next = !prev;
-              if (!next) setConfirmRemove(false);
+              if (!next) setMenuView('main');
               return next;
             });
           }}
@@ -130,7 +166,7 @@ export const BookCard = memo(function BookCard({
               exit={{ opacity: 0, scale: 0.95, y: -3, transition: TWEEN_EXIT }}
               onClick={(e) => e.stopPropagation()}
             >
-              {!confirmRemove ? (
+              {menuView === 'main' && (
                 <>
                   {!isMissing && (
                     <button
@@ -151,21 +187,103 @@ export const BookCard = memo(function BookCard({
                     role="menuitem"
                     onClick={() => {
                       setMenuOpen(false);
+                      setMenuView('main');
+                      onEditInfo(book);
+                    }}
+                  >
+                    <Pencil size={13} /> Edit Info
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.menuItem}
+                    role="menuitem"
+                    onClick={() => setMenuView('move')}
+                  >
+                    <FolderInput size={13} />
+                    <span>Move to Folder</span>
+                    <ChevronRight size={12} style={{ marginLeft: 'auto', opacity: 0.6 }} />
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.menuItem}
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
                       onRelocate(book);
                     }}
                   >
                     <FolderSearch size={13} /> Relocate File
                   </button>
+                  <div className={styles.menuDivider} />
                   <button
                     type="button"
                     className={`${styles.menuItem} ${styles.menuItemDanger}`}
                     role="menuitem"
-                    onClick={() => setConfirmRemove(true)}
+                    onClick={() => setMenuView('remove')}
                   >
                     <Trash2 size={13} /> Remove
                   </button>
                 </>
-              ) : (
+              )}
+
+              {menuView === 'move' && (
+                <>
+                  <button
+                    type="button"
+                    className={styles.menuBackBtn}
+                    onClick={() => setMenuView('main')}
+                  >
+                    <ChevronLeft size={12} />
+                    <span>Move to Folder</span>
+                  </button>
+                  <div className={styles.menuDivider} />
+                  <button
+                    type="button"
+                    className={styles.menuItem}
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setMenuView('main');
+                      onMoveToShelf(book, null);
+                    }}
+                  >
+                    <span>Uncategorized</span>
+                    {!book.shelfId && <Check size={12} className={styles.menuCheck} />}
+                  </button>
+                  {shelves.map((shelf) => (
+                    <button
+                      key={shelf.id}
+                      type="button"
+                      className={styles.menuItem}
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setMenuView('main');
+                        onMoveToShelf(book, shelf.id);
+                      }}
+                    >
+                      <span
+                        className={styles.folderDot}
+                        style={{ backgroundColor: shelf.color }}
+                      />
+                      <span
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {shelf.name}
+                      </span>
+                      {book.shelfId === shelf.id && (
+                        <Check size={12} className={styles.menuCheck} />
+                      )}
+                    </button>
+                  ))}
+                </>
+              )}
+
+              {menuView === 'remove' && (
                 <div className={styles.menuConfirmWrap}>
                   <p className={styles.menuConfirmText}>
                     Remove from library? Deletes the app copy only; original file is untouched.
@@ -174,7 +292,7 @@ export const BookCard = memo(function BookCard({
                     <button
                       type="button"
                       className={styles.confirmBtn}
-                      onClick={() => setConfirmRemove(false)}
+                      onClick={() => setMenuView('main')}
                     >
                       Cancel
                     </button>
@@ -183,7 +301,7 @@ export const BookCard = memo(function BookCard({
                       className={`${styles.confirmBtn} ${styles.confirmBtnDanger}`}
                       onClick={() => {
                         setMenuOpen(false);
-                        setConfirmRemove(false);
+                        setMenuView('main');
                         onRemove(book);
                       }}
                     >

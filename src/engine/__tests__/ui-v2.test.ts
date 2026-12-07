@@ -44,6 +44,9 @@ function makeBook(overrides: Partial<BookRecord>): BookRecord {
     progress: 0,
     addedAt: 1000,
     lastOpenedAt: null,
+    shelfId: null,
+    metadataEdited: false,
+    readingStatus: 'unread',
     ...overrides,
   };
 }

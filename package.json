@@ -1,7 +1,7 @@
 {
   "name": "epub-reader",
   "private": true,
-  "version": "2.5.1",
+  "version": "2.6.0",
   "description": "A fast, high-fidelity local EPUB & PDF desktop reader for Windows with AI context translation",
   "license": "MIT",
   "homepage": "https://github.com/galaxionics/epub-reader#readme",

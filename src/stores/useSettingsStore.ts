@@ -68,6 +68,29 @@ function clampParagraphSpacing(value: number): number {
   );
 }
 
+const SLIDER_DEBOUNCE_MS = 160;
+const CONTINUOUS_PATCH_KEYS = new Set<keyof ReaderSettingsPatch>([
+  'fontScale',
+  'maxWidthPx',
+  'lineHeight',
+  'paragraphSpacingEm',
+]);
+
+function isContinuousOnlyPatch(patch: ReaderSettingsPatch): boolean {
+  const keys = Object.keys(patch).filter(
+    (k) => patch[k as keyof ReaderSettingsPatch] !== undefined,
+  );
+  return keys.length > 0 && keys.every((k) => CONTINUOUS_PATCH_KEYS.has(k as keyof ReaderSettingsPatch));
+}
+
+let persistSeq = 0;
+let persistDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPersist: {
+  scope: string;
+  patch: ReaderSettingsPatch;
+  waiters: Array<(s: ReaderSettings) => void>;
+} | null = null;
+
 /**
  * Combines global appearance theme/EPUB defaults with a PDF book's per-book view overrides.
  */
@@ -98,6 +121,7 @@ export interface SettingsState {
   loadSettings: () => Promise<ReaderSettings>;
   loadBookPdfSettings: (bookId: string) => Promise<ReaderSettings>;
   restoreGlobalSettings: () => void;
+  flushPendingSettings: () => Promise<void>;
   updateSettings: (patch: ReaderSettingsPatch) => Promise<ReaderSettings>;
   setTheme: (theme: ThemePreset) => Promise<ReaderSettings>;
   setCustomBgColor: (hex: string) => Promise<ReaderSettings>;
@@ -183,40 +207,26 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     set({ activeScope: 'global', settings: globalSettings });
   },
 
-  updateSettings: async (patch) => {
-    const prev = get().settings;
-    const prevGlobal = get().globalSettings;
-    const activeScope = get().activeScope;
-    const isBookScope = activeScope.startsWith('book:');
+  flushPendingSettings: async () => {
+    if (persistDebounceTimer !== null) {
+      clearTimeout(persistDebounceTimer);
+      persistDebounceTimer = null;
+    }
+    const pending = pendingPersist;
+    pendingPersist = null;
+    if (!pending) return;
 
-    const nextFontScale =
-      patch.fontScale !== undefined ? clampFontScale(patch.fontScale) : prev.fontScale;
-    const nextMaxWidthPx =
-      patch.maxWidthPx !== undefined ? clampMaxWidth(patch.maxWidthPx) : prev.maxWidthPx;
-    const nextLineHeight =
-      patch.lineHeight !== undefined ? clampLineHeight(patch.lineHeight) : prev.lineHeight;
-    const nextParagraphSpacing =
-      patch.paragraphSpacingEm !== undefined
-        ? clampParagraphSpacing(patch.paragraphSpacingEm)
-        : prev.paragraphSpacingEm;
+    const { scope, patch, waiters } = pending;
+    const isBookScope = scope.startsWith('book:');
+    const reqSeq = persistSeq;
+    const currentSettings = get().settings;
+    const currentGlobal = get().globalSettings;
 
-    const optimistic: ReaderSettings = {
-      ...prev,
-      theme: patch.theme ?? prev.theme,
-      customBgColor: patch.customBgColor ? patch.customBgColor.toUpperCase() : prev.customBgColor,
-      fontScale: nextFontScale,
-      maxWidthPx: nextMaxWidthPx,
-      widthMode: patch.widthMode ?? prev.widthMode,
-      epubWidthMode: patch.epubWidthMode ?? prev.epubWidthMode,
-      pdfWidthMode: patch.pdfWidthMode ?? prev.pdfWidthMode,
-      lineHeight: nextLineHeight,
-      paragraphSpacingEm: nextParagraphSpacing,
-      pdfTrimMargins: patch.pdfTrimMargins ?? prev.pdfTrimMargins,
-      pdfDarkStyle: patch.pdfDarkStyle ?? prev.pdfDarkStyle,
-      updatedAt: Date.now(),
-    };
+    if (!isTauriEnv()) {
+      for (const resolve of waiters) resolve(currentSettings);
+      return;
+    }
 
-    // Theme changes always stay synchronized globally across library and all books
     const hasGlobalField =
       patch.theme !== undefined ||
       patch.customBgColor !== undefined ||
@@ -234,55 +244,21 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         patch.pdfDarkStyle !== undefined ||
         patch.widthMode !== undefined);
 
-    const nextGlobal: ReaderSettings = hasGlobalField
-      ? {
-          ...prevGlobal,
-          theme: patch.theme ?? prevGlobal.theme,
-          customBgColor: patch.customBgColor
-            ? patch.customBgColor.toUpperCase()
-            : prevGlobal.customBgColor,
-          epubWidthMode: patch.epubWidthMode ?? prevGlobal.epubWidthMode,
-          lineHeight: patch.lineHeight !== undefined ? nextLineHeight : prevGlobal.lineHeight,
-          paragraphSpacingEm:
-            patch.paragraphSpacingEm !== undefined
-              ? nextParagraphSpacing
-              : prevGlobal.paragraphSpacingEm,
-          ...(isBookScope
-            ? {}
-            : {
-                fontScale: nextFontScale,
-                maxWidthPx: nextMaxWidthPx,
-                widthMode: patch.widthMode ?? prevGlobal.widthMode,
-                pdfWidthMode: patch.pdfWidthMode ?? prevGlobal.pdfWidthMode,
-                pdfTrimMargins: patch.pdfTrimMargins ?? prevGlobal.pdfTrimMargins,
-                pdfDarkStyle: patch.pdfDarkStyle ?? prevGlobal.pdfDarkStyle,
-              }),
-          updatedAt: Date.now(),
-        }
-      : prevGlobal;
-
-    set({ settings: optimistic, globalSettings: nextGlobal, error: null });
-
-    if (!isTauriEnv()) {
-      return optimistic;
-    }
-
     try {
-      let persistedGlobal = nextGlobal;
+      let persistedGlobal = currentGlobal;
       if (hasGlobalField) {
         const gRaw = await ipc.updateSettings({
           scope: 'global',
           theme: patch.theme,
           customBgColor: patch.customBgColor,
           epubWidthMode: patch.epubWidthMode,
-          lineHeight: patch.lineHeight !== undefined ? nextLineHeight : undefined,
-          paragraphSpacingEm:
-            patch.paragraphSpacingEm !== undefined ? nextParagraphSpacing : undefined,
+          lineHeight: patch.lineHeight,
+          paragraphSpacingEm: patch.paragraphSpacingEm,
           ...(isBookScope
             ? {}
             : {
-                fontScale: patch.fontScale !== undefined ? nextFontScale : undefined,
-                maxWidthPx: patch.maxWidthPx !== undefined ? nextMaxWidthPx : undefined,
+                fontScale: patch.fontScale,
+                maxWidthPx: patch.maxWidthPx,
                 widthMode: patch.widthMode,
                 pdfWidthMode: patch.pdfWidthMode,
                 pdfTrimMargins: patch.pdfTrimMargins,
@@ -294,9 +270,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
       if (hasBookPdfField) {
         const bRaw = await ipc.updateSettings({
-          scope: activeScope,
-          fontScale: patch.fontScale !== undefined ? nextFontScale : undefined,
-          maxWidthPx: patch.maxWidthPx !== undefined ? nextMaxWidthPx : undefined,
+          scope,
+          fontScale: patch.fontScale,
+          maxWidthPx: patch.maxWidthPx,
           widthMode: patch.widthMode,
           pdfWidthMode: patch.pdfWidthMode,
           pdfTrimMargins: patch.pdfTrimMargins,
@@ -305,22 +281,151 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         const merged = mergeGlobalAndPdfBookSettings(
           persistedGlobal,
           { ...DEFAULT_READER_SETTINGS, ...bRaw },
-          activeScope,
+          scope,
         );
-        set({ settings: merged, globalSettings: persistedGlobal, error: null });
-        return merged;
+        // Drop stale IPC response if a newer slider/setting update was issued in-flight
+        if (reqSeq === persistSeq && get().activeScope === scope) {
+          set({ settings: merged, globalSettings: persistedGlobal, error: null });
+        }
+        for (const resolve of waiters) resolve(merged);
+        return;
       }
 
       const finalSettings = isBookScope
-        ? mergeGlobalAndPdfBookSettings(persistedGlobal, optimistic, activeScope)
+        ? mergeGlobalAndPdfBookSettings(persistedGlobal, currentSettings, scope)
         : persistedGlobal;
-      set({ settings: finalSettings, globalSettings: persistedGlobal, error: null });
-      return finalSettings;
+      if (reqSeq === persistSeq) {
+        set({
+          settings: get().activeScope === scope ? finalSettings : get().settings,
+          globalSettings: persistedGlobal,
+          error: null,
+        });
+      }
+      for (const resolve of waiters) resolve(finalSettings);
     } catch (err) {
       const msg = isIpcError(err) ? `${err.code}: ${err.message}` : String(err);
-      set({ settings: prev, globalSettings: prevGlobal, error: msg });
-      return prev;
+      if (reqSeq === persistSeq) {
+        set({ error: msg });
+      }
+      for (const resolve of waiters) resolve(get().settings);
     }
+  },
+
+  updateSettings: async (patch) => {
+    const prev = get().settings;
+    const prevGlobal = get().globalSettings;
+    const activeScope = get().activeScope;
+    const isBookScope = activeScope.startsWith('book:');
+
+    const nextFontScale =
+      patch.fontScale !== undefined ? clampFontScale(patch.fontScale) : prev.fontScale;
+    const nextMaxWidthPx =
+      patch.maxWidthPx !== undefined ? clampMaxWidth(patch.maxWidthPx) : prev.maxWidthPx;
+    const nextLineHeight =
+      patch.lineHeight !== undefined ? clampLineHeight(patch.lineHeight) : prev.lineHeight;
+    const nextParagraphSpacing =
+      patch.paragraphSpacingEm !== undefined
+        ? clampParagraphSpacing(patch.paragraphSpacingEm)
+        : prev.paragraphSpacingEm;
+
+    const normalizedPatch: ReaderSettingsPatch = {
+      ...patch,
+      ...(patch.customBgColor ? { customBgColor: patch.customBgColor.toUpperCase() } : {}),
+      ...(patch.fontScale !== undefined ? { fontScale: nextFontScale } : {}),
+      ...(patch.maxWidthPx !== undefined ? { maxWidthPx: nextMaxWidthPx } : {}),
+      ...(patch.lineHeight !== undefined ? { lineHeight: nextLineHeight } : {}),
+      ...(patch.paragraphSpacingEm !== undefined
+        ? { paragraphSpacingEm: nextParagraphSpacing }
+        : {}),
+    };
+
+    const optimistic: ReaderSettings = {
+      ...prev,
+      theme: normalizedPatch.theme ?? prev.theme,
+      customBgColor: normalizedPatch.customBgColor ?? prev.customBgColor,
+      fontScale: nextFontScale,
+      maxWidthPx: nextMaxWidthPx,
+      widthMode: normalizedPatch.widthMode ?? prev.widthMode,
+      epubWidthMode: normalizedPatch.epubWidthMode ?? prev.epubWidthMode,
+      pdfWidthMode: normalizedPatch.pdfWidthMode ?? prev.pdfWidthMode,
+      lineHeight: nextLineHeight,
+      paragraphSpacingEm: nextParagraphSpacing,
+      pdfTrimMargins: normalizedPatch.pdfTrimMargins ?? prev.pdfTrimMargins,
+      pdfDarkStyle: normalizedPatch.pdfDarkStyle ?? prev.pdfDarkStyle,
+      updatedAt: Date.now(),
+    };
+
+    const hasGlobalField =
+      normalizedPatch.theme !== undefined ||
+      normalizedPatch.customBgColor !== undefined ||
+      normalizedPatch.epubWidthMode !== undefined ||
+      normalizedPatch.lineHeight !== undefined ||
+      normalizedPatch.paragraphSpacingEm !== undefined ||
+      !isBookScope;
+
+    const nextGlobal: ReaderSettings = hasGlobalField
+      ? {
+          ...prevGlobal,
+          theme: normalizedPatch.theme ?? prevGlobal.theme,
+          customBgColor: normalizedPatch.customBgColor ?? prevGlobal.customBgColor,
+          epubWidthMode: normalizedPatch.epubWidthMode ?? prevGlobal.epubWidthMode,
+          lineHeight:
+            normalizedPatch.lineHeight !== undefined ? nextLineHeight : prevGlobal.lineHeight,
+          paragraphSpacingEm:
+            normalizedPatch.paragraphSpacingEm !== undefined
+              ? nextParagraphSpacing
+              : prevGlobal.paragraphSpacingEm,
+          ...(isBookScope
+            ? {}
+            : {
+                fontScale: nextFontScale,
+                maxWidthPx: nextMaxWidthPx,
+                widthMode: normalizedPatch.widthMode ?? prevGlobal.widthMode,
+                pdfWidthMode: normalizedPatch.pdfWidthMode ?? prevGlobal.pdfWidthMode,
+                pdfTrimMargins: normalizedPatch.pdfTrimMargins ?? prevGlobal.pdfTrimMargins,
+                pdfDarkStyle: normalizedPatch.pdfDarkStyle ?? prevGlobal.pdfDarkStyle,
+              }),
+          updatedAt: Date.now(),
+        }
+      : prevGlobal;
+
+    persistSeq += 1;
+    set({ settings: optimistic, globalSettings: nextGlobal, error: null });
+
+    if (!isTauriEnv()) {
+      return optimistic;
+    }
+
+    if (pendingPersist && pendingPersist.scope !== activeScope) {
+      await get().flushPendingSettings();
+    }
+
+    return new Promise<ReaderSettings>((resolve) => {
+      if (pendingPersist) {
+        pendingPersist.patch = { ...pendingPersist.patch, ...normalizedPatch };
+        pendingPersist.waiters.push(resolve);
+      } else {
+        pendingPersist = {
+          scope: activeScope,
+          patch: { ...normalizedPatch },
+          waiters: [resolve],
+        };
+      }
+
+      if (persistDebounceTimer !== null) {
+        clearTimeout(persistDebounceTimer);
+        persistDebounceTimer = null;
+      }
+
+      if (isContinuousOnlyPatch(normalizedPatch)) {
+        persistDebounceTimer = setTimeout(() => {
+          persistDebounceTimer = null;
+          void get().flushPendingSettings();
+        }, SLIDER_DEBOUNCE_MS);
+      } else {
+        void get().flushPendingSettings();
+      }
+    });
   },
 
   setTheme: (theme) => get().updateSettings({ theme }),
@@ -373,6 +478,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   setPdfDarkStyle: (style) => get().updateSettings({ pdfDarkStyle: style }),
 
   resetToPublisherDefault: async () => {
+    if (persistDebounceTimer !== null) {
+      clearTimeout(persistDebounceTimer);
+      persistDebounceTimer = null;
+    }
+    if (pendingPersist) {
+      for (const resolve of pendingPersist.waiters) resolve(get().settings);
+      pendingPersist = null;
+    }
+    persistSeq += 1;
+
     const activeScope = get().activeScope;
     const isBookScope = activeScope.startsWith('book:');
     const fallbackGlobal: ReaderSettings = {

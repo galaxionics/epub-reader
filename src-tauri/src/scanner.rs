@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
+use serde::Serialize;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -11,7 +12,16 @@ use crate::db::{
 };
 use crate::epub_meta::{extract_metadata_and_cover, validate_epub_file};
 use crate::error::{AppError, AppResult};
+use crate::file_cache::BookFileHandleCache;
 use crate::pdf_meta::{extract_pdf_metadata, validate_pdf_file};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDroppedSummary {
+    pub books: Vec<BookRecord>,
+    pub imported_count: usize,
+    pub skipped_count: usize,
+}
 
 /// Strip Windows `\\?\` verbatim prefixes after `canonicalize`.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -125,6 +135,10 @@ fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
         (Ok(canon_path), Ok(canon_dir)) => canon_path.starts_with(&canon_dir),
         _ => false,
     }
+}
+
+pub fn is_path_within(path: &Path, dir: &Path) -> bool {
+    is_path_inside_dir(path, dir)
 }
 
 /// Copies a book verbatim into app-managed library storage (`$APPDATA/library/<book_id>.<format>`)
@@ -500,8 +514,15 @@ pub fn relocate_book(
 
     let norm_ref = Path::new(&normalized_new);
     let (file_size, file_mtime) = file_stat(norm_ref)?;
-    let (title, author, cover_path) =
-        extract_book_meta(format, norm_ref, &existing.record.id, covers_dir)?;
+    let (title, author, cover_path) = if existing.record.metadata_edited {
+        (
+            existing.record.title.clone(),
+            existing.record.author.clone(),
+            existing.record.cover_path.clone(),
+        )
+    } else {
+        extract_book_meta(format, norm_ref, &existing.record.id, covers_dir)?
+    };
     let managed_path =
         copy_book_to_managed_library(norm_ref, &existing.record.id, format, library_dir)?;
 
@@ -582,6 +603,7 @@ fn prepare_single_book_io(
     existing_snapshot: &HashMap<String, StoredBook>,
     covers_dir: &Path,
     library_dir: &Path,
+    file_cache: Option<&BookFileHandleCache>,
 ) -> AppResult<PreparedBookAction> {
     if !raw_path.is_file() {
         return Err(AppError::FileNotFound(raw_path.display().to_string()));
@@ -598,12 +620,13 @@ fn prepare_single_book_io(
     let (file_size, file_mtime) = file_stat(norm_path_ref)?;
 
     if let Some(existing) = existing_snapshot.get(&path_lookup_key(&normalized_source)) {
-        let cover_missing = existing
-            .record
-            .cover_path
-            .as_deref()
-            .map(|p| !Path::new(p).is_file())
-            .unwrap_or(false);
+        let cover_missing = !existing.record.metadata_edited
+            && existing
+                .record
+                .cover_path
+                .as_deref()
+                .map(|p| !Path::new(p).is_file())
+                .unwrap_or(false);
         let existing_file = Path::new(&existing.record.file_path);
         let managed_missing =
             !existing_file.is_file() || !is_path_inside_dir(existing_file, library_dir);
@@ -621,21 +644,39 @@ fn prepare_single_book_io(
         }
 
         if file_changed || cover_missing || format_changed || managed_missing {
-            let (title, author, extracted_cover) =
-                extract_book_meta(format, norm_path_ref, &existing.record.id, covers_dir)?;
+            let (title, author, final_cover) = if existing.record.metadata_edited {
+                if format == "epub" {
+                    validate_epub_file(norm_path_ref)?;
+                } else {
+                    validate_pdf_file(norm_path_ref)?;
+                }
+                (
+                    existing.record.title.clone(),
+                    existing.record.author.clone(),
+                    existing.record.cover_path.clone(),
+                )
+            } else {
+                let (t, a, extracted_cover) =
+                    extract_book_meta(format, norm_path_ref, &existing.record.id, covers_dir)?;
+                let cov = extracted_cover.or_else(|| {
+                    existing
+                        .record
+                        .cover_path
+                        .clone()
+                        .filter(|p| Path::new(p).is_file())
+                });
+                (t, a, cov)
+            };
+
+            if let Some(fc) = file_cache {
+                fc.invalidate(&existing.record.id);
+            }
             let managed_path = copy_book_to_managed_library(
                 norm_path_ref,
                 &existing.record.id,
                 format,
                 library_dir,
             )?;
-            let final_cover = extracted_cover.or_else(|| {
-                existing
-                    .record
-                    .cover_path
-                    .clone()
-                    .filter(|p| Path::new(p).is_file())
-            });
             return Ok(PreparedBookAction::UpdateExisting {
                 book_id: existing.record.id.clone(),
                 format: format.to_string(),
@@ -694,6 +735,7 @@ fn run_parallel_prepare(
     existing_snapshot: &HashMap<String, StoredBook>,
     covers_dir: &Path,
     library_dir: &Path,
+    file_cache: Option<&BookFileHandleCache>,
 ) -> Vec<(PathBuf, AppResult<PreparedBookAction>)> {
     if paths.len() <= 1 {
         return paths
@@ -701,7 +743,13 @@ fn run_parallel_prepare(
             .map(|p| {
                 (
                     p.clone(),
-                    prepare_single_book_io(p, existing_snapshot, covers_dir, library_dir),
+                    prepare_single_book_io(
+                        p,
+                        existing_snapshot,
+                        covers_dir,
+                        library_dir,
+                        file_cache,
+                    ),
                 )
             })
             .collect();
@@ -723,7 +771,13 @@ fn run_parallel_prepare(
                     .map(|p| {
                         (
                             p.clone(),
-                            prepare_single_book_io(p, existing_snapshot, covers_dir, library_dir),
+                            prepare_single_book_io(
+                                p,
+                                existing_snapshot,
+                                covers_dir,
+                                library_dir,
+                                file_cache,
+                            ),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -832,6 +886,7 @@ pub fn add_book_files_concurrent(
     paths: &[String],
     covers_dir: &Path,
     library_dir: &Path,
+    file_cache: Option<&BookFileHandleCache>,
 ) -> AppResult<Vec<BookRecord>> {
     let mut dedup_paths = Vec::with_capacity(paths.len());
     let mut seen_keys = HashSet::new();
@@ -844,9 +899,98 @@ pub fn add_book_files_concurrent(
     }
 
     let snapshot = snapshot_books_by_path(db)?;
-    let prepared = run_parallel_prepare(&dedup_paths, &snapshot, covers_dir, library_dir);
+    let prepared = run_parallel_prepare(&dedup_paths, &snapshot, covers_dir, library_dir, file_cache);
     let (records, _, _) = apply_prepared_actions(db, prepared, false)?;
     Ok(records)
+}
+
+/// Imports a mixed list of dropped files and directories (recursively scanning any directories
+/// for `.epub` and `.pdf` books), optionally assigning newly imported or uncategorized books
+/// into `shelf_id`.
+pub fn import_dropped_paths_concurrent(
+    db: &Mutex<Database>,
+    paths: &[String],
+    covers_dir: &Path,
+    library_dir: &Path,
+    file_cache: Option<&BookFileHandleCache>,
+    shelf_id: Option<&str>,
+) -> AppResult<ImportDroppedSummary> {
+    let mut candidate_paths = Vec::new();
+    let mut seen_keys = HashSet::new();
+    let mut skipped_count = 0usize;
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_dir() {
+            for entry in WalkDir::new(&p).follow_links(true).into_iter().flatten() {
+                if entry.file_type().is_file() && is_supported_book_path(entry.path()) {
+                    let key = path_lookup_key(&normalize_lexical_path(&entry.path().to_string_lossy()));
+                    if seen_keys.insert(key) {
+                        candidate_paths.push(entry.path().to_path_buf());
+                    }
+                }
+            }
+        } else if p.is_file() {
+            if is_supported_book_path(&p) {
+                let key = path_lookup_key(&normalize_lexical_path(trimmed));
+                if seen_keys.insert(key) {
+                    candidate_paths.push(p);
+                }
+            } else {
+                skipped_count += 1;
+            }
+        } else {
+            skipped_count += 1;
+        }
+    }
+
+    if candidate_paths.is_empty() {
+        return Ok(ImportDroppedSummary {
+            books: Vec::new(),
+            imported_count: 0,
+            skipped_count,
+        });
+    }
+
+    let snapshot = snapshot_books_by_path(db)?;
+    let existing_ids: HashSet<String> = snapshot.values().map(|s| s.record.id.clone()).collect();
+    let prepared = run_parallel_prepare(
+        &candidate_paths,
+        &snapshot,
+        covers_dir,
+        library_dir,
+        file_cache,
+    );
+    let has_directories = paths.iter().any(|raw| Path::new(raw.trim()).is_dir());
+    let (mut records, added, _) = apply_prepared_actions(db, prepared, has_directories)?;
+
+    if let Some(sid) = shelf_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let to_assign: Vec<String> = records
+            .iter()
+            .filter(|r| !existing_ids.contains(&r.id) || r.shelf_id.is_none())
+            .map(|r| r.id.clone())
+            .collect();
+        if !to_assign.is_empty() {
+            let guard = lock_db_mutex(db)?;
+            let _ = guard.move_books_to_shelf(&to_assign, Some(sid))?;
+            let assigned_set: HashSet<String> = to_assign.into_iter().collect();
+            for rec in &mut records {
+                if assigned_set.contains(&rec.id) {
+                    rec.shelf_id = Some(sid.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(ImportDroppedSummary {
+        imported_count: added,
+        skipped_count,
+        books: records,
+    })
 }
 
 fn scan_directory_concurrent(
@@ -854,6 +998,7 @@ fn scan_directory_concurrent(
     folder_path: &Path,
     covers_dir: &Path,
     library_dir: &Path,
+    file_cache: Option<&BookFileHandleCache>,
 ) -> AppResult<(usize, usize)> {
     if !folder_path.is_dir() {
         return Ok((0, 0));
@@ -871,7 +1016,7 @@ fn scan_directory_concurrent(
     }
 
     let snapshot = snapshot_books_by_path(db)?;
-    let prepared = run_parallel_prepare(&found_paths, &snapshot, covers_dir, library_dir);
+    let prepared = run_parallel_prepare(&found_paths, &snapshot, covers_dir, library_dir, file_cache);
     let (_, added, updated) = apply_prepared_actions(db, prepared, true)?;
     Ok((added, updated))
 }
@@ -881,6 +1026,7 @@ pub fn add_watched_folder_and_scan_concurrent(
     raw_path: &str,
     covers_dir: &Path,
     library_dir: &Path,
+    file_cache: Option<&BookFileHandleCache>,
 ) -> AppResult<WatchedFolder> {
     let dir_path = Path::new(raw_path.trim());
     if !dir_path.exists() {
@@ -903,7 +1049,7 @@ pub fn add_watched_folder_and_scan_concurrent(
         }
     };
 
-    scan_directory_concurrent(db, Path::new(&folder.path), covers_dir, library_dir)?;
+    scan_directory_concurrent(db, Path::new(&folder.path), covers_dir, library_dir, file_cache)?;
     let scanned_at = now_millis();
     {
         let guard = lock_db_mutex(db)?;
@@ -964,6 +1110,7 @@ pub fn scan_library_concurrent(
     db: &Mutex<Database>,
     covers_dir: &Path,
     library_dir: &Path,
+    file_cache: Option<&BookFileHandleCache>,
 ) -> AppResult<ScanSummary> {
     let mut added = 0usize;
     let mut updated = 0usize;
@@ -978,7 +1125,7 @@ pub fn scan_library_concurrent(
         let folder_path = Path::new(&folder.path);
         if folder_path.is_dir() {
             let (dir_added, dir_updated) =
-                scan_directory_concurrent(db, folder_path, covers_dir, library_dir)?;
+                scan_directory_concurrent(db, folder_path, covers_dir, library_dir, file_cache)?;
             added += dir_added;
             updated += dir_updated;
             let guard = lock_db_mutex(db)?;
@@ -1265,15 +1412,88 @@ mod tests {
         }
 
         let db = Mutex::new(Database::open_in_memory().unwrap());
-        let imported = add_book_files_concurrent(&db, &paths, &covers_dir, &managed_dir).unwrap();
+        let imported = add_book_files_concurrent(&db, &paths, &covers_dir, &managed_dir, None).unwrap();
         assert_eq!(imported.len(), 6);
         assert_eq!(db.lock().unwrap().count_books().unwrap(), 6);
 
         // Re-importing the exact same batch deduplicates completely
         let reimported =
-            add_book_files_concurrent(&db, &paths, &covers_dir, &managed_dir).unwrap();
+            add_book_files_concurrent(&db, &paths, &covers_dir, &managed_dir, None).unwrap();
         assert_eq!(reimported.len(), 6);
         assert_eq!(db.lock().unwrap().count_books().unwrap(), 6);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dropped_folder_imports_recursively_to_shelf_and_edited_metadata_survives_rescan() {
+        let root = temp_dir("drop_and_edit");
+        let drop_dir = root.join("dropped_bundle");
+        let nested = drop_dir.join("sub");
+        let covers_dir = root.join("covers");
+        let managed_dir = root.join("managed_library");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let epub_path = nested.join("Original.epub");
+        let txt_path = nested.join("readme.txt");
+        write_sample_epub(&epub_path, "Original Title", "Original Author");
+        std::fs::write(&txt_path, b"not a book").unwrap();
+
+        let db = Mutex::new(Database::open_in_memory().unwrap());
+        let shelf = db
+            .lock()
+            .unwrap()
+            .create_shelf("Inbox", Some("#2563EB"))
+            .unwrap();
+
+        let summary = import_dropped_paths_concurrent(
+            &db,
+            &[
+                drop_dir.to_string_lossy().into_owned(),
+                txt_path.to_string_lossy().into_owned(),
+            ],
+            &covers_dir,
+            &managed_dir,
+            None,
+            Some(&shelf.id),
+        )
+        .unwrap();
+        assert_eq!(summary.imported_count, 1);
+        assert_eq!(summary.skipped_count, 1);
+        assert_eq!(summary.books.len(), 1);
+        assert_eq!(summary.books[0].shelf_id.as_deref(), Some(shelf.id.as_str()));
+
+        // Edit metadata & mark metadata_edited = true
+        let book_id = summary.books[0].id.clone();
+        db.lock()
+            .unwrap()
+            .update_book_info(
+                &book_id,
+                &crate::db::BookInfoPatch {
+                    title: Some("User Edited Title".into()),
+                    author: Some("User Author".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Warm file handle cache and re-import updated source file -> cache invalidated, title kept
+        let file_cache = BookFileHandleCache::default();
+        let managed_file = db.lock().unwrap().get_book(&book_id).unwrap().unwrap().record.file_path;
+        let _ = file_cache.open_and_cache(&book_id, &managed_file).unwrap();
+        write_sample_epub(&epub_path, "Changed Upstream Title", "Changed Author");
+
+        let reimported = add_book_files_concurrent(
+            &db,
+            &[epub_path.to_string_lossy().into_owned()],
+            &covers_dir,
+            &managed_dir,
+            Some(&file_cache),
+        )
+        .unwrap();
+        assert_eq!(reimported[0].title, "User Edited Title");
+        assert_eq!(reimported[0].author, "User Author");
+        assert!(file_cache.get(&book_id).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

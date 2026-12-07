@@ -8,11 +8,17 @@ import type {
 import type { ReaderSettings, ReadingLocation, TocItem } from '../types/reader';
 import {
   attachIframeEventBridge,
+  translateIframePointerToHost,
   type ForwardedImageClick,
   type ForwardedKeyEvent,
   type ForwardedPointerPosition,
   type ForwardedTextSelection,
 } from './eventBridge';
+import {
+  getHighlightColorSpec,
+  type AnnotationRecord,
+  type HighlightColor,
+} from './annotations';
 import { writeTextToClipboard } from './pdfTextCopy';
 import { ProgressTracker, type SaveProgressFn } from './progressTracker';
 import { applyFontScale, injectBaseStyles, updateViewportImageBound } from './styleInjector';
@@ -92,8 +98,24 @@ export interface ReaderEngineOptions {
   onFootnotePreview?: (footnote: EpubFootnotePreview) => void;
   onSearchStateChange?: (state: EpubSearchState) => void;
   onCodeCopied?: () => void;
+  onAnnotationClick?: (annotationId: string, rect: DOMRect) => void;
   progressDebounceMs?: number;
   initialSettings?: ReaderSettings | null;
+}
+
+export interface SelectionHighlightDraft {
+  anchor: string;
+  pageNumber: number;
+  chapterLabel: string;
+  quote: string;
+  rectsJson?: string | null;
+}
+
+export interface BookmarkAnchorDraft {
+  anchor: string;
+  pageNumber: number;
+  chapterLabel: string;
+  quote: string;
 }
 
 /**
@@ -132,9 +154,15 @@ function hasAdjacentLinearSection(
 }
 
 let foliateLoadedPromise: Promise<unknown> | null = null;
+let cachedOverlayer: typeof import('../vendor/foliate-js/overlayer.js').Overlayer | null = null;
 function ensureFoliateRegistered(): Promise<unknown> {
   if (!foliateLoadedPromise) {
-    foliateLoadedPromise = import('../vendor/foliate-js/view.js');
+    foliateLoadedPromise = Promise.all([
+      import('../vendor/foliate-js/view.js'),
+      import('../vendor/foliate-js/overlayer.js').then((mod) => {
+        cachedOverlayer = mod.Overlayer;
+      }),
+    ]);
   }
   return foliateLoadedPromise;
 }
@@ -161,9 +189,15 @@ export class ReaderEngine {
   private boundScrollListener: (() => void) | null = null;
   private boundLinkListener: ((e: Event) => void) | null = null;
   private boundExternalLinkListener: ((e: Event) => void) | null = null;
+  private boundCreateOverlayListener: ((e: Event) => void) | null = null;
+  private boundDrawAnnotationListener: ((e: Event) => void) | null = null;
+  private boundShowAnnotationListener: ((e: Event) => void) | null = null;
   private readonly history = new NavigationHistory<EpubHistoryEntry>(isSameEpubHistoryEntry, 50);
   private currentCfi = '';
+  private currentSectionIndex = 0;
   private currentSectionLabel = 'previous position';
+  private annotations: AnnotationRecord[] = [];
+  private drawnHighlightAnchors = new Map<string, HighlightColor>();
   private searchToken = 0;
   private activeSearchQuery = '';
   private searchMatches: EpubSearchMatch[] = [];
@@ -173,6 +207,7 @@ export class ReaderEngine {
   private searchJumpRecorded = false;
   private lastScrollStart = 0;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingImgRaf: number | null = null;
   private destroyed = false;
 
   private readonly handleBeforeUnload = () => {
@@ -288,10 +323,51 @@ export class ReaderEngine {
       }
     };
 
+    this.boundCreateOverlayListener = (evt: Event) => {
+      const custom = evt as CustomEvent<{ index?: number }>;
+      const index = custom.detail?.index;
+      if (typeof index !== 'number' || !this.view) return;
+      for (const ann of this.annotations) {
+        if (ann.kind !== 'highlight') continue;
+        if (ann.pageNumber === null || ann.pageNumber === index) {
+          void this.view.addAnnotation({
+            value: ann.anchor,
+            color: ann.color,
+            id: ann.id,
+          });
+        }
+      }
+    };
+
+    this.boundDrawAnnotationListener = (evt: Event) => {
+      const custom = evt as CustomEvent<{
+        draw?: (func: unknown, opts?: Record<string, unknown>) => void;
+        annotation?: { value?: string; color?: string; id?: string };
+      }>;
+      if (!custom.detail?.draw || !cachedOverlayer) return;
+      const spec = getHighlightColorSpec(custom.detail.annotation?.color);
+      custom.detail.draw(cachedOverlayer.highlight, { color: spec.epubColor });
+    };
+
+    this.boundShowAnnotationListener = (evt: Event) => {
+      const custom = evt as CustomEvent<{ value?: string; index?: number; range?: Range }>;
+      const anchor = custom.detail?.value;
+      if (!anchor) return;
+      const match = this.annotations.find(
+        (a) => a.kind === 'highlight' && a.anchor === anchor,
+      );
+      if (!match) return;
+      const rect = this.resolveAnnotationHostRect(custom.detail?.index, custom.detail?.range);
+      this.options.onAnnotationClick?.(match.id, rect);
+    };
+
     view.addEventListener('load', this.boundLoadListener);
     view.addEventListener('relocate', this.boundRelocateListener);
     view.addEventListener('link', this.boundLinkListener);
     view.addEventListener('external-link', this.boundExternalLinkListener);
+    view.addEventListener('create-overlay', this.boundCreateOverlayListener);
+    view.addEventListener('draw-annotation', this.boundDrawAnnotationListener);
+    view.addEventListener('show-annotation', this.boundShowAnnotationListener);
 
     const blobPart: BlobPart =
       bytes instanceof Uint8Array
@@ -689,6 +765,104 @@ export class ReaderEngine {
     return false;
   }
 
+  setAnnotations(list: AnnotationRecord[]): void {
+    this.annotations = list;
+    if (!this.view) return;
+
+    const nextHighlights = new Map<string, AnnotationRecord>();
+    for (const ann of list) {
+      if (ann.kind === 'highlight') {
+        nextHighlights.set(ann.anchor, ann);
+      }
+    }
+
+    for (const oldAnchor of Array.from(this.drawnHighlightAnchors.keys())) {
+      if (!nextHighlights.has(oldAnchor)) {
+        this.drawnHighlightAnchors.delete(oldAnchor);
+        void this.view.deleteAnnotation({ value: oldAnchor }).catch(() => {});
+      }
+    }
+
+    for (const ann of nextHighlights.values()) {
+      const prevColor = this.drawnHighlightAnchors.get(ann.anchor);
+      if (prevColor !== ann.color) {
+        this.drawnHighlightAnchors.set(ann.anchor, ann.color);
+        void this.view
+          .addAnnotation({ value: ann.anchor, color: ann.color, id: ann.id })
+          .catch(() => {});
+      }
+    }
+  }
+
+  getSelectionHighlightInput(): SelectionHighlightDraft | null {
+    if (!this.view) return null;
+    for (const { doc, index } of this.getLoadedDocuments()) {
+      const sel = doc.defaultView?.getSelection?.();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) continue;
+      const quote = sel.toString().replace(/\r\n?/g, '\n').trim();
+      if (!quote) continue;
+      try {
+        const range = sel.getRangeAt(0);
+        const anchor = this.view.getCFI(index, range);
+        if (!anchor) continue;
+        return {
+          anchor,
+          pageNumber: index,
+          chapterLabel: this.currentSectionLabel || `Section ${index + 1}`,
+          quote,
+          rectsJson: null,
+        };
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  getCurrentBookmarkTarget(): BookmarkAnchorDraft | null {
+    if (!this.currentCfi) return null;
+    return {
+      anchor: this.currentCfi,
+      pageNumber: this.currentSectionIndex,
+      chapterLabel: this.currentSectionLabel || `Section ${this.currentSectionIndex + 1}`,
+      quote: '',
+    };
+  }
+
+  private resolveAnnotationHostRect(index?: number, range?: Range): DOMRect {
+    if (typeof index === 'number' && range) {
+      const loaded = this.getLoadedDocuments().find((d) => d.index === index);
+      if (loaded) {
+        try {
+          const localRect = range.getBoundingClientRect();
+          if (localRect && (localRect.width > 0 || localRect.height > 0)) {
+            const coordCtx = {
+              getHostOrigin: () => {
+                const r = this.view?.getBoundingClientRect();
+                return { top: r?.top ?? 0, left: r?.left ?? 0 };
+              },
+              getScrollOffset: () => Number(this.view?.renderer?.start) || 0,
+              getTopMargin: () => SCROLLED_MARGIN_PX,
+            };
+            const tl = translateIframePointerToHost(loaded.doc, localRect.left, localRect.top, coordCtx);
+            const br = translateIframePointerToHost(loaded.doc, localRect.right, localRect.bottom, coordCtx);
+            return new DOMRect(
+              tl.clientX,
+              tl.clientY,
+              Math.max(1, br.clientX - tl.clientX),
+              Math.max(1, br.clientY - tl.clientY),
+            );
+          }
+        } catch {
+          // Fall back to viewport center
+        }
+      }
+    }
+    const w = typeof window !== 'undefined' ? window.innerWidth : 800;
+    const h = typeof window !== 'undefined' ? window.innerHeight : 600;
+    return new DOMRect(Math.round(w / 2) - 40, Math.round(h / 3), 80, 24);
+  }
+
   async flushProgress(): Promise<void> {
     await this.progressTracker.flush();
   }
@@ -719,16 +893,35 @@ export class ReaderEngine {
         this.view.removeEventListener('external-link', this.boundExternalLinkListener);
         this.boundExternalLinkListener = null;
       }
+      if (this.boundCreateOverlayListener) {
+        this.view.removeEventListener('create-overlay', this.boundCreateOverlayListener);
+        this.boundCreateOverlayListener = null;
+      }
+      if (this.boundDrawAnnotationListener) {
+        this.view.removeEventListener('draw-annotation', this.boundDrawAnnotationListener);
+        this.boundDrawAnnotationListener = null;
+      }
+      if (this.boundShowAnnotationListener) {
+        this.view.removeEventListener('show-annotation', this.boundShowAnnotationListener);
+        this.boundShowAnnotationListener = null;
+      }
       if (this.boundScrollListener && this.view.renderer) {
         this.view.renderer.removeEventListener('scroll', this.boundScrollListener);
         this.boundScrollListener = null;
       }
+      if (this.pendingImgRaf !== null) {
+        cancelAnimationFrame(this.pendingImgRaf);
+        this.pendingImgRaf = null;
+      }
+      this.annotations = [];
+      this.drawnHighlightAnchors.clear();
       this.searchToken++;
       this.searchMatches = [];
       this.activeSearchIndex = -1;
       this.isSearching = false;
       this.history.clear();
       this.currentCfi = '';
+      this.currentSectionIndex = 0;
       const book = this.view.book;
       try {
         this.view.close();
@@ -836,22 +1029,24 @@ export class ReaderEngine {
       this.view.renderer.setStyles('');
     }
 
-    // Re-classify images once unloaded images finish decoding natural dimensions
+    // Coalesce multiple image load events into a single layout/guard refresh per frame
     if (doc.body) {
       const imgs = doc.body.querySelectorAll('img');
+      const scheduleImgRelayout = () => {
+        if (this.destroyed || this.pendingImgRaf !== null) return;
+        this.pendingImgRaf = requestAnimationFrame(() => {
+          this.pendingImgRaf = null;
+          if (this.destroyed) return;
+          for (const loaded of this.getLoadedDocuments()) {
+            applyTechBookGuards(loaded.doc);
+          }
+          this.view?.renderer?.setStyles('');
+        });
+      };
       for (let i = 0; i < imgs.length; i++) {
         const img = imgs[i] as HTMLImageElement;
         if (!img.complete) {
-          img.addEventListener(
-            'load',
-            () => {
-              if (!this.destroyed) {
-                applyTechBookGuards(doc);
-                this.view?.renderer?.setStyles('');
-              }
-            },
-            { once: true },
-          );
+          img.addEventListener('load', scheduleImgRelayout, { once: true });
         }
       }
     }
@@ -883,6 +1078,7 @@ export class ReaderEngine {
     if (cfi) {
       this.currentCfi = cfi;
     }
+    this.currentSectionIndex = sectionIndex;
     this.currentSectionLabel = tocLabel || `Section ${sectionIndex + 1}`;
 
     const location: ReadingLocation = {

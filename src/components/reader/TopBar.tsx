@@ -2,6 +2,7 @@ import { memo } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import {
   ArrowLeft,
+  Bookmark,
   ChevronLeft,
   ChevronRight,
   Keyboard,
@@ -27,6 +28,8 @@ interface TopBarProps {
   appearanceOpen: boolean;
   searchOpen?: boolean;
   shortcutsOpen?: boolean;
+  isBookmarked?: boolean;
+  annotationsCount?: number;
   widthMode: WidthMode;
   canGoBack?: boolean;
   canGoForward?: boolean;
@@ -34,6 +37,7 @@ interface TopBarProps {
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
   onToggleToc: () => void;
+  onToggleBookmark?: () => void;
   onToggleSearch?: () => void;
   onToggleShortcuts?: () => void;
   onOpenAiSettings?: () => void;
@@ -54,6 +58,8 @@ export const TopBar = memo(function TopBar({
   appearanceOpen,
   searchOpen = false,
   shortcutsOpen = false,
+  isBookmarked = false,
+  annotationsCount = 0,
   widthMode,
   canGoBack = false,
   canGoForward = false,
@@ -61,6 +67,7 @@ export const TopBar = memo(function TopBar({
   onHistoryBack,
   onHistoryForward,
   onToggleToc,
+  onToggleBookmark,
   onToggleSearch,
   onToggleShortcuts,
   onOpenAiSettings,
@@ -108,7 +115,11 @@ export const TopBar = memo(function TopBar({
               type="button"
               className={`${styles.iconBtn} ${tocOpen ? styles.iconBtnActive : ''}`}
               onClick={onToggleToc}
-              title="Table of Contents (T)"
+              title={
+                annotationsCount > 0
+                  ? `Contents & Notes (${annotationsCount}) (T)`
+                  : 'Table of Contents (T)'
+              }
               aria-expanded={tocOpen}
             >
               <List size={15} />
@@ -169,6 +180,22 @@ export const TopBar = memo(function TopBar({
               </button>
             ) : (
               <span className={styles.progressPill}>{progressPercent}%</span>
+            )}
+
+            {onToggleBookmark && (
+              <button
+                type="button"
+                className={`${styles.iconBtn} ${isBookmarked ? styles.iconBtnActive : ''}`}
+                onClick={onToggleBookmark}
+                title={isBookmarked ? 'Remove Bookmark (Ctrl+D)' : 'Add Bookmark (Ctrl+D)'}
+                aria-pressed={isBookmarked}
+                aria-label={isBookmarked ? 'Remove Bookmark' : 'Add Bookmark'}
+              >
+                <Bookmark
+                  size={14}
+                  fill={isBookmarked ? 'currentColor' : 'none'}
+                />
+              </button>
             )}
 
             {onToggleSearch && (

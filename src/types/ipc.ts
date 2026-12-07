@@ -1,5 +1,17 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { BookRecord, ScanSummary, WatchedFolder } from './library';
+import type {
+  BookInfoPatch,
+  BookRecord,
+  ImportDroppedSummary,
+  ScanSummary,
+  ShelfRecord,
+  WatchedFolder,
+} from './library';
+import type {
+  AnnotationPatch,
+  AnnotationRecord,
+  NewAnnotationInput,
+} from '../engine/annotations';
 import type { ReaderSettings, ReaderSettingsPatch } from './reader';
 
 export interface AiConfig {
@@ -128,12 +140,71 @@ export const ipc = {
     return invoke<BookRecord[]>('add_book_files', { paths });
   },
 
+  importDroppedPaths(paths: string[], shelfId?: string | null): Promise<ImportDroppedSummary> {
+    return invoke<ImportDroppedSummary>('import_dropped_paths', {
+      paths,
+      shelfId: shelfId ?? null,
+    });
+  },
+
   removeBook(bookId: string): Promise<void> {
     return invoke<void>('remove_book', { bookId });
   },
 
   relocateBook(bookId: string, newPath: string): Promise<BookRecord> {
     return invoke<BookRecord>('relocate_book', { bookId, newPath });
+  },
+
+  updateBookInfo(bookId: string, patch: BookInfoPatch): Promise<BookRecord> {
+    return invoke<BookRecord>('update_book_info', { bookId, patch });
+  },
+
+  setBookCoverFromFile(bookId: string, imagePath: string): Promise<BookRecord> {
+    return invoke<BookRecord>('set_book_cover_from_file', { bookId, imagePath });
+  },
+
+  clearBookCover(bookId: string): Promise<BookRecord> {
+    return invoke<BookRecord>('clear_book_cover', { bookId });
+  },
+
+  listShelves(): Promise<ShelfRecord[]> {
+    return invoke<ShelfRecord[]>('list_shelves');
+  },
+
+  createShelf(name: string, color?: string): Promise<ShelfRecord> {
+    return invoke<ShelfRecord>('create_shelf', { name, color });
+  },
+
+  renameShelf(id: string, name: string, color?: string): Promise<ShelfRecord> {
+    return invoke<ShelfRecord>('rename_shelf', { id, name, color });
+  },
+
+  deleteShelf(id: string): Promise<void> {
+    return invoke<void>('delete_shelf', { id });
+  },
+
+  moveBooksToShelf(bookIds: string[], shelfId: string | null): Promise<number> {
+    return invoke<number>('move_books_to_shelf', { bookIds, shelfId });
+  },
+
+  listAnnotations(bookId: string): Promise<AnnotationRecord[]> {
+    return invoke<AnnotationRecord[]>('list_annotations', { bookId });
+  },
+
+  createAnnotation(input: NewAnnotationInput): Promise<AnnotationRecord> {
+    return invoke<AnnotationRecord>('create_annotation', { input });
+  },
+
+  updateAnnotation(id: string, patch: AnnotationPatch): Promise<AnnotationRecord> {
+    return invoke<AnnotationRecord>('update_annotation', { id, patch });
+  },
+
+  deleteAnnotation(id: string): Promise<void> {
+    return invoke<void>('delete_annotation', { id });
+  },
+
+  exportMarkdownFile(targetPath: string, content: string): Promise<void> {
+    return invoke<void>('export_markdown_file', { targetPath, content });
   },
 
   readEpubBytes(bookId: string): Promise<ArrayBuffer> {

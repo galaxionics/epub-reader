@@ -22,7 +22,8 @@
 - **Publisher-Fidelity EPUB Reading** — Preserves original book CSS, embedded fonts (including IDPF/Adobe obfuscated fonts), heading hierarchies, and code indentation. Wide `<pre>` code blocks and tables scroll horizontally inside their containers with one-click code copy; dark mode softens harsh contrast without inverting illustrations.
 - **Smooth Large-PDF Deep Reading** — Streams large PDFs on demand with prioritized page rendering, offline CJK font support, smart margin trimming, printed page labels (`Ctrl+G`), clickable internal cross-references, navigation history (`Alt+←/→`), thumbnail sidebar, full-text search (`Ctrl+F`), and smart line-join copy (`Ctrl+Shift+C`).
 - **Context-Aware AI Translation & Ask Book** — Select any word or passage in EPUB or PDF to translate in context or start a multi-turn Q&A right beside the page (floating card or pinned side drawer). Ships with a ready-to-use **DeepSeek** preset, local translation caching (0 tokens on repeat lookups), live balance checking, and support for any OpenAI-compatible API or local **Ollama** model.
-- **Private, Self-Contained Library** — Imported books are copied verbatim into your local app data folder without modifying the original files, so you can safely tidy up Desktop/Downloads afterward. No cloud sync, no telemetry, no account required.
+- **Private, Self-Contained Library & Folders** — Imported books are copied verbatim into your local app data folder without modifying original files. Organize your collection with color-coded **folders (shelves)**, drag books or drop entire directories straight into a folder, edit book titles/authors/reading status, and customize book covers. No cloud sync, no telemetry, no account required.
+- **Bookmarks, Highlights & Markdown Export** — Bookmark pages/chapters (`Ctrl+D`) and highlight text in 4 soft colors with notes across both EPUB and PDF. Browse, filter, jump back to any passage, or copy/export all book notes to clean **Markdown** (`.md`) from the Notes tab.
 - **Windows Right-Click & Default Reader Integration** — Right-click any `.pdf` or `.epub` in File Explorer to open it directly in EPUB Reader (or set EPUB Reader as your default PDF reader). Supports single-instance handoff when the app is already running, plus a one-click per-user context menu toggle in the bookshelf toolbar (no admin rights required).
 - **Calm, Native Desktop Experience** — Frameless Windows UI that fades away while reading, gentle themes (`Default`, `Sepia`, `Soft Gray`, `Dark`), per-book PDF view memory, multi-monitor-safe window restoration, and a lightweight Rust + Tauri v2 backend.
 
@@ -70,7 +71,8 @@ Grab the latest Windows x64 build from [**GitHub Releases**](https://github.com/
 | Shortcut | Action |
 | :--- | :--- |
 | `/` or `Ctrl + F` | Bookshelf: focus library search |
-| `T` | Toggle Table of Contents / PDF Thumbnails drawer |
+| `T` | Toggle Table of Contents / Notes / PDF Thumbnails drawer |
+| `Ctrl + D` | Toggle bookmark at current page or chapter |
 | `S` | Toggle Appearance settings panel |
 | `W` | Cycle reading width (PDF: `Auto` / `Fit Width` / `Fixed`; EPUB: `Fixed` / `Fit Width`) |
 | `Ctrl + F` | In-book full-text search (`Enter` / `Shift+Enter` to cycle matches) |

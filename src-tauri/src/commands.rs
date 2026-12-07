@@ -10,14 +10,16 @@ use tauri::{AppHandle, State};
 
 const MAX_RANGE_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_COVER_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CUSTOM_COVER_BYTES: usize = 5 * 1024 * 1024;
 
 use crate::ai::{
     build_shared_http_client, check_ai_balance_and_connection, run_ai_stream, AiBalanceResult,
     AiStreamRegistry, AiStreamRequest,
 };
 use crate::db::{
-    now_millis, AiConfig, AiConfigPatch, AiUsageStats, BookRecord, Database, ReaderSettings,
-    ScanSummary, SettingsPatch, WatchedFolder,
+    now_millis, AiConfig, AiConfigPatch, AiUsageStats, AnnotationPatch, AnnotationRecord,
+    BookInfoPatch, BookRecord, Database, NewAnnotationInput, ReaderSettings, ScanSummary,
+    SettingsPatch, ShelfRecord, WatchedFolder,
 };
 use crate::error::{AppError, AppResult};
 use crate::file_assoc::{
@@ -25,7 +27,7 @@ use crate::file_assoc::{
     set_shell_integration as update_shell_integration, ShellIntegrationStatus,
 };
 use crate::file_cache::{read_file_range_at, BookFileHandleCache};
-use crate::scanner;
+use crate::scanner::{self, ImportDroppedSummary};
 
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
@@ -329,6 +331,143 @@ pub fn save_book_cover_core(
     Ok(cover_str)
 }
 
+fn validate_book_id_for_filename(book_id: &str) -> AppResult<()> {
+    if book_id.is_empty()
+        || !book_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(AppError::InvalidInput(format!("Invalid book id: {book_id}")));
+    }
+    Ok(())
+}
+
+pub fn set_book_cover_from_file_core(
+    db: &Mutex<Database>,
+    covers_dir: &Path,
+    book_id: &str,
+    image_path: &str,
+) -> AppResult<BookRecord> {
+    validate_book_id_for_filename(book_id)?;
+    let src = Path::new(image_path.trim());
+    if !src.is_file() {
+        return Err(AppError::FileNotFound(image_path.to_string()));
+    }
+    let ext_raw = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let safe_ext = match ext_raw.as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "png" => "png",
+        "webp" => "webp",
+        _ => {
+            return Err(AppError::InvalidInput(
+                "Cover image must be JPG, PNG, or WebP".to_string(),
+            ))
+        }
+    };
+
+    let meta_len = std::fs::metadata(src)?.len() as usize;
+    if meta_len == 0 || meta_len > MAX_CUSTOM_COVER_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Cover image must be under {} MB",
+            MAX_CUSTOM_COVER_BYTES / (1024 * 1024)
+        )));
+    }
+    let bytes = std::fs::read(src)?;
+
+    let old_cover = {
+        let guard = lock_db(db)?;
+        let stored = guard
+            .get_book(book_id)?
+            .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))?;
+        stored.record.cover_path
+    };
+
+    std::fs::create_dir_all(covers_dir)?;
+    let versioned_name = format!("{book_id}-{}.{safe_ext}", now_millis());
+    let cover_path = covers_dir.join(&versioned_name);
+    let tmp_path = covers_dir.join(format!("{versioned_name}.tmp"));
+    std::fs::write(&tmp_path, &bytes)?;
+    std::fs::rename(&tmp_path, &cover_path)?;
+
+    let cover_str = cover_path.to_string_lossy().into_owned();
+    let updated = {
+        let guard = lock_db(db)?;
+        guard.set_book_custom_cover(book_id, Some(&cover_str))?
+    };
+
+    if let Some(old) = old_cover {
+        let old_path = Path::new(&old);
+        if old_path != cover_path && old_path.is_file() && scanner::is_path_within(old_path, covers_dir) {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+
+    Ok(updated)
+}
+
+pub fn clear_book_cover_core(
+    db: &Mutex<Database>,
+    covers_dir: &Path,
+    book_id: &str,
+) -> AppResult<BookRecord> {
+    let old_cover = {
+        let guard = lock_db(db)?;
+        let stored = guard
+            .get_book(book_id)?
+            .ok_or_else(|| AppError::NotFound(format!("Book {book_id} not found")))?;
+        stored.record.cover_path
+    };
+
+    let updated = {
+        let guard = lock_db(db)?;
+        guard.set_book_custom_cover(book_id, None)?
+    };
+
+    if let Some(old) = old_cover {
+        let old_path = Path::new(&old);
+        if old_path.is_file() && scanner::is_path_within(old_path, covers_dir) {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+
+    Ok(updated)
+}
+
+pub fn export_markdown_file_core(target_path: &str, content: &str) -> AppResult<()> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Export path cannot be empty".to_string()));
+    }
+    let target = Path::new(trimmed);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("notes.md"),
+        now_millis()
+    );
+    let tmp = target.with_file_name(tmp_name);
+    if let Err(err) = std::fs::write(&tmp, content.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn list_books(state: State<'_, AppState>) -> AppResult<Vec<BookRecord>> {
     let guard = lock_db(&state.db)?;
@@ -343,8 +482,15 @@ pub async fn add_watched_folder(
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
+    let file_cache = Arc::clone(&state.file_cache);
     tauri::async_runtime::spawn_blocking(move || {
-        scanner::add_watched_folder_and_scan_concurrent(&db, &path, &covers_dir, &library_dir)
+        scanner::add_watched_folder_and_scan_concurrent(
+            &db,
+            &path,
+            &covers_dir,
+            &library_dir,
+            Some(&file_cache),
+        )
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -367,8 +513,9 @@ pub async fn scan_library(state: State<'_, AppState>) -> AppResult<ScanSummary> 
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
+    let file_cache = Arc::clone(&state.file_cache);
     tauri::async_runtime::spawn_blocking(move || {
-        scanner::scan_library_concurrent(&db, &covers_dir, &library_dir)
+        scanner::scan_library_concurrent(&db, &covers_dir, &library_dir, Some(&file_cache))
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -382,11 +529,156 @@ pub async fn add_book_files(
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
+    let file_cache = Arc::clone(&state.file_cache);
     tauri::async_runtime::spawn_blocking(move || {
-        scanner::add_book_files_concurrent(&db, &paths, &covers_dir, &library_dir)
+        scanner::add_book_files_concurrent(
+            &db,
+            &paths,
+            &covers_dir,
+            &library_dir,
+            Some(&file_cache),
+        )
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn import_dropped_paths(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    shelf_id: Option<String>,
+) -> AppResult<ImportDroppedSummary> {
+    let db = Arc::clone(&state.db);
+    let covers_dir = state.covers_dir.clone();
+    let library_dir = state.library_dir.clone();
+    let file_cache = Arc::clone(&state.file_cache);
+    tauri::async_runtime::spawn_blocking(move || {
+        scanner::import_dropped_paths_concurrent(
+            &db,
+            &paths,
+            &covers_dir,
+            &library_dir,
+            Some(&file_cache),
+            shelf_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub fn update_book_info(
+    state: State<'_, AppState>,
+    book_id: String,
+    patch: BookInfoPatch,
+) -> AppResult<BookRecord> {
+    let guard = lock_db(&state.db)?;
+    guard.update_book_info(&book_id, &patch)
+}
+
+#[tauri::command]
+pub async fn set_book_cover_from_file(
+    state: State<'_, AppState>,
+    book_id: String,
+    image_path: String,
+) -> AppResult<BookRecord> {
+    let db = Arc::clone(&state.db);
+    let covers_dir = state.covers_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_book_cover_from_file_core(&db, &covers_dir, &book_id, &image_path)
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub fn clear_book_cover(state: State<'_, AppState>, book_id: String) -> AppResult<BookRecord> {
+    clear_book_cover_core(&state.db, &state.covers_dir, &book_id)
+}
+
+#[tauri::command]
+pub fn list_shelves(state: State<'_, AppState>) -> AppResult<Vec<ShelfRecord>> {
+    let guard = lock_db(&state.db)?;
+    guard.list_shelves()
+}
+
+#[tauri::command]
+pub fn create_shelf(
+    state: State<'_, AppState>,
+    name: String,
+    color: Option<String>,
+) -> AppResult<ShelfRecord> {
+    let guard = lock_db(&state.db)?;
+    guard.create_shelf(&name, color.as_deref())
+}
+
+#[tauri::command]
+pub fn rename_shelf(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    color: Option<String>,
+) -> AppResult<ShelfRecord> {
+    let guard = lock_db(&state.db)?;
+    guard.rename_shelf(&id, &name, color.as_deref())
+}
+
+#[tauri::command]
+pub fn delete_shelf(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let guard = lock_db(&state.db)?;
+    guard.delete_shelf(&id)
+}
+
+#[tauri::command]
+pub fn move_books_to_shelf(
+    state: State<'_, AppState>,
+    book_ids: Vec<String>,
+    shelf_id: Option<String>,
+) -> AppResult<usize> {
+    let guard = lock_db(&state.db)?;
+    guard.move_books_to_shelf(&book_ids, shelf_id.as_deref())
+}
+
+#[tauri::command]
+pub fn list_annotations(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> AppResult<Vec<AnnotationRecord>> {
+    let guard = lock_db(&state.db)?;
+    guard.list_annotations(&book_id)
+}
+
+#[tauri::command]
+pub fn create_annotation(
+    state: State<'_, AppState>,
+    input: NewAnnotationInput,
+) -> AppResult<AnnotationRecord> {
+    let guard = lock_db(&state.db)?;
+    guard.create_annotation(&input)
+}
+
+#[tauri::command]
+pub fn update_annotation(
+    state: State<'_, AppState>,
+    id: String,
+    patch: AnnotationPatch,
+) -> AppResult<AnnotationRecord> {
+    let guard = lock_db(&state.db)?;
+    guard.update_annotation(&id, &patch)
+}
+
+#[tauri::command]
+pub fn delete_annotation(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let guard = lock_db(&state.db)?;
+    guard.delete_annotation(&id)
+}
+
+#[tauri::command]
+pub async fn export_markdown_file(target_path: String, content: String) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || export_markdown_file_core(&target_path, &content))
+        .await
+        .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -610,8 +902,15 @@ pub async fn open_external_files(
     let db = Arc::clone(&state.db);
     let covers_dir = state.covers_dir.clone();
     let library_dir = state.library_dir.clone();
+    let file_cache = Arc::clone(&state.file_cache);
     tauri::async_runtime::spawn_blocking(move || {
-        scanner::add_book_files_concurrent(&db, &valid_paths, &covers_dir, &library_dir)
+        scanner::add_book_files_concurrent(
+            &db,
+            &valid_paths,
+            &covers_dir,
+            &library_dir,
+            Some(&file_cache),
+        )
     })
     .await
     .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
@@ -869,6 +1168,54 @@ mod tests {
             "REAL_SAMPLE_OK title={:?} author={:?} cover={:?} bytes={}",
             book.title, book.author, book.cover_path, bytes.len()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_cover_versioned_cache_and_markdown_export() {
+        let root = std::env::temp_dir().join(format!("epub_cover_md_{}", Uuid::new_v4()));
+        let covers = root.join("covers");
+        let library = root.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let pdf_path = root.join("Notes.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.7\n%%EOF\n").unwrap();
+        let img1 = root.join("cover1.png");
+        let img2 = root.join("cover2.jpg");
+        std::fs::write(&img1, b"\x89PNG\r\n\x1a\nIMG1").unwrap();
+        std::fs::write(&img2, b"\xFF\xD8\xFF\xE0IMG2").unwrap();
+
+        let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+        let book = scanner::add_book_files_concurrent(
+            &db,
+            &[pdf_path.to_string_lossy().into_owned()],
+            &covers,
+            &library,
+            None,
+        )
+        .unwrap()
+        .remove(0);
+
+        let b1 = set_book_cover_from_file_core(&db, &covers, &book.id, &img1.to_string_lossy()).unwrap();
+        let c1 = PathBuf::from(b1.cover_path.clone().unwrap());
+        assert!(c1.is_file());
+        assert!(b1.metadata_edited);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b2 = set_book_cover_from_file_core(&db, &covers, &book.id, &img2.to_string_lossy()).unwrap();
+        let c2 = PathBuf::from(b2.cover_path.clone().unwrap());
+        assert!(c2.is_file());
+        assert_ne!(c1, c2);
+        assert!(!c1.exists(), "previous custom cover should be cleaned up");
+
+        let cleared = clear_book_cover_core(&db, &covers, &book.id).unwrap();
+        assert!(cleared.cover_path.is_none());
+        assert!(!c2.exists());
+
+        let md_path = root.join("exports").join("notes.md");
+        export_markdown_file_core(&md_path.to_string_lossy(), "# Notes\n\n> Quote").unwrap();
+        assert_eq!(std::fs::read_to_string(&md_path).unwrap(), "# Notes\n\n> Quote");
 
         let _ = std::fs::remove_dir_all(&root);
     }

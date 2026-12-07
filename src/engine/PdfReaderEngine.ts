@@ -6,7 +6,18 @@ import type {
 } from 'pdfjs-dist/types/src/display/api';
 import type { TextLayer } from 'pdfjs-dist/types/src/display/text_layer';
 import type { ReaderSettings, ReadingLocation, TocItem, WidthMode } from '../types/reader';
-import type { OpenBookResult, ReaderEngineOptions, SectionNavigationState } from './ReaderEngine';
+import type {
+  BookmarkAnchorDraft,
+  OpenBookResult,
+  ReaderEngineOptions,
+  SectionNavigationState,
+  SelectionHighlightDraft,
+} from './ReaderEngine';
+import {
+  computeSelectionStageRects,
+  parseAnnotationRects,
+  type AnnotationRecord,
+} from './annotations';
 import { ProgressTracker } from './progressTracker';
 import { resolveThemePalette } from './darkModeAdapter';
 import {
@@ -85,7 +96,19 @@ export interface PdfReaderEngineOptions
 
 const DEFAULT_MAX_WIDTH_PX = 720;
 export const AUTO_PDF_MAX_WIDTH_PX = 900;
+const PDF_SEARCH_CONCURRENCY = 4;
 const AUTO_PDF_HORIZONTAL_GUTTER_PX = 48; // 24px left + 24px right padding
+
+export function pickInitialPdfSearchMatchIndex(
+  matches: readonly { pageNumber: number }[],
+  currentPage: number,
+  isComplete: boolean,
+): number {
+  if (matches.length === 0) return -1;
+  const firstAhead = matches.findIndex((m) => m.pageNumber >= currentPage);
+  if (firstAhead !== -1) return firstAhead;
+  return isComplete ? 0 : -1;
+}
 const FIT_WIDTH_HORIZONTAL_GUTTER_PX = 24; // 12px left + 12px right padding
 const MIN_PDF_PAGE_WIDTH_PX = 320;
 const PDF_ANCHOR_PREFIX = 'pdf:';
@@ -169,6 +192,7 @@ interface PageSlot {
   el: HTMLDivElement;
   stageEl: HTMLDivElement;
   canvas: HTMLCanvasElement;
+  highlightLayerEl: HTMLDivElement;
   searchLayerEl: HTMLDivElement;
   textLayerEl: HTMLDivElement;
   linkLayerEl: HTMLDivElement;
@@ -240,6 +264,7 @@ export class PdfReaderEngine {
   private lastAppliedTrimMargins = false;
 
   private searchIndexCache = new Map<number, PdfPageSearchIndex>();
+  private annotations: AnnotationRecord[] = [];
   private searchAc: AbortController | null = null;
   private activeSearchQuery = '';
   private searchMatches: PdfSearchMatch[] = [];
@@ -414,6 +439,9 @@ export class PdfReaderEngine {
       const canvas = document.createElement('canvas');
       canvas.className = 'pdf-page-canvas';
 
+      const highlightLayerEl = document.createElement('div');
+      highlightLayerEl.className = 'pdf-highlight-layer';
+
       const searchLayerEl = document.createElement('div');
       searchLayerEl.className = 'pdf-search-layer';
 
@@ -424,6 +452,7 @@ export class PdfReaderEngine {
       linkLayerEl.className = 'pdf-link-layer';
 
       stageEl.appendChild(canvas);
+      stageEl.appendChild(highlightLayerEl);
       stageEl.appendChild(searchLayerEl);
       stageEl.appendChild(textLayerEl);
       stageEl.appendChild(linkLayerEl);
@@ -435,6 +464,7 @@ export class PdfReaderEngine {
         el: slotEl,
         stageEl,
         canvas,
+        highlightLayerEl,
         searchLayerEl,
         textLayerEl,
         linkLayerEl,
@@ -639,6 +669,7 @@ export class PdfReaderEngine {
 
     const pdfDoc = this.pdfDoc;
     const totalPages = pdfDoc.numPages;
+    const anchorPage = this.currentPage;
     this.isSearching = true;
     this.searchMatches = [];
     this.activeSearchIndex = -1;
@@ -648,59 +679,88 @@ export class PdfReaderEngine {
     const collected: PdfSearchMatch[] = [];
     const BATCH_SIZE = 8;
 
-    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    const indexSinglePage = async (pageNum: number): Promise<PdfPageSearchIndex> => {
+      const cached = this.searchIndexCache.get(pageNum);
+      if (cached) return cached;
+      try {
+        const page = await pdfDoc.getPage(pageNum);
+        if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) {
+          return buildPdfPageSearchIndex(pageNum, []);
+        }
+        const tc = await page.getTextContent({
+          includeMarkedContent: false,
+          disableNormalization: true,
+        });
+        if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) {
+          return buildPdfPageSearchIndex(pageNum, []);
+        }
+        const itemStrings: string[] = [];
+        for (const item of tc.items) {
+          if ('str' in item && typeof item.str === 'string') {
+            itemStrings.push(item.str);
+          }
+        }
+        const built = buildPdfPageSearchIndex(pageNum, itemStrings);
+        this.searchIndexCache.set(pageNum, built);
+        return built;
+      } catch {
+        const empty = buildPdfPageSearchIndex(pageNum, []);
+        this.searchIndexCache.set(pageNum, empty);
+        return empty;
+      }
+    };
+
+    for (let batchStart = 1; batchStart <= totalPages; batchStart += BATCH_SIZE) {
+      if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
+      const batchEnd = Math.min(totalPages, batchStart + BATCH_SIZE - 1);
+      const batchPages: number[] = [];
+      for (let p = batchStart; p <= batchEnd; p++) {
+        batchPages.push(p);
+      }
+
+      const batchIndexes: PdfPageSearchIndex[] = new Array(batchPages.length);
+      for (let offset = 0; offset < batchPages.length; offset += PDF_SEARCH_CONCURRENCY) {
+        if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
+        const slice = batchPages.slice(offset, offset + PDF_SEARCH_CONCURRENCY);
+        const results = await Promise.all(slice.map((p) => indexSinglePage(p)));
+        for (let i = 0; i < results.length; i++) {
+          batchIndexes[offset + i] = results[i];
+        }
+      }
+
       if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
 
-      let pageIdx = this.searchIndexCache.get(pageNum);
-      if (!pageIdx) {
-        try {
-          const page = await pdfDoc.getPage(pageNum);
-          if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
-          const tc = await page.getTextContent({
-            includeMarkedContent: false,
-            disableNormalization: true,
+      for (const pageIdx of batchIndexes) {
+        const pageHits = searchPdfPageIndex(pageIdx, trimmed);
+        for (const hit of pageHits) {
+          const matchIndex = collected.length;
+          collected.push({
+            ...hit,
+            id: `m-${pageIdx.pageNumber}-${matchIndex}`,
+            matchIndex,
           });
-          if (this.destroyed || ac.signal.aborted || this.pdfDoc !== pdfDoc) return;
-          const itemStrings: string[] = [];
-          for (const item of tc.items) {
-            if ('str' in item && typeof item.str === 'string') {
-              itemStrings.push(item.str);
-            }
-          }
-          pageIdx = buildPdfPageSearchIndex(pageNum, itemStrings);
-          this.searchIndexCache.set(pageNum, pageIdx);
-        } catch {
-          pageIdx = buildPdfPageSearchIndex(pageNum, []);
-          this.searchIndexCache.set(pageNum, pageIdx);
         }
       }
 
-      const pageHits = searchPdfPageIndex(pageIdx, trimmed);
-      for (const hit of pageHits) {
-        const matchIndex = collected.length;
-        collected.push({
-          ...hit,
-          id: `m-${pageNum}-${matchIndex}`,
-          matchIndex,
-        });
+      this.searchMatches = [...collected];
+      this.searchIndexProgress = batchEnd / totalPages;
+      if (this.activeSearchIndex === -1 && this.searchMatches.length > 0) {
+        this.activeSearchIndex = pickInitialPdfSearchMatchIndex(
+          this.searchMatches,
+          anchorPage,
+          batchEnd === totalPages,
+        );
       }
-
-      if (pageNum % BATCH_SIZE === 0 || pageNum === totalPages) {
-        this.searchMatches = [...collected];
-        this.searchIndexProgress = pageNum / totalPages;
-        if (this.activeSearchIndex === -1 && this.searchMatches.length > 0) {
-          // Prefer first match on or after current reading page
-          const firstAhead = this.searchMatches.findIndex((m) => m.pageNumber >= this.currentPage);
-          this.activeSearchIndex = firstAhead !== -1 ? firstAhead : 0;
-        }
-        this.emitSearchState();
-        if (pageNum < totalPages) {
-          await new Promise<void>((r) => setTimeout(r, 0));
-        }
+      this.emitSearchState();
+      if (batchEnd < totalPages) {
+        await new Promise<void>((r) => setTimeout(r, 0));
       }
     }
 
     if (this.destroyed || ac.signal.aborted) return;
+    if (this.activeSearchIndex === -1 && this.searchMatches.length > 0) {
+      this.activeSearchIndex = pickInitialPdfSearchMatchIndex(this.searchMatches, anchorPage, true);
+    }
     this.isSearching = false;
     this.searchIndexProgress = 1;
     this.refreshAllRenderedSearchHighlights();
@@ -828,6 +888,92 @@ export class PdfReaderEngine {
       }
     }
     slot.searchLayerEl.appendChild(fragment);
+  }
+
+  setAnnotations(list: AnnotationRecord[]): void {
+    this.annotations = list;
+    this.refreshAllRenderedHighlights();
+  }
+
+  private refreshAllRenderedHighlights(): void {
+    for (const slot of this.slots) {
+      if (slot.renderedWidth > 0) {
+        this.renderHighlightsForSlot(slot);
+      }
+    }
+  }
+
+  private renderHighlightsForSlot(slot: PageSlot): void {
+    slot.highlightLayerEl.replaceChildren();
+    const pageHighlights = this.annotations.filter(
+      (a) => a.kind === 'highlight' && a.pageNumber === slot.pageNumber,
+    );
+    if (pageHighlights.length === 0) return;
+
+    const fragment = document.createDocumentFragment();
+    for (const ann of pageHighlights) {
+      const rects = parseAnnotationRects(ann.rectsJson);
+      for (const r of rects) {
+        const box = document.createElement('div');
+        box.className = 'pdf-highlight-rect';
+        box.dataset.annotationId = ann.id;
+        box.dataset.color = ann.color;
+        box.style.left = `${r.leftPct.toFixed(3)}%`;
+        box.style.top = `${r.topPct.toFixed(3)}%`;
+        box.style.width = `${r.widthPct.toFixed(3)}%`;
+        box.style.height = `${r.heightPct.toFixed(3)}%`;
+        fragment.appendChild(box);
+      }
+    }
+    slot.highlightLayerEl.appendChild(fragment);
+  }
+
+  getSelectionHighlightInput(): SelectionHighlightDraft | null {
+    if (this.destroyed || !this.scrollEl || !this.pdfDoc) return null;
+    const selection = document.getSelection();
+    if (!isSelectionInsideContainer(selection, this.scrollEl) || !selection || selection.rangeCount === 0) {
+      return null;
+    }
+    const quote = normalizePdfText(selection.toString()).trim();
+    if (!quote) return null;
+
+    const range = selection.getRangeAt(0);
+    const startNode = range.startContainer;
+    const startEl = startNode instanceof Element ? startNode : startNode.parentElement;
+    const slotEl = startEl?.closest<HTMLElement>('.pdf-page-slot') ?? null;
+    const pageNum = Number(slotEl?.dataset.pageNumber) || this.currentPage;
+    const slot = this.slots[pageNum - 1];
+    if (!slot) return null;
+
+    const rects = computeSelectionStageRects(range, slot.stageEl);
+    if (rects.length === 0) return null;
+
+    const yRatio = Math.max(0, Math.min(1, rects[0].topPct / 100));
+    const anchor = encodePdfAnchor(slot.pageNumber, yRatio);
+    const chapterLabel =
+      this.findActiveOutlineEntry(slot.pageNumber)?.label ?? `Page ${slot.pageNumber}`;
+
+    return {
+      anchor,
+      pageNumber: slot.pageNumber,
+      chapterLabel,
+      quote,
+      rectsJson: JSON.stringify(rects),
+    };
+  }
+
+  getCurrentBookmarkTarget(): BookmarkAnchorDraft | null {
+    if (!this.pdfDoc) return null;
+    const yRatio = this.computeCurrentPageYRatio(this.currentPage);
+    const anchor = encodePdfAnchor(this.currentPage, yRatio);
+    const chapterLabel =
+      this.findActiveOutlineEntry(this.currentPage)?.label ?? `Page ${this.currentPage}`;
+    return {
+      anchor,
+      pageNumber: this.currentPage,
+      chapterLabel,
+      quote: '',
+    };
   }
 
   private triggerFocusPulse(pageNumber: number, yRatio: number): void {
@@ -1198,6 +1344,7 @@ export class PdfReaderEngine {
     this.activeTextLayers.clear();
     this.outlineDestMap.clear();
     this.outlinePageIndex = [];
+    this.annotations = [];
     this.searchAc?.abort();
     this.searchAc = null;
     this.searchIndexCache.clear();
@@ -1563,6 +1710,7 @@ export class PdfReaderEngine {
       slot.renderedCropKey = cropKey;
       slot.renderTask = null;
       this.renderedPages.add(pageNumber);
+      this.renderHighlightsForSlot(slot);
 
       // Two-stage decoupling: Canvas is already crisp & visible; hydrate TextLayer + LinkLayer
       // asynchronously so the render scheduler immediately frees a slot for adjacent visible pages.
@@ -1689,6 +1837,7 @@ export class PdfReaderEngine {
         slot.canvas.height = 0;
         delete slot.el.dataset.rendered;
         slot.textLayerEl.replaceChildren();
+        slot.highlightLayerEl.replaceChildren();
         slot.searchLayerEl.replaceChildren();
         slot.linkLayerEl.replaceChildren();
         slot.textDivs = [];
@@ -1786,6 +1935,45 @@ export class PdfReaderEngine {
           event.clipboardData.setData('text/plain', cleaned);
           event.preventDefault();
           this.options.onTextCopied?.('standard');
+        }
+      },
+      { signal },
+    );
+
+    // Non-invasive hit-test for clicking persisted PDF highlights without blocking text selection
+    scrollEl.addEventListener(
+      'click',
+      (event: MouseEvent) => {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+          return;
+        }
+        const sel = document.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+
+        const targetEl = event.target as HTMLElement | null;
+        if (targetEl?.closest('a')) return;
+        const slotEl = targetEl?.closest<HTMLElement>('.pdf-page-slot') ?? null;
+        if (!slotEl) return;
+        const pageNumber = Number(slotEl.dataset.pageNumber);
+        const slot = this.slots[pageNumber - 1];
+        if (!slot) return;
+
+        const boxes = slot.highlightLayerEl.querySelectorAll<HTMLElement>('.pdf-highlight-rect');
+        for (let i = 0; i < boxes.length; i++) {
+          const box = boxes[i];
+          const r = box.getBoundingClientRect();
+          if (
+            event.clientX >= r.left &&
+            event.clientX <= r.right &&
+            event.clientY >= r.top &&
+            event.clientY <= r.bottom
+          ) {
+            const id = box.dataset.annotationId;
+            if (id) {
+              this.options.onAnnotationClick?.(id, r);
+              return;
+            }
+          }
         }
       },
       { signal },

@@ -1,13 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
-import { Search, X } from 'lucide-react';
+import {
+  Bookmark,
+  Check,
+  Copy,
+  Download,
+  Highlighter,
+  Pencil,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { BookFormat } from '../../types/library';
 import type { TocItem } from '../../types/reader';
+import { getHighlightColorSpec, type AnnotationRecord } from '../../engine/annotations';
 import { SPRING_SMOOTH, SPRING_SNAPPY, TWEEN_EXIT, TWEEN_FADE } from '../../styles/motion';
 import { PdfThumbnailGrid, type ThumbnailRenderFn } from './PdfThumbnailGrid';
 import styles from './TocDrawer.module.css';
 
-type DrawerTab = 'contents' | 'thumbnails';
+type DrawerTab = 'contents' | 'thumbnails' | 'notes';
+type NotesFilter = 'all' | 'highlight' | 'bookmark';
 
 interface TocDrawerProps {
   open: boolean;
@@ -17,9 +29,15 @@ interface TocDrawerProps {
   totalPages?: number;
   currentPage?: number;
   pageLabels?: string[] | null;
+  annotations?: AnnotationRecord[];
   onRenderThumbnail?: ThumbnailRenderFn;
   onSelect: (href: string) => void;
   onSelectPage?: (pageNumber: number) => void;
+  onSelectAnnotation?: (annotation: AnnotationRecord) => void;
+  onEditAnnotation?: (annotation: AnnotationRecord, rect: DOMRect) => void;
+  onDeleteAnnotation?: (id: string) => void;
+  onCopyAnnotationsMd?: () => Promise<boolean>;
+  onExportAnnotationsMd?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -104,14 +122,22 @@ export function TocDrawer({
   totalPages = 0,
   currentPage = 1,
   pageLabels = null,
+  annotations = [],
   onRenderThumbnail,
   onSelect,
   onSelectPage,
+  onSelectAnnotation,
+  onEditAnnotation,
+  onDeleteAnnotation,
+  onCopyAnnotationsMd,
+  onExportAnnotationsMd,
   onClose,
 }: TocDrawerProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState('');
   const [activeTab, setActiveTab] = useState<DrawerTab>('contents');
+  const [notesFilter, setNotesFilter] = useState<NotesFilter>('all');
+  const [copiedMd, setCopiedMd] = useState(false);
 
   const supportsThumbnails =
     bookFormat === 'pdf' && totalPages > 0 && Boolean(onRenderThumbnail && onSelectPage);
@@ -119,16 +145,21 @@ export function TocDrawer({
   useEffect(() => {
     if (!open) {
       setQuery('');
+      setCopiedMd(false);
       return;
     }
-    if (supportsThumbnails && items.length === 0) {
-      setActiveTab('thumbnails');
-    } else if (!supportsThumbnails) {
+    if (activeTab === 'thumbnails' && !supportsThumbnails) {
       setActiveTab('contents');
+    } else if (supportsThumbnails && items.length === 0 && activeTab === 'contents') {
+      setActiveTab('thumbnails');
     }
-  }, [open, supportsThumbnails, items.length]);
+  }, [open, supportsThumbnails, items.length, activeTab]);
 
   const filteredItems = useMemo(() => filterTocTree(items, query), [items, query]);
+  const filteredAnnotations = useMemo(() => {
+    if (notesFilter === 'all') return annotations;
+    return annotations.filter((a) => a.kind === notesFilter);
+  }, [annotations, notesFilter]);
 
   useEffect(() => {
     if (!open || activeTab !== 'contents' || query || !bodyRef.current) return;
@@ -138,6 +169,24 @@ export function TocDrawer({
     });
     return () => cancelAnimationFrame(raf);
   }, [open, activeTab, activeHref, query]);
+
+  const tabs: Array<{ id: DrawerTab; label: string }> = supportsThumbnails
+    ? [
+        { id: 'contents', label: 'Contents' },
+        { id: 'thumbnails', label: 'Pages' },
+        { id: 'notes', label: annotations.length > 0 ? `Notes (${annotations.length})` : 'Notes' },
+      ]
+    : [
+        { id: 'contents', label: 'Contents' },
+        { id: 'notes', label: annotations.length > 0 ? `Notes (${annotations.length})` : 'Notes' },
+      ];
+
+  const headingTitle =
+    activeTab === 'thumbnails'
+      ? 'Pages'
+      : activeTab === 'notes'
+        ? 'Bookmarks & Notes'
+        : 'Contents';
 
   return (
     <AnimatePresence>
@@ -156,15 +205,13 @@ export function TocDrawer({
             key="toc-drawer"
             className={styles.drawer}
             role="dialog"
-            aria-label={activeTab === 'thumbnails' ? 'Page Thumbnails' : 'Table of Contents'}
+            aria-label={headingTitle}
             initial={{ opacity: 0, x: -24, scale: 0.985 }}
             animate={{ opacity: 1, x: 0, scale: 1, transition: SPRING_SMOOTH }}
             exit={{ opacity: 0, x: -18, scale: 0.985, transition: TWEEN_EXIT }}
           >
             <div className={styles.header}>
-              <h2 className={styles.heading}>
-                {activeTab === 'thumbnails' ? 'Pages' : 'Contents'}
-              </h2>
+              <h2 className={styles.heading}>{headingTitle}</h2>
               <button
                 type="button"
                 className={styles.closeBtn}
@@ -175,36 +222,32 @@ export function TocDrawer({
               </button>
             </div>
 
-            {supportsThumbnails && (
-              <div className={styles.tabSwitchWrap}>
-                <div className={styles.tabTrack} role="tablist" aria-label="Sidebar view">
-                  {(['contents', 'thumbnails'] as const).map((tab) => {
-                    const active = activeTab === tab;
-                    return (
-                      <button
-                        key={tab}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        className={`${styles.tabBtn} ${active ? styles.tabBtnActive : ''}`}
-                        onClick={() => setActiveTab(tab)}
-                      >
-                        {active && (
-                          <m.span
-                            layoutId="toc-mode-pill"
-                            className={styles.tabPill}
-                            transition={SPRING_SNAPPY}
-                          />
-                        )}
-                        <span className={styles.tabLabel}>
-                          {tab === 'contents' ? 'Contents' : 'Thumbnails'}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+            <div className={styles.tabSwitchWrap}>
+              <div className={styles.tabTrack} role="tablist" aria-label="Sidebar view">
+                {tabs.map((tab) => {
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      className={`${styles.tabBtn} ${active ? styles.tabBtnActive : ''}`}
+                      onClick={() => setActiveTab(tab.id)}
+                    >
+                      {active && (
+                        <m.span
+                          layoutId="toc-mode-pill"
+                          className={styles.tabPill}
+                          transition={SPRING_SNAPPY}
+                        />
+                      )}
+                      <span className={styles.tabLabel}>{tab.label}</span>
+                    </button>
+                  );
+                })}
               </div>
-            )}
+            </div>
 
             {activeTab === 'contents' && items.length > 0 && (
               <div className={styles.searchBar}>
@@ -237,6 +280,59 @@ export function TocDrawer({
               </div>
             )}
 
+            {activeTab === 'notes' && (
+              <div className={styles.notesToolbar}>
+                <div className={styles.notesFilterRow} role="tablist" aria-label="Filter notes">
+                  {(['all', 'highlight', 'bookmark'] as NotesFilter[]).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      role="tab"
+                      aria-selected={notesFilter === f}
+                      className={`${styles.filterPill} ${
+                        notesFilter === f ? styles.filterPillActive : ''
+                      }`}
+                      onClick={() => setNotesFilter(f)}
+                    >
+                      {f === 'all' ? 'All' : f === 'highlight' ? 'Highlights' : 'Bookmarks'}
+                    </button>
+                  ))}
+                </div>
+
+                {annotations.length > 0 && (onCopyAnnotationsMd || onExportAnnotationsMd) && (
+                  <div className={styles.exportRow}>
+                    {onCopyAnnotationsMd && (
+                      <button
+                        type="button"
+                        className={styles.exportBtn}
+                        onClick={() => {
+                          void onCopyAnnotationsMd().then((ok) => {
+                            if (ok) {
+                              setCopiedMd(true);
+                              setTimeout(() => setCopiedMd(false), 1400);
+                            }
+                          });
+                        }}
+                      >
+                        {copiedMd ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{copiedMd ? 'Copied MD' : 'Copy MD'}</span>
+                      </button>
+                    )}
+                    {onExportAnnotationsMd && (
+                      <button
+                        type="button"
+                        className={styles.exportBtn}
+                        onClick={() => void onExportAnnotationsMd()}
+                      >
+                        <Download size={12} />
+                        <span>Export .md</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className={styles.divider} aria-hidden="true" />
 
             <div ref={bodyRef} className={styles.body}>
@@ -251,6 +347,96 @@ export function TocDrawer({
                   onRenderThumbnail={onRenderThumbnail}
                   onSelectPage={onSelectPage}
                 />
+              ) : activeTab === 'notes' ? (
+                filteredAnnotations.length === 0 ? (
+                  <p className={styles.empty}>
+                    {annotations.length === 0
+                      ? 'Select text to highlight or press Ctrl+D to add a bookmark.'
+                      : 'No matching bookmarks or highlights.'}
+                  </p>
+                ) : (
+                  <div className={styles.notesList}>
+                    {filteredAnnotations.map((ann) => {
+                      const isBookmark = ann.kind === 'bookmark';
+                      const colorSpec = getHighlightColorSpec(ann.color);
+                      const locText =
+                        ann.chapterLabel ||
+                        (bookFormat === 'pdf' && ann.pageNumber
+                          ? `Page ${ann.pageNumber}`
+                          : ann.pageNumber !== null
+                            ? `Section ${ann.pageNumber + 1}`
+                            : 'Bookmark');
+
+                      return (
+                        <div
+                          key={ann.id}
+                          className={styles.noteCard}
+                          style={{
+                            borderLeftColor: isBookmark
+                              ? 'var(--chrome-accent)'
+                              : colorSpec.accentBorder,
+                          }}
+                          onClick={() => onSelectAnnotation?.(ann)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectAnnotation?.(ann);
+                            }
+                          }}
+                        >
+                          <div className={styles.noteCardTop}>
+                            <span className={styles.noteLoc} title={locText}>
+                              {isBookmark ? (
+                                <Bookmark size={11} />
+                              ) : (
+                                <Highlighter size={11} style={{ color: colorSpec.accentBorder }} />
+                              )}
+                              <span>{locText}</span>
+                            </span>
+                            <div className={styles.noteActions}>
+                              {!isBookmark && onEditAnnotation && (
+                                <button
+                                  type="button"
+                                  className={styles.noteActionBtn}
+                                  title="Edit note"
+                                  aria-label="Edit note"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEditAnnotation(
+                                      ann,
+                                      (e.currentTarget as HTMLElement).getBoundingClientRect(),
+                                    );
+                                  }}
+                                >
+                                  <Pencil size={11} />
+                                </button>
+                              )}
+                              {onDeleteAnnotation && (
+                                <button
+                                  type="button"
+                                  className={styles.noteActionBtn}
+                                  title="Delete"
+                                  aria-label="Delete"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onDeleteAnnotation(ann.id);
+                                  }}
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {ann.quote && <p className={styles.noteQuote}>{ann.quote}</p>}
+                          {ann.note && <p className={styles.noteText}>{ann.note}</p>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
               ) : items.length === 0 ? (
                 <p className={styles.empty}>This book has no table of contents entries.</p>
               ) : filteredItems.length === 0 ? (

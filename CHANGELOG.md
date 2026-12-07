@@ -2,6 +2,30 @@
 
 All notable user-facing changes to **EPUB Reader** are documented in this file.
 
+## [v2.6.0] - 2026-12-07
+
+### Added
+- **Bookshelf Folders (Shelves / Collections)**: Organize books into custom color-coded shelves alongside built-in **All** and **Uncategorized** views. Supports inline shelf creation, renaming, recoloring, and safe deletion (moving books back to Uncategorized), card menu **Move to Folder**, smooth pointer drag-to-folder, and recursive drag-and-drop import of files and directories straight into the active folder.
+- **Bookmarks, Highlights & Markdown Notes Export**:
+  - Added one-click / `Ctrl+D` bookmarks (`TopBar` toggle) and 4-color soft text highlights (`amber`, `sage`, `sky`, `rose`) with editable notes for both **EPUB** (via `foliate-js` SVG Overlayer) and **PDF** (via scalable percentage overlay layers).
+  - Added a **Notes** tab in the TOC drawer with type filtering, click-to-jump navigation, clipboard **Copy MD**, and **Export `.md`** file saving.
+- **Edit Book Info & Custom Covers**: Added an **Edit Info** modal on book cards to update title, author, folder assignment, and reading status (`Unread` / `Reading` / `Finished`), reset reading progress, and set or clear custom cover images stored in versioned cache without modifying original `.epub`/`.pdf` files. Manual metadata edits are automatically preserved across future library rescans.
+
+### Fixed
+- **PDF Search Initial Match Selection**: Stopped locking `activeSearchIndex` to `0` on early search batches so searches reliably prioritize matches at or after the current reading page.
+- **Windows File-Handle Invalidation on Overwrite**: Invalidated cached file handles in `BookFileHandleCache` before replacing managed library files during scan, import, drag-drop, or external file open.
+- **Transactional Book Deletion Cleanup**: `delete_book` now cleans up orphaned `annotations`, per-book `settings`, and `ai_cache` rows atomically inside a SQLite transaction.
+- **Debounced Settings & Out-of-Order IPC Protection**: Added 160ms debouncing for continuous sliders, monotonic `persistSeq` guards against stale IPC responses, `flushPendingSettings()` on unmount/exit, and stabilized the `ReaderPage` book-open effect via `bookLastCfiRef`.
+- **AI Auto-Translate Re-Selection**: Cleared `lastAutoTranslatedKeyRef` when text selection becomes empty so re-selecting the same passage triggers translation again.
+- **Recursive Directory Drop Import**: Bookshelf drag-and-drop now recursively imports folders alongside `.epub`/`.pdf` files and reports imported/skipped counts via toast notifications.
+
+### Performance
+- **Fast Large-PDF Metadata Extraction**: `pdf_meta.rs` scans head and tail 512 KiB windows first and falls back to full-file reads only if neither title nor author is found.
+- **Bounded Concurrent PDF Search**: `PdfReaderEngine.search()` extracts page text with bounded 4-page concurrency.
+- **PDF Thumbnail Grid Memory Cap**: Memoized `PdfThumbnailItem` and evicted offscreen thumbnail canvases past a 48-canvas cap.
+- **Coalesced EPUB Image Load Layout Sync**: Coalesced multiple image `load` events per chapter via a single `requestAnimationFrame`.
+- **SQLite Path/Shelf Indexes & In-Place Store Updates**: Added `LOWER(file_path)`, `LOWER(source_path)`, and `shelf_id` indexes in SQLite and patched `books` state in place after edits, moves, and imports.
+
 ## [v2.5.1] - 2026-12-06
 
 ### Fixed & Improved

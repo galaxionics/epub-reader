@@ -112,6 +112,12 @@ declare module '*vendor/foliate-js/view.js' {
       drawOptions?: Record<string, unknown>;
     }): AsyncGenerator<FoliateSearchYield, void, unknown>;
     clearSearch(): void;
+    getCFI(index: number, range?: Range | null): string;
+    addAnnotation(
+      annotation: { value: string; [key: string]: unknown },
+      remove?: boolean,
+    ): Promise<{ index: number; label: string } | undefined>;
+    deleteAnnotation(annotation: { value: string; [key: string]: unknown }): Promise<unknown>;
   }
 
   export const makeBook: (file: File | string | unknown) => Promise<FoliateBook>;

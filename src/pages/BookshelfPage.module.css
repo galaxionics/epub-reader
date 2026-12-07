@@ -445,6 +445,33 @@
   color: var(--chrome-fg-muted);
 }
 
+.dragGhost {
+  position: fixed;
+  z-index: 70;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 240px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in oklch, var(--chrome-accent) 45%, var(--glass-border));
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow-md);
+  color: var(--chrome-fg);
+  font-size: 12px;
+  font-weight: 600;
+  transform: translate(12px, 12px);
+}
+
+.dragGhostTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (max-width: 960px) {
   .header {
     padding: 8px 14px;

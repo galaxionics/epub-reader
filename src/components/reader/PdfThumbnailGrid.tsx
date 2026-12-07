@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import styles from './PdfThumbnailGrid.module.css';
 
 export type ThumbnailRenderFn = (
@@ -17,6 +17,51 @@ interface PdfThumbnailGridProps {
 }
 
 const MAX_CONCURRENT_THUMBS = 2;
+const MAX_CACHED_THUMB_CANVASES = 48;
+
+interface PdfThumbnailItemProps {
+  pageNumber: number;
+  active: boolean;
+  label: string;
+  registerCanvas: (pageNumber: number, canvas: HTMLCanvasElement | null) => void;
+  registerReadySetter: (pageNumber: number, setter: ((ready: boolean) => void) | null) => void;
+  onSelectPage: (pageNumber: number) => void;
+}
+
+const PdfThumbnailItem = memo(function PdfThumbnailItem({
+  pageNumber,
+  active,
+  label,
+  registerCanvas,
+  registerReadySetter,
+  onSelectPage,
+}: PdfThumbnailItemProps) {
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    registerReadySetter(pageNumber, setReady);
+    return () => registerReadySetter(pageNumber, null);
+  }, [pageNumber, registerReadySetter]);
+
+  return (
+    <button
+      type="button"
+      className={`${styles.thumbBtn} ${active ? styles.thumbActive : ''}`}
+      data-thumb-page={pageNumber}
+      data-thumb-active={active ? 'true' : undefined}
+      onClick={() => onSelectPage(pageNumber)}
+      title={`Jump to Page ${label}`}
+    >
+      <div className={styles.paperFrame}>
+        <canvas
+          ref={(el) => registerCanvas(pageNumber, el)}
+          className={`${styles.canvas} ${ready ? styles.canvasReady : ''}`}
+        />
+      </div>
+      <span className={styles.pageBadge}>{label}</span>
+    </button>
+  );
+});
 
 export function PdfThumbnailGrid({
   totalPages,
@@ -27,14 +72,34 @@ export function PdfThumbnailGrid({
 }: PdfThumbnailGridProps) {
   const gridRef = useRef<HTMLDivElement | null>(null);
   const canvasMapRef = useRef(new Map<number, HTMLCanvasElement>());
+  const readySetterMapRef = useRef(new Map<number, (ready: boolean) => void>());
+  const visibleSetRef = useRef(new Set<number>());
   const renderedSetRef = useRef(new Set<number>());
+  const renderedOrderRef = useRef<number[]>([]);
   const queuedSetRef = useRef(new Set<number>());
   const queueRef = useRef<number[]>([]);
   const activeCountRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const [renderedVersion, setRenderedVersion] = useState(0);
 
-  // Scroll active page thumbnail into view when mounted
+  const registerCanvas = useRef((pageNumber: number, canvas: HTMLCanvasElement | null) => {
+    if (canvas) {
+      canvasMapRef.current.set(pageNumber, canvas);
+    } else {
+      canvasMapRef.current.delete(pageNumber);
+    }
+  }).current;
+
+  const registerReadySetter = useRef(
+    (pageNumber: number, setter: ((ready: boolean) => void) | null) => {
+      if (setter) {
+        readySetterMapRef.current.set(pageNumber, setter);
+      } else {
+        readySetterMapRef.current.delete(pageNumber);
+      }
+    },
+  ).current;
+
+  // Scroll active page thumbnail into view when mounted or currentPage changes
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       const el = gridRef.current?.querySelector<HTMLElement>('[data-thumb-active="true"]');
@@ -43,24 +108,43 @@ export function PdfThumbnailGrid({
     return () => cancelAnimationFrame(raf);
   }, [currentPage]);
 
-  // Lazy IntersectionObserver + bounded concurrency render queue
+  // Lazy IntersectionObserver + bounded concurrency + bounded canvas memory eviction
   useEffect(() => {
     const rootEl = gridRef.current;
     if (!rootEl || totalPages <= 0) return;
 
     const ac = new AbortController();
     abortRef.current = ac;
+    visibleSetRef.current.clear();
     renderedSetRef.current.clear();
+    renderedOrderRef.current = [];
     queuedSetRef.current.clear();
     queueRef.current = [];
     activeCountRef.current = 0;
+
+    const evictOldestOffscreenIfNeeded = () => {
+      while (renderedOrderRef.current.length > MAX_CACHED_THUMB_CANVASES) {
+        const victimIdx = renderedOrderRef.current.findIndex(
+          (p) => !visibleSetRef.current.has(p),
+        );
+        if (victimIdx === -1) break;
+        const [victimPage] = renderedOrderRef.current.splice(victimIdx, 1);
+        renderedSetRef.current.delete(victimPage);
+        const canvas = canvasMapRef.current.get(victimPage);
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        readySetterMapRef.current.get(victimPage)?.(false);
+      }
+    };
 
     const pump = () => {
       if (ac.signal.aborted) return;
       while (activeCountRef.current < MAX_CONCURRENT_THUMBS && queueRef.current.length > 0) {
         const pageNum = queueRef.current.shift()!;
         queuedSetRef.current.delete(pageNum);
-        if (renderedSetRef.current.has(pageNum)) continue;
+        if (renderedSetRef.current.has(pageNum) || !visibleSetRef.current.has(pageNum)) continue;
         const canvas = canvasMapRef.current.get(pageNum);
         if (!canvas) continue;
 
@@ -69,7 +153,9 @@ export function PdfThumbnailGrid({
           .then((ok) => {
             if (ok && !ac.signal.aborted) {
               renderedSetRef.current.add(pageNum);
-              setRenderedVersion((v) => v + 1);
+              renderedOrderRef.current.push(pageNum);
+              readySetterMapRef.current.get(pageNum)?.(true);
+              evictOldestOffscreenIfNeeded();
             }
           })
           .catch(() => {})
@@ -83,13 +169,17 @@ export function PdfThumbnailGrid({
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const pageNum = Number((entry.target as HTMLElement).dataset.thumbPage);
-          if (!pageNum || renderedSetRef.current.has(pageNum) || queuedSetRef.current.has(pageNum)) {
-            continue;
+          if (!pageNum) continue;
+          if (entry.isIntersecting) {
+            visibleSetRef.current.add(pageNum);
+            if (!renderedSetRef.current.has(pageNum) && !queuedSetRef.current.has(pageNum)) {
+              queuedSetRef.current.add(pageNum);
+              queueRef.current.push(pageNum);
+            }
+          } else {
+            visibleSetRef.current.delete(pageNum);
           }
-          queuedSetRef.current.add(pageNum);
-          queueRef.current.push(pageNum);
         }
         pump();
       },
@@ -108,48 +198,33 @@ export function PdfThumbnailGrid({
       observer.disconnect();
       queueRef.current = [];
       queuedSetRef.current.clear();
+      visibleSetRef.current.clear();
     };
   }, [totalPages, onRenderThumbnail]);
 
-  // Reference renderedVersion to trigger crisp fade-in class update
-  void renderedVersion;
-
-  const pages = Array.from({ length: totalPages }, (_, idx) => idx + 1);
+  const pages = useMemo(
+    () => Array.from({ length: totalPages }, (_, idx) => idx + 1),
+    [totalPages],
+  );
 
   return (
     <div ref={gridRef} className={styles.grid} aria-label="Page Thumbnails">
       {pages.map((pageNum) => {
-        const active = pageNum === currentPage;
-        const isReady = renderedSetRef.current.has(pageNum);
         const label =
           pageLabels && pageLabels[pageNum - 1] && pageLabels[pageNum - 1] !== String(pageNum)
             ? `${pageLabels[pageNum - 1]} (${pageNum})`
             : String(pageNum);
 
         return (
-          <button
+          <PdfThumbnailItem
             key={pageNum}
-            type="button"
-            className={`${styles.thumbBtn} ${active ? styles.thumbActive : ''}`}
-            data-thumb-page={pageNum}
-            data-thumb-active={active ? 'true' : undefined}
-            onClick={() => onSelectPage(pageNum)}
-            title={`Jump to Page ${label}`}
-          >
-            <div className={styles.paperFrame}>
-              <canvas
-                ref={(el) => {
-                  if (el) {
-                    canvasMapRef.current.set(pageNum, el);
-                  } else {
-                    canvasMapRef.current.delete(pageNum);
-                  }
-                }}
-                className={`${styles.canvas} ${isReady ? styles.canvasReady : ''}`}
-              />
-            </div>
-            <span className={styles.pageBadge}>{label}</span>
-          </button>
+            pageNumber={pageNum}
+            active={pageNum === currentPage}
+            label={label}
+            registerCanvas={registerCanvas}
+            registerReadySetter={registerReadySetter}
+            onSelectPage={onSelectPage}
+          />
         );
       })}
     </div>

@@ -80,3 +80,30 @@
 .toastIcon {
   color: var(--chrome-accent);
 }
+
+.colorGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 5px;
+}
+
+.colorDotBtn {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.72);
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.14);
+  padding: 0;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-spring), box-shadow 120ms ease;
+}
+
+.colorDotBtn:hover {
+  transform: scale(1.22);
+  box-shadow: 0 0 0 1.5px var(--chrome-fg);
+}
+
+.colorDotBtn:active {
+  transform: scale(0.95);
+}

@@ -38,8 +38,55 @@ pub fn validate_pdf_file(pdf_path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+fn read_head_tail_window(file: &mut File, len: u64) -> AppResult<Vec<u8>> {
+    if len <= (PARTIAL_WINDOW_BYTES * 2) as u64 {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+
+    let mut head = vec![0u8; PARTIAL_WINDOW_BYTES];
+    file.seek(SeekFrom::Start(0))?;
+    let head_n = file.read(&mut head)?;
+    head.truncate(head_n);
+
+    let mut tail = vec![0u8; PARTIAL_WINDOW_BYTES];
+    let tail_start = len.saturating_sub(PARTIAL_WINDOW_BYTES as u64);
+    file.seek(SeekFrom::Start(tail_start))?;
+    let tail_n = file.read(&mut tail)?;
+    tail.truncate(tail_n);
+
+    head.extend_from_slice(&tail);
+    Ok(head)
+}
+
+fn scan_pdf_bytes_for_metadata(data: &[u8]) -> (Option<String>, Option<String>) {
+    let (xmp_title, xmp_author) = extract_xmp_metadata(data);
+    let (mut info_title, mut info_author) = extract_pdf_info_dict_fields(data);
+
+    // Modern PDF 1.5+ producers (e.g. MiKTeX-dvipdfmx / XeTeX) often store the /Info
+    // dictionary inside a FlateDecode-compressed /ObjStm object stream.
+    if info_title.is_none() || info_author.is_none() {
+        let (stm_title, stm_author) = extract_info_from_object_streams(data);
+        if info_title.is_none() {
+            info_title = stm_title;
+        }
+        if info_author.is_none() {
+            info_author = stm_author;
+        }
+    }
+
+    (
+        xmp_title.or(info_title).filter(|s| !s.is_empty()),
+        xmp_author.or(info_author).filter(|s| !s.is_empty()),
+    )
+}
+
 /// Zero-copy read-only metadata extraction for PDF files (supports Chinese UTF-16BE BOM,
 /// UTF-8 XMP metadata streams, and standard PDFDocEncoding strings).
+/// Always scans the head+tail 512 KiB windows first; only falls back to full-file scanning
+/// (up to 48 MiB) when neither title nor author was found in the boundary windows.
 pub fn extract_pdf_metadata(pdf_path: &Path) -> AppResult<ExtractedPdfMeta> {
     validate_pdf_file(pdf_path)?;
 
@@ -54,46 +101,24 @@ pub fn extract_pdf_metadata(pdf_path: &Path) -> AppResult<ExtractedPdfMeta> {
     let mut file = File::open(pdf_path)?;
     let len = file.metadata()?.len();
 
-    let data = if len <= MAX_FULL_SCAN_BYTES {
-        let mut buf = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut buf)?;
-        buf
-    } else {
-        // For very large PDFs, inspect head + tail windows where XMP & Info dicts reside
-        let mut head = vec![0u8; PARTIAL_WINDOW_BYTES];
-        let head_n = file.read(&mut head)?;
-        head.truncate(head_n);
+    let window_data = read_head_tail_window(&mut file, len)?;
+    let (mut best_title, mut best_author) = scan_pdf_bytes_for_metadata(&window_data);
 
-        let mut tail = vec![0u8; PARTIAL_WINDOW_BYTES];
-        let tail_start = len.saturating_sub(PARTIAL_WINDOW_BYTES as u64);
-        file.seek(SeekFrom::Start(tail_start))?;
-        let tail_n = file.read(&mut tail)?;
-        tail.truncate(tail_n);
-
-        head.extend_from_slice(&tail);
-        head
-    };
-
-    let (xmp_title, xmp_author) = extract_xmp_metadata(&data);
-    let (mut info_title, mut info_author) = extract_pdf_info_dict_fields(&data);
-
-    // Modern PDF 1.5+ producers (e.g. MiKTeX-dvipdfmx / XeTeX) often store the /Info
-    // dictionary inside a FlateDecode-compressed /ObjStm object stream.
-    if info_title.is_none() || info_author.is_none() {
-        let (stm_title, stm_author) = extract_info_from_object_streams(&data);
-        if info_title.is_none() {
-            info_title = stm_title;
-        }
-        if info_author.is_none() {
-            info_author = stm_author;
-        }
+    if best_title.is_none()
+        && best_author.is_none()
+        && len > (PARTIAL_WINDOW_BYTES * 2) as u64
+        && len <= MAX_FULL_SCAN_BYTES
+    {
+        let mut full_data = Vec::with_capacity(len as usize);
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut full_data)?;
+        let (full_title, full_author) = scan_pdf_bytes_for_metadata(&full_data);
+        best_title = full_title;
+        best_author = full_author;
     }
 
-    let title = xmp_title
-        .or(info_title)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_title);
-    let author = xmp_author.or(info_author).unwrap_or_default();
+    let title = best_title.unwrap_or(fallback_title);
+    let author = best_author.unwrap_or_default();
 
     Ok(ExtractedPdfMeta { title, author })
 }
@@ -628,6 +653,38 @@ mod tests {
         std::fs::write(&bad, b"hello world").unwrap();
         let err = extract_pdf_metadata(&bad).unwrap_err();
         assert_eq!(err.code(), "INVALID_PDF");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_pdf_fast_head_tail_window_and_interior_fallback() {
+        let root = std::env::temp_dir().join(format!("pdf_large_window_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Metadata in tail window (> 1 MiB) -> fast head+tail path succeeds
+        let tail_pdf = root.join("tail_meta.pdf");
+        let mut tail_bytes = Vec::with_capacity(1_300_000);
+        tail_bytes.extend_from_slice(b"%PDF-1.7\n");
+        tail_bytes.resize(1_250_000, b' ');
+        tail_bytes.extend_from_slice(b"\n<< /Title (Tail Fast Title) /Author (Ada) >>\n%%EOF");
+        std::fs::write(&tail_pdf, &tail_bytes).unwrap();
+        let tail_meta = extract_pdf_metadata(&tail_pdf).unwrap();
+        assert_eq!(tail_meta.title, "Tail Fast Title");
+        assert_eq!(tail_meta.author, "Ada");
+
+        // 2. Metadata only in middle (> 512 KiB from start and > 512 KiB from end) -> fallback path
+        let mid_pdf = root.join("mid_meta.pdf");
+        let mut mid_bytes = Vec::with_capacity(1_300_000);
+        mid_bytes.extend_from_slice(b"%PDF-1.7\n");
+        mid_bytes.resize(650_000, b' ');
+        mid_bytes.extend_from_slice(b"\n<< /Title (Interior Fallback Title) /Author (Grace) >>\n");
+        mid_bytes.resize(1_300_000, b' ');
+        mid_bytes.extend_from_slice(b"\n%%EOF");
+        std::fs::write(&mid_pdf, &mid_bytes).unwrap();
+        let mid_meta = extract_pdf_metadata(&mid_pdf).unwrap();
+        assert_eq!(mid_meta.title, "Interior Fallback Title");
+        assert_eq!(mid_meta.author, "Grace");
 
         let _ = std::fs::remove_dir_all(&root);
     }

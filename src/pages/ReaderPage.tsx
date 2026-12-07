@@ -1,6 +1,6 @@
 import type { CSSProperties } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { AnimatePresence, m } from 'motion/react';
 import { ArrowLeft, BookOpen, FolderSearch } from 'lucide-react';
 import { ipc, isIpcError } from '../types/ipc';
@@ -27,6 +27,12 @@ import { useSettingsStore } from '../stores/useSettingsStore';
 import { useLibraryStore } from '../stores/useLibraryStore';
 import { useAiStore } from '../stores/useAiStore';
 import type { AiActionMode } from '../engine/aiPrompts';
+import {
+  formatAnnotationsToMarkdown,
+  type AnnotationRecord,
+  type HighlightColor,
+} from '../engine/annotations';
+import { writeTextToClipboard } from '../engine/pdfTextCopy';
 import { TopBar } from '../components/reader/TopBar';
 import { TocDrawer } from '../components/reader/TocDrawer';
 import { AppearancePopover } from '../components/reader/AppearancePopover';
@@ -38,6 +44,7 @@ import { PdfSearchBar, type SearchBarMatchItem } from '../components/reader/PdfS
 import { FootnotePopover } from '../components/reader/FootnotePopover';
 import { ShortcutsModal } from '../components/reader/ShortcutsModal';
 import { AiTranslatePopover } from '../components/reader/AiTranslatePopover';
+import { HighlightNotePopover } from '../components/reader/HighlightNotePopover';
 import { SPRING_SNAPPY } from '../styles/motion';
 import styles from './ReaderPage.module.css';
 
@@ -120,6 +127,12 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const [jumpBackLabel, setJumpBackLabel] = useState<string | null>(null);
   const [footnotePreview, setFootnotePreview] = useState<EpubFootnotePreview | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [annotations, setAnnotations] = useState<AnnotationRecord[]>([]);
+  const [editingAnnotation, setEditingAnnotation] = useState<{
+    id: string;
+    rect: DOMRect | null;
+  } | null>(null);
+  const [statusToast, setStatusToast] = useState<string | null>(null);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const progressHairlineFillRef = useRef<HTMLDivElement | null>(null);
@@ -130,14 +143,18 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const zoomHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jumpBackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hoveringTopBarRef = useRef(false);
   const lightboxImageRef = useRef<ForwardedImageClick | null>(null);
   const pageJumpOpenRef = useRef(false);
   const searchOpenRef = useRef(false);
   const footnotePreviewRef = useRef<EpubFootnotePreview | null>(null);
   const shortcutsOpenRef = useRef(false);
+  const editingAnnotationRef = useRef<{ id: string; rect: DOMRect | null } | null>(null);
+  const annotationsRef = useRef<AnnotationRecord[]>([]);
   const bottomHoverRef = useRef(false);
   const bookCoverPathRef = useRef<string | null>(book.coverPath);
+  const bookLastCfiRef = useRef<string | null>(book.lastCfi);
 
   // Latest-callback refs so book-opening effect never tears down on UI/settings updates
   const handleShortcutRef = useRef<(e: ForwardedKeyEvent) => void>(() => {});
@@ -147,6 +164,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const pulseScrollHairlineRef = useRef<() => void>(() => {});
   const flashZoomHudRef = useRef<(nextScale: number) => void>(() => {});
   const flashJumpBackPillRef = useRef<(label: string) => void>(() => {});
+  const handleToggleBookmarkRef = useRef<() => Promise<void>>(async () => {});
   const textSelectionRef = useRef<PdfTextSelection | null>(null);
   const triggerAiForSelectionRef = useRef<(sel: PdfTextSelection, mode: AiActionMode) => void>(
     () => {},
@@ -158,8 +176,182 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   searchOpenRef.current = searchOpen;
   footnotePreviewRef.current = footnotePreview;
   shortcutsOpenRef.current = shortcutsOpen;
+  editingAnnotationRef.current = editingAnnotation;
+  annotationsRef.current = annotations;
   bookCoverPathRef.current = book.coverPath;
+  bookLastCfiRef.current = book.lastCfi;
   textSelectionRef.current = pdfSelection;
+
+  const flashStatusToast = useCallback((msg: string) => {
+    setStatusToast(msg);
+    if (statusToastTimerRef.current) {
+      clearTimeout(statusToastTimerRef.current);
+    }
+    statusToastTimerRef.current = setTimeout(() => {
+      statusToastTimerRef.current = null;
+      setStatusToast(null);
+    }, 2000);
+  }, []);
+
+  const activeBookmark = useMemo(() => {
+    if (bookFormat === 'pdf') {
+      const currentPage = nav.sectionIndex + 1;
+      return annotations.find((a) => a.kind === 'bookmark' && a.pageNumber === currentPage) ?? null;
+    }
+    const cfi = location?.cfi ?? '';
+    if (!cfi) return null;
+    return annotations.find((a) => a.kind === 'bookmark' && a.anchor === cfi) ?? null;
+  }, [annotations, bookFormat, nav.sectionIndex, location?.cfi]);
+
+  const editingAnnotationRecord = useMemo(
+    () =>
+      editingAnnotation
+        ? annotations.find((a) => a.id === editingAnnotation.id) ?? null
+        : null,
+    [annotations, editingAnnotation],
+  );
+
+  // Sync persisted annotations into the active engine whenever they change
+  useEffect(() => {
+    engineRef.current?.setAnnotations(annotations);
+  }, [annotations]);
+
+  // Load book's saved bookmarks & highlights
+  useEffect(() => {
+    if (!isTauri) {
+      setAnnotations([]);
+      return;
+    }
+    let cancelled = false;
+    void ipc
+      .listAnnotations(book.id)
+      .then((list) => {
+        if (!cancelled) {
+          setAnnotations(list);
+          engineRef.current?.setAnnotations(list);
+        }
+      })
+      .catch((err) => {
+        console.warn('[ReaderPage] Failed to load annotations:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [book.id, isTauri]);
+
+  const handleToggleBookmark = useCallback(async () => {
+    if (!isTauri) return;
+    if (activeBookmark) {
+      try {
+        await ipc.deleteAnnotation(activeBookmark.id);
+        setAnnotations((cur) => cur.filter((a) => a.id !== activeBookmark.id));
+        flashStatusToast('Bookmark removed');
+      } catch (err) {
+        console.warn('[ReaderPage] Failed to remove bookmark:', err);
+      }
+      return;
+    }
+
+    const target = engineRef.current?.getCurrentBookmarkTarget();
+    if (!target) return;
+    try {
+      const created = await ipc.createAnnotation({
+        bookId: book.id,
+        kind: 'bookmark',
+        anchor: target.anchor,
+        pageNumber: target.pageNumber,
+        chapterLabel: target.chapterLabel,
+        quote: target.quote,
+        color: 'amber',
+      });
+      setAnnotations((cur) =>
+        cur.some((a) => a.id === created.id) ? cur : [created, ...cur],
+      );
+      flashStatusToast('Bookmarked');
+    } catch (err) {
+      console.warn('[ReaderPage] Failed to add bookmark:', err);
+    }
+  }, [activeBookmark, book.id, flashStatusToast, isTauri]);
+  handleToggleBookmarkRef.current = handleToggleBookmark;
+
+  const handleCreateHighlight = useCallback(
+    async (color: HighlightColor, openNoteAfter: boolean) => {
+      if (!isTauri) return;
+      const draft = engineRef.current?.getSelectionHighlightInput();
+      if (!draft) return;
+      const selRect = pdfSelection?.rect ?? null;
+      try {
+        const created = await ipc.createAnnotation({
+          bookId: book.id,
+          kind: 'highlight',
+          anchor: draft.anchor,
+          pageNumber: draft.pageNumber,
+          chapterLabel: draft.chapterLabel,
+          quote: draft.quote,
+          color,
+          rectsJson: draft.rectsJson ?? null,
+        });
+        setAnnotations((cur) => [created, ...cur]);
+        engineRef.current?.clearSelection();
+        setPdfSelection(null);
+        if (openNoteAfter) {
+          setEditingAnnotation({ id: created.id, rect: selRect });
+        }
+      } catch (err) {
+        console.warn('[ReaderPage] Failed to create highlight:', err);
+      }
+    },
+    [book.id, isTauri, pdfSelection],
+  );
+
+  const handleUpdateAnnotation = useCallback(
+    async (id: string, patch: { note?: string; color?: HighlightColor }) => {
+      if (!isTauri) return;
+      try {
+        const updated = await ipc.updateAnnotation(id, patch);
+        setAnnotations((cur) => cur.map((a) => (a.id === updated.id ? updated : a)));
+      } catch (err) {
+        console.warn('[ReaderPage] Failed to update annotation:', err);
+      }
+    },
+    [isTauri],
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    async (id: string) => {
+      if (!isTauri) return;
+      try {
+        await ipc.deleteAnnotation(id);
+        setAnnotations((cur) => cur.filter((a) => a.id !== id));
+      } catch (err) {
+        console.warn('[ReaderPage] Failed to delete annotation:', err);
+      }
+    },
+    [isTauri],
+  );
+
+  const handleCopyAnnotationsMd = useCallback(async () => {
+    const md = formatAnnotationsToMarkdown(book, annotations);
+    const ok = await writeTextToClipboard(md);
+    if (ok) flashStatusToast('Notes copied as Markdown');
+    return ok;
+  }, [annotations, book, flashStatusToast]);
+
+  const handleExportAnnotationsMd = useCallback(async () => {
+    const safeTitle = (book.title || 'book-notes')
+      .replace(/[<>:"/\\|?*]+/g, ' ')
+      .trim()
+      .slice(0, 64);
+    const targetPath = await saveDialog({
+      title: 'Export Bookmarks & Notes',
+      defaultPath: `${safeTitle || 'notes'}-notes.md`,
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    });
+    if (!targetPath) return;
+    const md = formatAnnotationsToMarkdown(book, annotations);
+    await ipc.exportMarkdownFile(targetPath, md);
+    flashStatusToast('Notes exported to Markdown');
+  }, [annotations, book, flashStatusToast]);
 
   const triggerAiForSelection = useCallback(
     (sel: PdfTextSelection, mode: AiActionMode) => {
@@ -291,6 +483,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
   const handleExit = useCallback(async () => {
     clearHideTimer();
+    await useSettingsStore.getState().flushPendingSettings();
     if (engineRef.current) {
       await engineRef.current.closeBook();
     }
@@ -340,6 +533,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           setShortcutsOpen(false);
         } else if (aiState.panelOpen) {
           aiState.closePanel();
+        } else if (editingAnnotationRef.current) {
+          setEditingAnnotation(null);
         } else if (footnotePreviewRef.current) {
           setFootnotePreview(null);
         } else if (searchOpenRef.current) {
@@ -383,6 +578,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           setPageJumpOpen(false);
           setShortcutsOpen(false);
           setSearchOpen(true);
+          return;
+        }
+        if (e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          void handleToggleBookmarkRef.current();
           return;
         }
         if ((e.key === 'g' || e.key === 'G') && bookFormat === 'pdf') {
@@ -651,7 +851,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       onTextSelectionChange: (sel) => {
         if (cancelled) return;
         setPdfSelection(sel);
-        if (sel && sel.text.length <= 1200 && useAiStore.getState().config.autoTranslate) {
+        if (!sel) {
+          lastAutoTranslatedKeyRef.current = '';
+          return;
+        }
+        if (sel.text.length <= 1200 && useAiStore.getState().config.autoTranslate) {
           const autoKey = `${sel.text}::${sel.context.slice(0, 80)}`;
           if (lastAutoTranslatedKeyRef.current !== autoKey) {
             lastAutoTranslatedKeyRef.current = autoKey;
@@ -694,6 +898,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           });
         }
       },
+      onAnnotationClick: (id, rect) => {
+        if (!cancelled) {
+          setEditingAnnotation({ id, rect });
+        }
+      },
     };
 
     const isPdf =
@@ -703,7 +912,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       onTextSelectionChange: (sel) => {
         if (cancelled) return;
         setPdfSelection(sel);
-        if (sel && sel.text.length <= 1200 && useAiStore.getState().config.autoTranslate) {
+        if (!sel) {
+          lastAutoTranslatedKeyRef.current = '';
+          return;
+        }
+        if (sel.text.length <= 1200 && useAiStore.getState().config.autoTranslate) {
           const autoKey = `${sel.text}::${sel.context.slice(0, 80)}`;
           if (lastAutoTranslatedKeyRef.current !== autoKey) {
             lastAutoTranslatedKeyRef.current = autoKey;
@@ -794,7 +1007,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
                 },
               },
               getFileName(book.filePath),
-              book.lastCfi,
+              bookLastCfiRef.current,
               book.id,
               new Uint8Array(initialBuf),
             );
@@ -804,7 +1017,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
             result = await engine.openBook(
               bytes,
               getFileName(book.filePath),
-              book.lastCfi,
+              bookLastCfiRef.current,
               book.id,
             );
           }
@@ -814,13 +1027,16 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           result = await engine.openBook(
             bytes,
             getFileName(book.filePath),
-            book.lastCfi,
+            bookLastCfiRef.current,
             book.id,
           );
         }
 
         if (!cancelled) {
           useReaderStore.getState().setBookReady(result.toc, result.totalSections);
+          if (annotationsRef.current.length > 0) {
+            engine.setAnnotations(annotationsRef.current);
+          }
           // Cache real PDF first-page cover thumbnail in background if missing
           if (
             isPdf &&
@@ -886,7 +1102,13 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         clearTimeout(searchDebounceTimerRef.current);
         searchDebounceTimerRef.current = null;
       }
+      if (statusToastTimerRef.current) {
+        clearTimeout(statusToastTimerRef.current);
+        statusToastTimerRef.current = null;
+      }
       setPdfCopiedMode(null);
+      setStatusToast(null);
+      setEditingAnnotation(null);
       setScrollActive(false);
       setZoomHudScale(null);
       setPageJumpOpen(false);
@@ -900,10 +1122,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       setNavHistory({ canGoBack: false, canGoForward: false, backLabel: null });
       lastAutoTranslatedKeyRef.current = '';
       useAiStore.getState().closePanel();
+      void useSettingsStore.getState().flushPendingSettings();
       useSettingsStore.getState().restoreGlobalSettings();
       void engine.destroy();
     };
-  }, [book.id, book.format, book.filePath, book.lastCfi, isTauri]);
+  }, [book.id, book.format, book.filePath, isTauri]);
 
   const handleRelocateFromError = async () => {
     const selected = await openDialog({
@@ -986,6 +1209,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         appearanceOpen={appearanceOpen}
         searchOpen={searchOpen}
         shortcutsOpen={shortcutsOpen}
+        isBookmarked={Boolean(activeBookmark)}
+        annotationsCount={annotations.length}
         widthMode={activeWidthMode}
         canGoBack={navHistory.canGoBack}
         canGoForward={navHistory.canGoForward}
@@ -998,6 +1223,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           void engineRef.current?.goForward();
         }}
         onToggleToc={() => useReaderStore.getState().toggleToc()}
+        onToggleBookmark={() => void handleToggleBookmark()}
         onToggleSearch={() => {
           if (searchOpen) {
             handleCloseSearch();
@@ -1038,6 +1264,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         totalPages={bookFormat === 'pdf' ? nav.totalSections : 0}
         currentPage={nav.sectionIndex + 1}
         pageLabels={pdfPageLabels}
+        annotations={annotations}
         onRenderThumbnail={bookFormat === 'pdf' ? handleRenderPdfThumbnail : undefined}
         onSelect={(href) => {
           void engineRef.current?.goTo(href, { recordHistory: true });
@@ -1049,6 +1276,17 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           }
           useReaderStore.getState().setTocOpen(false);
         }}
+        onSelectAnnotation={(ann) => {
+          void engineRef.current?.goTo(ann.anchor, { recordHistory: true, triggerBackPill: true });
+          useReaderStore.getState().setTocOpen(false);
+        }}
+        onEditAnnotation={(ann, rect) => {
+          useReaderStore.getState().setTocOpen(false);
+          setEditingAnnotation({ id: ann.id, rect });
+        }}
+        onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+        onCopyAnnotationsMd={handleCopyAnnotationsMd}
+        onExportAnnotationsMd={handleExportAnnotationsMd}
         onClose={() => useReaderStore.getState().setTocOpen(false)}
       />
 
@@ -1158,6 +1396,20 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           </m.div>
         )}
 
+        {zoomHudScale === null && statusToast && (
+          <m.div
+            key="reader-status-toast"
+            className={styles.zoomHud}
+            role="status"
+            aria-live="polite"
+            initial={{ opacity: 0, x: '-50%', y: 8, scale: 0.92 }}
+            animate={{ opacity: 1, x: '-50%', y: 0, scale: 1, transition: SPRING_SNAPPY }}
+            exit={{ opacity: 0, x: '-50%', y: 4, scale: 0.94, transition: TWEEN_EXIT }}
+          >
+            {statusToast}
+          </m.div>
+        )}
+
         {zoomHudScale === null &&
           footnotePreview === null &&
           jumpBackLabel !== null &&
@@ -1210,6 +1462,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           copiedMode={pdfCopiedMode}
           showJoinLines={bookFormat === 'pdf'}
           onCopy={handlePdfCopy}
+          onHighlight={(color) => void handleCreateHighlight(color, false)}
+          onHighlightNote={() => void handleCreateHighlight('amber', true)}
           onTranslate={() => {
             if (pdfSelection) {
               triggerAiForSelection(pdfSelection, 'translate');
@@ -1222,6 +1476,14 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           }}
         />
       )}
+
+      <HighlightNotePopover
+        annotation={editingAnnotationRecord}
+        anchorRect={editingAnnotation?.rect ?? null}
+        onUpdate={handleUpdateAnnotation}
+        onDelete={handleDeleteAnnotation}
+        onClose={() => setEditingAnnotation(null)}
+      />
 
       <AiTranslatePopover />
 

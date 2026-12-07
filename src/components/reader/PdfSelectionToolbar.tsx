@@ -1,5 +1,6 @@
 import { AnimatePresence, m } from 'motion/react';
-import { Check, Copy, Languages, Sparkles, WrapText } from 'lucide-react';
+import { Check, Copy, Languages, MessageSquarePlus, Sparkles, WrapText } from 'lucide-react';
+import { HIGHLIGHT_COLORS, type HighlightColor } from '../../engine/annotations';
 import type { PdfTextSelection } from '../../engine/PdfReaderEngine';
 import { SPRING_SNAPPY, TWEEN_EXIT } from '../../styles/motion';
 import styles from './PdfSelectionToolbar.module.css';
@@ -72,6 +73,8 @@ interface PdfSelectionToolbarProps {
   copiedMode: 'standard' | 'unwrap' | null;
   showJoinLines?: boolean;
   onCopy: (mode: 'standard' | 'unwrap') => void;
+  onHighlight?: (color: HighlightColor) => void;
+  onHighlightNote?: () => void;
   onTranslate?: () => void;
   onAskAi?: () => void;
 }
@@ -81,6 +84,8 @@ export function PdfSelectionToolbar({
   copiedMode,
   showJoinLines = true,
   onCopy,
+  onHighlight,
+  onHighlightNote,
   onTranslate,
   onAskAi,
 }: PdfSelectionToolbarProps) {
@@ -89,7 +94,12 @@ export function PdfSelectionToolbar({
 
   const hasJoin = Boolean(showJoinLines && selection?.hasLineBreaks);
   const estimatedWidth =
-    84 + (hasJoin ? 96 : 0) + (onTranslate ? 96 : 0) + (onAskAi ? 80 : 0);
+    84 +
+    (hasJoin ? 96 : 0) +
+    (onHighlight ? 88 : 0) +
+    (onHighlightNote ? 68 : 0) +
+    (onTranslate ? 96 : 0) +
+    (onAskAi ? 80 : 0);
   const pos = selection
     ? computeSelectionToolbarPosition(
         selection.rect,
@@ -145,6 +155,37 @@ export function PdfSelectionToolbar({
                 <span>{copiedMode === 'unwrap' ? 'Copied' : 'Join Lines'}</span>
               </button>
             </>
+          )}
+
+          {onHighlight && (
+            <>
+              <span className={styles.divider} aria-hidden="true" />
+              <div className={styles.colorGroup} role="group" aria-label="Highlight colors">
+                {HIGHLIGHT_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={styles.colorDotBtn}
+                    style={{ backgroundColor: c.swatch }}
+                    onClick={() => onHighlight(c.id)}
+                    title={`Highlight (${c.label})`}
+                    aria-label={`Highlight ${c.label}`}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+
+          {onHighlightNote && (
+            <button
+              type="button"
+              className={styles.actionBtn}
+              onClick={onHighlightNote}
+              title="Highlight & Add Note"
+            >
+              <MessageSquarePlus size={13} />
+              <span>Note</span>
+            </button>
           )}
 
           {onTranslate && (

@@ -44,6 +44,7 @@ export function ShortcutsModal({ open, bookFormat, onClose }: ShortcutsModalProp
       title: 'Search, Panels & Zoom',
       rows: [
         { keys: ['Ctrl+F'], label: 'Find in book (Enter / Shift+Enter to step)' },
+        { keys: ['Ctrl+D'], label: 'Add or remove bookmark at current position' },
         { keys: ['Alt+T'], label: 'AI context translation for selected text' },
         { keys: ['Alt+A'], label: 'Ask AI to explain selected text with context' },
         { keys: ['T'], label: isPdf ? 'Toggle Contents & Thumbnails' : 'Toggle Table of Contents' },

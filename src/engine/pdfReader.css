@@ -269,6 +269,62 @@
   overflow: hidden;
 }
 
+/* Persistent user highlight overlay */
+.pdf-highlight-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.pdf-highlight-rect {
+  position: absolute;
+  border-radius: 2.5px;
+  mix-blend-mode: multiply;
+  transition: opacity 150ms ease;
+}
+
+.pdf-highlight-rect[data-color='amber'] {
+  background: rgba(245, 158, 11, 0.28);
+}
+
+.pdf-highlight-rect[data-color='sage'] {
+  background: rgba(16, 185, 129, 0.24);
+}
+
+.pdf-highlight-rect[data-color='sky'] {
+  background: rgba(59, 130, 246, 0.24);
+}
+
+.pdf-highlight-rect[data-color='rose'] {
+  background: rgba(244, 63, 94, 0.23);
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink'] .pdf-highlight-rect {
+  mix-blend-mode: normal;
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink']
+  .pdf-highlight-rect[data-color='amber'] {
+  background: rgba(251, 191, 36, 0.34);
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink']
+  .pdf-highlight-rect[data-color='sage'] {
+  background: rgba(52, 211, 153, 0.3);
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink']
+  .pdf-highlight-rect[data-color='sky'] {
+  background: rgba(96, 165, 250, 0.32);
+}
+
+.pdf-scroll-container[data-pdf-tint='dark'][data-pdf-dark-style='ink']
+  .pdf-highlight-rect[data-color='rose'] {
+  background: rgba(251, 113, 133, 0.3);
+}
+
 .pdf-search-rect {
   position: absolute;
   border-radius: 3px;

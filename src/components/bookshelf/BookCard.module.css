@@ -14,6 +14,11 @@
   z-index: 20;
 }
 
+.cardDragging {
+  opacity: 0.45;
+  transform: scale(0.97);
+}
+
 .coverStage {
   position: relative;
 }
@@ -213,6 +218,44 @@
 
 .menuItemDanger:hover {
   background: rgba(198, 40, 40, 0.1);
+}
+
+.menuDivider {
+  height: 1px;
+  background: var(--glass-border);
+  margin: 2px 4px;
+}
+
+.menuBackBtn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--chrome-fg-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.menuBackBtn:hover {
+  background: var(--chrome-hover);
+  color: var(--chrome-fg);
+}
+
+.folderDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.menuCheck {
+  margin-left: auto;
+  color: var(--chrome-accent);
 }
 
 .menuConfirmWrap {

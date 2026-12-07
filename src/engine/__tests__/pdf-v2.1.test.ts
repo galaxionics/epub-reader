@@ -194,6 +194,7 @@ describe('v2.1 ReaderPage Book-Open Stability Regression', () => {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    expect(deps).toEqual(['book.id', 'book.format', 'book.filePath', 'book.lastCfi', 'isTauri']);
+    expect(deps).toEqual(['book.id', 'book.format', 'book.filePath', 'isTauri']);
+    expect(readerSrc).toContain('bookLastCfiRef.current');
   });
 });

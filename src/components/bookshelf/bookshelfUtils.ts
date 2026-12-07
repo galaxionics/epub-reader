@@ -2,6 +2,7 @@ import type { BookRecord } from '../../types/library';
 
 export type BookshelfFormatFilter = 'all' | 'epub' | 'pdf';
 export type BookshelfSort = 'recent' | 'added' | 'title';
+export type ShelfFilter = 'all' | 'uncategorized' | (string & {});
 
 export const BOOKCLOTH_PALETTE = [
   '#2A3A4A', // Archival Slate Navy
@@ -10,6 +11,15 @@ export const BOOKCLOTH_PALETTE = [
   '#594533', // Warm Umber
   '#323742', // Obsidian Charcoal
   '#353857', // Classic Indigo
+] as const;
+
+export const SHELF_COLOR_PALETTE = [
+  '#64748B', // Slate
+  '#2563EB', // Cobalt
+  '#059669', // Sage
+  '#D97706', // Amber
+  '#DC2626', // Crimson
+  '#7C3AED', // Violet
 ] as const;
 
 export function pickBookClothColor(title: string): string {
@@ -21,14 +31,24 @@ export function pickBookClothColor(title: string): string {
   return BOOKCLOTH_PALETTE[hash % BOOKCLOTH_PALETTE.length];
 }
 
+export function matchesShelfFilter(book: BookRecord, shelfFilter: ShelfFilter = 'all'): boolean {
+  if (!shelfFilter || shelfFilter === 'all') return true;
+  if (shelfFilter === 'uncategorized') return !book.shelfId;
+  return book.shelfId === shelfFilter;
+}
+
 /**
  * Selects the single most recently opened available book for the
  * compact "Continue Reading" hero strip.
  */
-export function pickContinueReadingBook(books: BookRecord[]): BookRecord | null {
+export function pickContinueReadingBook(
+  books: BookRecord[],
+  shelfFilter: ShelfFilter = 'all',
+): BookRecord | null {
   let best: BookRecord | null = null;
   for (const book of books) {
     if (book.status === 'missing') continue;
+    if (!matchesShelfFilter(book, shelfFilter)) continue;
     const hasActivity = book.lastOpenedAt !== null || book.progress > 0 || Boolean(book.lastCfi);
     if (!hasActivity) continue;
     if (!best) {
@@ -45,17 +65,21 @@ export function pickContinueReadingBook(books: BookRecord[]): BookRecord | null 
 }
 
 /**
- * Pure search, format-filter, and deterministic sort for the bookshelf grid.
+ * Pure search, shelf-filter, format-filter, and deterministic sort for the bookshelf grid.
  */
 export function filterAndSortBooks(
   books: BookRecord[],
   query: string,
   format: BookshelfFormatFilter,
   sort: BookshelfSort,
+  shelfFilter: ShelfFilter = 'all',
 ): BookRecord[] {
   const normalizedQuery = query.trim().toLowerCase();
 
   const filtered = books.filter((book) => {
+    if (!matchesShelfFilter(book, shelfFilter)) {
+      return false;
+    }
     if (format !== 'all' && book.format !== format) {
       return false;
     }

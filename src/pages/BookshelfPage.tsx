@@ -23,7 +23,9 @@ import { SPRING_SMOOTH, SPRING_SNAPPY, TWEEN_EXIT, TWEEN_FADE } from '../styles/
 import { WindowControls, startWindowDragIfEligible } from '../components/chrome/WindowControls';
 import { BookCard } from '../components/bookshelf/BookCard';
 import { ContinueReadingCard } from '../components/bookshelf/ContinueReadingCard';
+import { EditBookModal } from '../components/bookshelf/EditBookModal';
 import { FolderManagerModal } from '../components/bookshelf/FolderManagerModal';
+import { ShelfBar } from '../components/bookshelf/ShelfBar';
 import {
   type BookshelfFormatFilter,
   type BookshelfSort,
@@ -36,17 +38,42 @@ interface BookshelfPageProps {
   onOpenBook: (book: BookRecord) => void;
 }
 
+interface PointerDragState {
+  book: BookRecord;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  active: boolean;
+}
+
 const FORMAT_TABS: Array<{ id: BookshelfFormatFilter; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'epub', label: 'EPUB' },
   { id: 'pdf', label: 'PDF' },
 ];
 
+function findDropShelfIdAt(x: number, y: number): string | null {
+  if (typeof document === 'undefined' || typeof document.elementsFromPoint !== 'function') {
+    return null;
+  }
+  const elements = document.elementsFromPoint(x, y);
+  for (const el of elements) {
+    const target = (el as HTMLElement).closest?.('[data-shelf-drop-id]') as HTMLElement | null;
+    if (target?.dataset.shelfDropId) {
+      return target.dataset.shelfDropId;
+    }
+  }
+  return null;
+}
+
 export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
   const books = useLibraryStore((s) => s.books);
   const folders = useLibraryStore((s) => s.folders);
+  const shelves = useLibraryStore((s) => s.shelves);
+  const activeShelfFilter = useLibraryStore((s) => s.activeShelfFilter);
   const loading = useLibraryStore((s) => s.loading);
   const scanning = useLibraryStore((s) => s.scanning);
   const folderModalOpen = useLibraryStore((s) => s.folderModalOpen);
@@ -58,8 +85,17 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const addWatchedFolder = useLibraryStore((s) => s.addWatchedFolder);
   const removeWatchedFolder = useLibraryStore((s) => s.removeWatchedFolder);
   const importBookFiles = useLibraryStore((s) => s.importBookFiles);
+  const importDroppedPaths = useLibraryStore((s) => s.importDroppedPaths);
   const removeBook = useLibraryStore((s) => s.removeBook);
   const relocateBook = useLibraryStore((s) => s.relocateBook);
+  const updateBookInfo = useLibraryStore((s) => s.updateBookInfo);
+  const setBookCoverFromFile = useLibraryStore((s) => s.setBookCoverFromFile);
+  const clearBookCover = useLibraryStore((s) => s.clearBookCover);
+  const setActiveShelfFilter = useLibraryStore((s) => s.setActiveShelfFilter);
+  const createShelf = useLibraryStore((s) => s.createShelf);
+  const renameShelf = useLibraryStore((s) => s.renameShelf);
+  const deleteShelf = useLibraryStore((s) => s.deleteShelf);
+  const moveBooksToShelf = useLibraryStore((s) => s.moveBooksToShelf);
   const setFolderModalOpen = useLibraryStore((s) => s.setFolderModalOpen);
   const clearError = useLibraryStore((s) => s.clearError);
   const clearScanSummary = useLibraryStore((s) => s.clearScanSummary);
@@ -72,11 +108,22 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const [sortBy, setSortBy] = useState<BookshelfSort>('recent');
   const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus | null>(null);
   const [shellBusy, setShellBusy] = useState(false);
-  const [shellToast, setShellToast] = useState<string | null>(null);
+  const [infoToast, setInfoToast] = useState<string | null>(null);
+  const [editingBookId, setEditingBookId] = useState<string | null>(null);
+  const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
+  const [dragHoverShelfId, setDragHoverShelfId] = useState<string | null>(null);
 
   const pageRef = useRef<HTMLDivElement | null>(null);
   const scrollSentinelRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const suppressOpenUntilRef = useRef<number>(0);
+  const activeShelfFilterRef = useRef(activeShelfFilter);
+  activeShelfFilterRef.current = activeShelfFilter;
+
+  const editingBook = useMemo(
+    () => (editingBookId ? books.find((b) => b.id === editingBookId) ?? null : null),
+    [books, editingBookId],
+  );
 
   // Offload sticky header shadow detection from per-frame onScroll to IntersectionObserver
   useEffect(() => {
@@ -108,10 +155,10 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   }, [isTauri]);
 
   useEffect(() => {
-    if (!shellToast) return;
-    const timer = setTimeout(() => setShellToast(null), 4000);
+    if (!infoToast) return;
+    const timer = setTimeout(() => setInfoToast(null), 4000);
     return () => clearTimeout(timer);
-  }, [shellToast]);
+  }, [infoToast]);
 
   const handleToggleShellIntegration = useCallback(async () => {
     if (!isTauri || shellBusy) return;
@@ -122,13 +169,13 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
       );
       const next = await ipc.setShellIntegration(!currentlyActive);
       setShellStatus(next);
-      setShellToast(
+      setInfoToast(
         next.registered
           ? 'Windows right-click menu enabled for PDF & EPUB'
           : 'Windows right-click menu removed',
       );
     } catch (err) {
-      setShellToast(`Failed to update Windows right-click menu: ${String(err)}`);
+      setInfoToast(`Failed to update Windows right-click menu: ${String(err)}`);
     } finally {
       setShellBusy(false);
     }
@@ -143,10 +190,69 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     return () => clearTimeout(timer);
   }, [lastScanSummary, clearScanSummary]);
 
+  // Pointer-based drag-to-folder so we never conflict with Tauri native file drop
+  useEffect(() => {
+    if (!pointerDrag) return;
+
+    const onPointerMove = (e: PointerEvent) => {
+      const dx = e.clientX - pointerDrag.startX;
+      const dy = e.clientY - pointerDrag.startY;
+      const isNowActive = pointerDrag.active || Math.hypot(dx, dy) >= 8;
+      if (isNowActive) {
+        const hoverId = findDropShelfIdAt(e.clientX, e.clientY);
+        setDragHoverShelfId(hoverId);
+      }
+      setPointerDrag((cur) =>
+        cur
+          ? {
+              ...cur,
+              x: e.clientX,
+              y: e.clientY,
+              active: isNowActive,
+            }
+          : null,
+      );
+    };
+
+    const finishDrag = (clientX: number, clientY: number, cancelled: boolean) => {
+      if (pointerDrag.active) {
+        suppressOpenUntilRef.current = Date.now() + 260;
+        if (!cancelled) {
+          const dropId = findDropShelfIdAt(clientX, clientY);
+          if (dropId) {
+            const targetShelfId = dropId === 'uncategorized' ? null : dropId;
+            if ((pointerDrag.book.shelfId ?? null) !== targetShelfId) {
+              void moveBooksToShelf([pointerDrag.book.id], targetShelfId);
+              const targetName =
+                targetShelfId === null
+                  ? 'Uncategorized'
+                  : shelves.find((s) => s.id === targetShelfId)?.name ?? 'Folder';
+              setInfoToast(`Moved "${pointerDrag.book.title}" to ${targetName}`);
+            }
+          }
+        }
+      }
+      setPointerDrag(null);
+      setDragHoverShelfId(null);
+    };
+
+    const onPointerUp = (e: PointerEvent) => finishDrag(e.clientX, e.clientY, false);
+    const onPointerCancel = (e: PointerEvent) => finishDrag(e.clientX, e.clientY, true);
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+    };
+  }, [pointerDrag, moveBooksToShelf, shelves]);
+
   // Keyboard shortcuts: `/` or `Ctrl+F` focuses library search
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (folderModalOpen) return;
+      if (folderModalOpen || editingBookId) return;
       const target = e.target as HTMLElement | null;
       const isEditing =
         target &&
@@ -166,9 +272,9 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [folderModalOpen]);
+  }, [folderModalOpen, editingBookId]);
 
-  // Native Tauri window drag-and-drop: receives real local file paths (zero-copy)
+  // Native Tauri window drag-and-drop: receives real local file & directory paths
   useEffect(() => {
     if (!isTauri) return;
     let unlisten: (() => void) | null = null;
@@ -184,12 +290,21 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
           setDraggingOver(false);
         } else if (payload.type === 'drop') {
           setDraggingOver(false);
-          const bookPaths = payload.paths.filter((p) => {
-            const lower = p.toLowerCase();
-            return lower.endsWith('.epub') || lower.endsWith('.pdf');
-          });
-          if (bookPaths.length > 0) {
-            void importBookFiles(bookPaths);
+          if (payload.paths.length > 0) {
+            void importDroppedPaths(payload.paths, activeShelfFilterRef.current).then((summary) => {
+              if (!summary || disposed) return;
+              if (summary.books.length === 0) {
+                setInfoToast('No supported .epub or .pdf files found in dropped items');
+              } else if (summary.importedCount > 0) {
+                setInfoToast(
+                  `Imported ${summary.importedCount} ${
+                    summary.importedCount === 1 ? 'book' : 'books'
+                  }`,
+                );
+              } else {
+                setInfoToast('Dropped books are already in your library');
+              }
+            });
           }
         }
       })
@@ -208,7 +323,7 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
       disposed = true;
       unlisten?.();
     };
-  }, [isTauri, importBookFiles]);
+  }, [isTauri, importDroppedPaths]);
 
   const handleAddBooks = useCallback(async () => {
     const selected = await openDialog({
@@ -219,9 +334,17 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
     if (paths.length > 0) {
-      await importBookFiles(paths);
+      await importBookFiles(paths, activeShelfFilter);
     }
-  }, [importBookFiles]);
+  }, [importBookFiles, activeShelfFilter]);
+
+  const handleOpenBookCard = useCallback(
+    (book: BookRecord) => {
+      if (Date.now() < suppressOpenUntilRef.current) return;
+      onOpenBook(book);
+    },
+    [onOpenBook],
+  );
 
   const handleRelocate = useCallback(
     async (book: BookRecord) => {
@@ -251,15 +374,46 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     [removeBook],
   );
 
-  const deferredSearchQuery = useDeferredValue(searchQuery);
-  const continueBook = useMemo(() => pickContinueReadingBook(books), [books]);
-  const visibleBooks = useMemo(
-    () => filterAndSortBooks(books, deferredSearchQuery, formatFilter, sortBy),
-    [books, deferredSearchQuery, formatFilter, sortBy],
+  const handleEditInfo = useCallback((book: BookRecord) => {
+    setEditingBookId(book.id);
+  }, []);
+
+  const handleMoveToShelf = useCallback(
+    (book: BookRecord, targetShelfId: string | null) => {
+      if ((book.shelfId ?? null) === targetShelfId) return;
+      void moveBooksToShelf([book.id], targetShelfId);
+    },
+    [moveBooksToShelf],
   );
 
-  const isFiltered = deferredSearchQuery.trim().length > 0 || formatFilter !== 'all';
-  const showContinueHero = Boolean(continueBook) && !isFiltered;
+  const handleDragStartCandidate = useCallback(
+    (book: BookRecord, startX: number, startY: number) => {
+      setPointerDrag({
+        book,
+        startX,
+        startY,
+        x: startX,
+        y: startY,
+        active: false,
+      });
+    },
+    [],
+  );
+
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const continueBook = useMemo(
+    () => pickContinueReadingBook(books, activeShelfFilter),
+    [books, activeShelfFilter],
+  );
+  const visibleBooks = useMemo(
+    () =>
+      filterAndSortBooks(books, deferredSearchQuery, formatFilter, sortBy, activeShelfFilter),
+    [books, deferredSearchQuery, formatFilter, sortBy, activeShelfFilter],
+  );
+
+  const isFiltered =
+    deferredSearchQuery.trim().length > 0 || formatFilter !== 'all' || activeShelfFilter !== 'all';
+  const showContinueHero = Boolean(continueBook) && deferredSearchQuery.trim().length === 0 && formatFilter === 'all';
 
   return (
     <div ref={pageRef} className={styles.page}>
@@ -435,9 +589,9 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             <BookOpen size={36} strokeWidth={1.3} className={styles.emptyIcon} />
             <h2 className={styles.emptyTitle}>Your bookshelf is empty</h2>
             <p className={styles.emptyDesc}>
-              Drop <code>.epub</code> or <code>.pdf</code> files anywhere in this window, pick
-              individual books, or link local folders. Books are copied verbatim into app library
-              storage so deleting original files will not affect reading.
+              Drop <code>.epub</code> or <code>.pdf</code> files (or folders) anywhere in this
+              window, pick individual books, or link local folders. Books are copied verbatim into
+              app library storage so deleting original files will not affect reading.
             </p>
             <div className={styles.emptyActions}>
               <button
@@ -460,6 +614,19 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
           </section>
         ) : (
           <>
+            {(books.length > 0 || shelves.length > 0) && (
+              <ShelfBar
+                shelves={shelves}
+                books={books}
+                activeFilter={activeShelfFilter}
+                dragHoverShelfId={dragHoverShelfId}
+                onSelectFilter={setActiveShelfFilter}
+                onCreateShelf={createShelf}
+                onRenameShelf={renameShelf}
+                onDeleteShelf={deleteShelf}
+              />
+            )}
+
             {showContinueHero && continueBook && (
               <ContinueReadingCard book={continueBook} onOpen={onOpenBook} />
             )}
@@ -467,28 +634,41 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             {visibleBooks.length === 0 ? (
               <section className={styles.emptyState}>
                 <Search size={30} strokeWidth={1.4} className={styles.emptyIcon} />
-                <h2 className={styles.emptyTitle}>No matching books</h2>
+                <h2 className={styles.emptyTitle}>
+                  {isFiltered ? 'No matching books' : 'This folder is empty'}
+                </h2>
                 <p className={styles.emptyDesc}>
-                  Try another keyword or reset the format filter to view all {books.length} books.
+                  {deferredSearchQuery.trim() || formatFilter !== 'all'
+                    ? `Try another keyword or reset the filters to view all ${books.length} books.`
+                    : 'Drag any book onto this folder pill, or drop new files here to add them.'}
                 </p>
-                <div className={styles.emptyActions}>
-                  <button
-                    type="button"
-                    className={styles.toolbarBtn}
-                    onClick={() => {
-                      setSearchQuery('');
-                      setFormatFilter('all');
-                    }}
-                  >
-                    Clear Filters
-                  </button>
-                </div>
+                {isFiltered && (
+                  <div className={styles.emptyActions}>
+                    <button
+                      type="button"
+                      className={styles.toolbarBtn}
+                      onClick={() => {
+                        setSearchQuery('');
+                        setFormatFilter('all');
+                        setActiveShelfFilter('all');
+                      }}
+                    >
+                      Show All Books
+                    </button>
+                  </div>
+                )}
               </section>
             ) : (
               <>
                 {showContinueHero && (
                   <div className={styles.sectionHeader}>
-                    <h2 className={styles.sectionTitle}>All Books</h2>
+                    <h2 className={styles.sectionTitle}>
+                      {activeShelfFilter === 'all'
+                        ? 'All Books'
+                        : activeShelfFilter === 'uncategorized'
+                          ? 'Uncategorized'
+                          : shelves.find((s) => s.id === activeShelfFilter)?.name ?? 'Folder'}
+                    </h2>
                   </div>
                 )}
                 <section className={styles.grid} aria-label="Bookshelf">
@@ -496,9 +676,14 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
                     <BookCard
                       key={book.id}
                       book={book}
-                      onOpen={onOpenBook}
+                      shelves={shelves}
+                      isDragging={Boolean(pointerDrag?.active && pointerDrag.book.id === book.id)}
+                      onOpen={handleOpenBookCard}
+                      onEditInfo={handleEditInfo}
+                      onMoveToShelf={handleMoveToShelf}
                       onRelocate={handleRelocateBook}
                       onRemove={handleRemove}
+                      onDragStartCandidate={handleDragStartCandidate}
                     />
                   ))}
                 </section>
@@ -520,6 +705,26 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
         }}
         onClose={() => setFolderModalOpen(false)}
       />
+
+      <EditBookModal
+        book={editingBook}
+        shelves={shelves}
+        onSaveInfo={updateBookInfo}
+        onReplaceCover={setBookCoverFromFile}
+        onClearCover={clearBookCover}
+        onClose={() => setEditingBookId(null)}
+      />
+
+      {pointerDrag?.active && (
+        <div
+          className={styles.dragGhost}
+          style={{ left: `${pointerDrag.x}px`, top: `${pointerDrag.y}px` }}
+          aria-hidden="true"
+        >
+          <BookOpen size={13} />
+          <span className={styles.dragGhostTitle}>{pointerDrag.book.title}</span>
+        </div>
+      )}
 
       <div className={styles.toastStack}>
         <AnimatePresence>
@@ -544,20 +749,20 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             </m.div>
           )}
 
-          {shellToast && (
+          {infoToast && (
             <m.div
-              key="shell-integration-toast"
+              key="library-info-toast"
               className={styles.toast}
               role="status"
               initial={{ opacity: 0, y: 12, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_SMOOTH }}
               exit={{ opacity: 0, y: 8, scale: 0.96, transition: TWEEN_EXIT }}
             >
-              <span>{shellToast}</span>
+              <span>{infoToast}</span>
               <button
                 type="button"
                 className={styles.dismissBtn}
-                onClick={() => setShellToast(null)}
+                onClick={() => setInfoToast(null)}
                 aria-label="Dismiss"
               >
                 <X size={14} />
@@ -610,7 +815,7 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
               exit={{ opacity: 0, scale: 0.96, y: 6, transition: TWEEN_EXIT }}
             >
               <Upload size={28} strokeWidth={1.6} />
-              <p className={styles.dropTitle}>Drop EPUB or PDF files to add to library</p>
+              <p className={styles.dropTitle}>Drop EPUB, PDF, or folders to add to library</p>
               <p className={styles.dropSub}>Copied into private library storage — safe to delete originals</p>
             </m.div>
           </m.div>
