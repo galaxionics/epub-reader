@@ -5,6 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use serde::Deserialize;
 use tauri::ipc::Response;
 use tauri::{AppHandle, State};
 
@@ -16,10 +17,14 @@ use crate::ai::{
     build_shared_http_client, check_ai_balance_and_connection, run_ai_stream, AiBalanceResult,
     AiStreamRegistry, AiStreamRequest,
 };
+use crate::backup::{self, BackupManifest, RestoreSummary};
+use crate::cover_thumb;
 use crate::db::{
-    now_millis, AiConfig, AiConfigPatch, AiUsageStats, AnnotationPatch, AnnotationRecord,
-    BookInfoPatch, BookRecord, Database, NewAnnotationInput, ReaderSettings, ScanSummary,
-    SettingsPatch, ShelfRecord, WatchedFolder,
+    now_millis, AiConfig, AiConfigPatch, AiLookupFilter, AiUsageStats, AnnotationPatch,
+    AnnotationRecord, BookInfoPatch, BookRecord, Database, GlobalAiLookupItem,
+    GlobalAnnotationFilter, GlobalAnnotationItem, NewAnnotationInput, ReaderSettings,
+    ReadingStatsSummary, ScanSummary, SettingsPatch, ShelfRecord, TagRecord, VocabReviewResult,
+    WatchedFolder,
 };
 use crate::error::{AppError, AppResult};
 use crate::file_assoc::{
@@ -31,7 +36,9 @@ use crate::scanner::{self, ImportDroppedSummary};
 
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
+    pub db_path: PathBuf,
     pub covers_dir: PathBuf,
+    pub snippets_dir: PathBuf,
     pub library_dir: PathBuf,
     pub file_cache: Arc<BookFileHandleCache>,
     pub http_client: reqwest::Client,
@@ -40,10 +47,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: Database, covers_dir: PathBuf, library_dir: PathBuf) -> Self {
+    pub fn new(
+        db: Database,
+        db_path: PathBuf,
+        covers_dir: PathBuf,
+        snippets_dir: PathBuf,
+        library_dir: PathBuf,
+    ) -> Self {
         Self {
             db: Arc::new(Mutex::new(db)),
+            db_path,
             covers_dir,
+            snippets_dir,
             library_dir,
             file_cache: Arc::new(BookFileHandleCache::default()),
             http_client: build_shared_http_client(),
@@ -387,10 +402,14 @@ pub fn set_book_cover_from_file_core(
     };
 
     std::fs::create_dir_all(covers_dir)?;
-    let versioned_name = format!("{book_id}-{}.{safe_ext}", now_millis());
+    let (final_bytes, final_ext) = match cover_thumb::encode_optimized_cover(&bytes, safe_ext) {
+        Some((opt_bytes, opt_ext)) => (opt_bytes, opt_ext),
+        None => (bytes, safe_ext),
+    };
+    let versioned_name = format!("{book_id}-{}.{final_ext}", now_millis());
     let cover_path = covers_dir.join(&versioned_name);
     let tmp_path = covers_dir.join(format!("{versioned_name}.tmp"));
-    std::fs::write(&tmp_path, &bytes)?;
+    std::fs::write(&tmp_path, &final_bytes)?;
     std::fs::rename(&tmp_path, &cover_path)?;
 
     let cover_str = cover_path.to_string_lossy().into_owned();
@@ -466,6 +485,115 @@ pub fn export_markdown_file_core(target_path: &str, content: &str) -> AppResult<
         return Err(err.into());
     }
     Ok(())
+}
+
+pub fn export_text_file_core(target_path: &str, content: &str) -> AppResult<()> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Export path cannot be empty".to_string()));
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "md" | "csv" | "tsv" | "txt") {
+        return Err(AppError::InvalidInput(format!(
+            "Unsupported text export extension '.{ext}'. Expected .md, .csv, .tsv, or .txt"
+        )));
+    }
+    export_markdown_file_core(trimmed, content)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownBundleEntry {
+    pub file_name: String,
+    pub content: String,
+}
+
+fn sanitize_bundle_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+            c if c.is_control() => ' ',
+            other => other,
+        })
+        .collect();
+    let collapsed = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches('.')
+        .to_string();
+    let base = if collapsed.is_empty() {
+        "notes".to_string()
+    } else {
+        collapsed.chars().take(80).collect()
+    };
+    if base.to_ascii_lowercase().ends_with(".md") {
+        base
+    } else {
+        format!("{base}.md")
+    }
+}
+
+fn copy_export_assets_into_dir(base_dir: &Path, assets: &[MarkdownAssetCopy]) -> AppResult<()> {
+    if assets.is_empty() {
+        return Ok(());
+    }
+    let assets_dir = base_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir)?;
+    for asset in assets {
+        let src = Path::new(asset.source_path.trim());
+        if !src.is_file() {
+            continue;
+        }
+        let safe_name = Path::new(asset.target_name.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("snapshot.png");
+        let dest = assets_dir.join(safe_name);
+        let _ = std::fs::copy(src, dest);
+    }
+    Ok(())
+}
+
+pub fn export_markdown_bundle_core(
+    dir_path: &str,
+    files: &[MarkdownBundleEntry],
+    assets: &[MarkdownAssetCopy],
+) -> AppResult<usize> {
+    let trimmed = dir_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Target folder cannot be empty".to_string()));
+    }
+    let dir = Path::new(trimmed);
+    std::fs::create_dir_all(dir)?;
+    let mut used = std::collections::HashSet::<String>::new();
+    let mut written = 0usize;
+
+    for entry in files {
+        let base_name = sanitize_bundle_filename(&entry.file_name);
+        let stem = base_name.trim_end_matches(".md").trim_end_matches(".MD");
+        let mut candidate = base_name.clone();
+        let mut counter = 2usize;
+        while used.contains(&candidate.to_ascii_lowercase()) {
+            candidate = format!("{stem}-{counter}.md");
+            counter += 1;
+        }
+        used.insert(candidate.to_ascii_lowercase());
+
+        let target = dir.join(&candidate);
+        let target_str = target.to_string_lossy().into_owned();
+        export_markdown_file_core(&target_str, &entry.content)?;
+        written += 1;
+    }
+
+    copy_export_assets_into_dir(dir, assets)?;
+    Ok(written)
 }
 
 #[tauri::command]
@@ -650,6 +778,36 @@ pub fn list_annotations(
 }
 
 #[tauri::command]
+pub fn list_all_annotations(
+    state: State<'_, AppState>,
+    filter: Option<GlobalAnnotationFilter>,
+) -> AppResult<Vec<GlobalAnnotationItem>> {
+    let guard = lock_db(&state.db)?;
+    guard.list_all_annotations(&filter.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn record_reading_time(
+    state: State<'_, AppState>,
+    book_id: String,
+    local_date: String,
+    delta_seconds: i64,
+    count_session: Option<bool>,
+) -> AppResult<i64> {
+    let guard = lock_db(&state.db)?;
+    guard.record_reading_time(&book_id, &local_date, delta_seconds, count_session.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn get_reading_stats(
+    state: State<'_, AppState>,
+    today_local_date: String,
+) -> AppResult<ReadingStatsSummary> {
+    let guard = lock_db(&state.db)?;
+    guard.get_reading_stats(&today_local_date)
+}
+
+#[tauri::command]
 pub fn create_annotation(
     state: State<'_, AppState>,
     input: NewAnnotationInput,
@@ -668,10 +826,244 @@ pub fn update_annotation(
     guard.update_annotation(&id, &patch)
 }
 
+fn cleanup_snippet_file(path_opt: Option<&str>, snippets_dir: &Path) {
+    let Some(raw) = path_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let p = Path::new(raw);
+    if p.is_file() && scanner::is_path_within(p, snippets_dir) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotAnnotationInput {
+    pub book_id: String,
+    pub anchor: String,
+    pub page_number: Option<i64>,
+    pub chapter_label: Option<String>,
+    pub quote: Option<String>,
+    pub note: Option<String>,
+    pub color: Option<String>,
+    pub rects_json: Option<String>,
+    pub png_bytes: Vec<u8>,
+}
+
+const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
+
+#[tauri::command]
+pub fn list_tags(state: State<'_, AppState>) -> AppResult<Vec<TagRecord>> {
+    let guard = lock_db(&state.db)?;
+    guard.list_tags()
+}
+
+#[tauri::command]
+pub fn create_tag(
+    state: State<'_, AppState>,
+    name: String,
+    color: Option<String>,
+) -> AppResult<TagRecord> {
+    let guard = lock_db(&state.db)?;
+    guard.create_tag(&name, color.as_deref())
+}
+
+#[tauri::command]
+pub fn update_tag(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    color: Option<String>,
+) -> AppResult<TagRecord> {
+    let guard = lock_db(&state.db)?;
+    guard.update_tag(&id, &name, color.as_deref())
+}
+
+#[tauri::command]
+pub fn delete_tag(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let guard = lock_db(&state.db)?;
+    guard.delete_tag(&id)
+}
+
+#[tauri::command]
+pub fn set_book_tags(
+    state: State<'_, AppState>,
+    book_id: String,
+    tag_ids: Vec<String>,
+) -> AppResult<Vec<TagRecord>> {
+    let guard = lock_db(&state.db)?;
+    guard.set_book_tags(&book_id, &tag_ids)
+}
+
+#[tauri::command]
+pub fn batch_add_tag_to_books(
+    state: State<'_, AppState>,
+    book_ids: Vec<String>,
+    tag_id: String,
+) -> AppResult<usize> {
+    let guard = lock_db(&state.db)?;
+    guard.batch_add_tag_to_books(&book_ids, &tag_id)
+}
+
+#[tauri::command]
+pub async fn save_pdf_snapshot_annotation(
+    state: State<'_, AppState>,
+    input: SnapshotAnnotationInput,
+) -> AppResult<AnnotationRecord> {
+    if input.png_bytes.is_empty() || input.png_bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Snapshot PNG size out of range ({} bytes)",
+            input.png_bytes.len()
+        )));
+    }
+    let db = Arc::clone(&state.db);
+    let snippets_dir = state.snippets_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&snippets_dir)?;
+        let fname = format!("snap-{}-{}.png", input.book_id, uuid::Uuid::new_v4());
+        let file_path = snippets_dir.join(&fname);
+        let tmp_path = snippets_dir.join(format!("{fname}.tmp"));
+        std::fs::write(&tmp_path, &input.png_bytes)?;
+        std::fs::rename(&tmp_path, &file_path)?;
+        let path_str = file_path.to_string_lossy().into_owned();
+
+        let created = {
+            let guard = lock_db(&db)?;
+            guard.create_annotation(&NewAnnotationInput {
+                book_id: input.book_id,
+                kind: "snapshot".to_string(),
+                anchor: input.anchor,
+                page_number: input.page_number,
+                chapter_label: input.chapter_label,
+                quote: input.quote,
+                note: input.note,
+                color: input.color.or_else(|| Some("sky".to_string())),
+                rects_json: input.rects_json,
+                image_path: Some(path_str),
+            })
+        };
+        if created.is_err() {
+            let _ = std::fs::remove_file(&file_path);
+        }
+        created
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownAssetCopy {
+    pub source_path: String,
+    pub target_name: String,
+}
+
+#[tauri::command]
+pub async fn export_markdown_with_assets(
+    target_path: String,
+    content: String,
+    assets: Vec<MarkdownAssetCopy>,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_markdown_file_core(&target_path, &content)?;
+        if !assets.is_empty() {
+            let parent = Path::new(target_path.trim())
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            copy_export_assets_into_dir(parent, &assets)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub fn review_vocab_card(
+    state: State<'_, AppState>,
+    cache_key: String,
+    rating: String,
+) -> AppResult<VocabReviewResult> {
+    let guard = lock_db(&state.db)?;
+    guard.review_vocab_card(&cache_key, &rating)
+}
+
+#[tauri::command]
+pub async fn create_library_backup(
+    state: State<'_, AppState>,
+    target_path: String,
+    tier: String,
+    include_api_keys: Option<bool>,
+) -> AppResult<BackupManifest> {
+    let db = Arc::clone(&state.db);
+    let covers_dir = state.covers_dir.clone();
+    let snippets_dir = state.snippets_dir.clone();
+    let library_dir = state.library_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = lock_db(&db)?;
+        backup::create_library_backup(
+            &guard,
+            &covers_dir,
+            &snippets_dir,
+            &library_dir,
+            Path::new(target_path.trim()),
+            &tier,
+            include_api_keys.unwrap_or(false),
+            env!("CARGO_PKG_VERSION"),
+        )
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn inspect_library_backup(zip_path: String) -> AppResult<BackupManifest> {
+    tauri::async_runtime::spawn_blocking(move || {
+        backup::inspect_library_backup(Path::new(zip_path.trim()))
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn restore_library_backup(
+    state: State<'_, AppState>,
+    zip_path: String,
+    mode: String,
+) -> AppResult<RestoreSummary> {
+    let db = Arc::clone(&state.db);
+    let db_path = state.db_path.clone();
+    let covers_dir = state.covers_dir.clone();
+    let snippets_dir = state.snippets_dir.clone();
+    let library_dir = state.library_dir.clone();
+    let file_cache = Arc::clone(&state.file_cache);
+    tauri::async_runtime::spawn_blocking(move || {
+        if mode == "replace" {
+            file_cache.clear();
+        }
+        let mut guard = lock_db(&db)?;
+        backup::restore_library_backup(
+            &mut guard,
+            &db_path,
+            &covers_dir,
+            &snippets_dir,
+            &library_dir,
+            Path::new(zip_path.trim()),
+            &mode,
+        )
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
 #[tauri::command]
 pub fn delete_annotation(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    let guard = lock_db(&state.db)?;
-    guard.delete_annotation(&id)
+    let img_path = {
+        let guard = lock_db(&state.db)?;
+        guard.delete_annotation(&id)?
+    };
+    cleanup_snippet_file(img_path.as_deref(), &state.snippets_dir);
+    Ok(())
 }
 
 #[tauri::command]
@@ -682,11 +1074,74 @@ pub async fn export_markdown_file(target_path: String, content: String) -> AppRe
 }
 
 #[tauri::command]
+pub async fn export_text_file(target_path: String, content: String) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || export_text_file_core(&target_path, &content))
+        .await
+        .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn export_markdown_bundle(
+    dir_path: String,
+    files: Vec<MarkdownBundleEntry>,
+    assets: Option<Vec<MarkdownAssetCopy>>,
+) -> AppResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_markdown_bundle_core(&dir_path, &files, assets.as_deref().unwrap_or(&[]))
+    })
+    .await
+    .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+#[tauri::command]
 pub fn remove_book(state: State<'_, AppState>, book_id: String) -> AppResult<()> {
     // Release any cached OS file handle BEFORE deleting the managed library file on Windows
     state.file_cache.invalidate(&book_id);
+    let snippets = {
+        let guard = lock_db(&state.db)?;
+        scanner::remove_book_and_cover(&guard, &book_id, &state.covers_dir, &state.library_dir)?
+    };
+    for sp in snippets {
+        cleanup_snippet_file(Some(&sp), &state.snippets_dir);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn batch_remove_books(state: State<'_, AppState>, book_ids: Vec<String>) -> AppResult<usize> {
+    for book_id in &book_ids {
+        state.file_cache.invalidate(book_id);
+    }
+    let mut removed = 0usize;
+    let mut all_snippets = Vec::new();
+    {
+        let guard = lock_db(&state.db)?;
+        for book_id in &book_ids {
+            if let Ok(snippets) = scanner::remove_book_and_cover(
+                &guard,
+                book_id,
+                &state.covers_dir,
+                &state.library_dir,
+            ) {
+                removed += 1;
+                all_snippets.extend(snippets);
+            }
+        }
+    }
+    for sp in all_snippets {
+        cleanup_snippet_file(Some(&sp), &state.snippets_dir);
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn batch_update_reading_status(
+    state: State<'_, AppState>,
+    book_ids: Vec<String>,
+    reading_status: String,
+) -> AppResult<usize> {
     let guard = lock_db(&state.db)?;
-    scanner::remove_book_and_cover(&guard, &book_id, &state.covers_dir, &state.library_dir)
+    guard.batch_update_reading_status(&book_ids, &reading_status)
 }
 
 #[tauri::command]
@@ -839,9 +1294,37 @@ pub fn reset_ai_usage(state: State<'_, AppState>) -> AppResult<AiUsageStats> {
 }
 
 #[tauri::command]
-pub fn clear_ai_cache(state: State<'_, AppState>) -> AppResult<usize> {
+pub fn clear_ai_cache(
+    state: State<'_, AppState>,
+    keep_starred: Option<bool>,
+) -> AppResult<usize> {
     let guard = lock_db(&state.db)?;
-    guard.clear_ai_cache()
+    guard.clear_ai_cache_filtered(keep_starred.unwrap_or(true))
+}
+
+#[tauri::command]
+pub fn list_ai_lookups(
+    state: State<'_, AppState>,
+    filter: Option<AiLookupFilter>,
+) -> AppResult<Vec<GlobalAiLookupItem>> {
+    let guard = lock_db(&state.db)?;
+    guard.list_ai_lookups(&filter.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn set_ai_lookup_starred(
+    state: State<'_, AppState>,
+    cache_key: String,
+    starred: bool,
+) -> AppResult<bool> {
+    let guard = lock_db(&state.db)?;
+    guard.set_ai_lookup_starred(&cache_key, starred)
+}
+
+#[tauri::command]
+pub fn delete_ai_lookup(state: State<'_, AppState>, cache_key: String) -> AppResult<()> {
+    let guard = lock_db(&state.db)?;
+    guard.delete_ai_lookup(&cache_key)
 }
 
 #[tauri::command]
@@ -928,6 +1411,112 @@ pub async fn set_shell_integration(enabled: bool) -> AppResult<ShellIntegrationS
     tauri::async_runtime::spawn_blocking(move || update_shell_integration(enabled))
         .await
         .map_err(|e| AppError::IoError(format!("Background task failed: {e}")))?
+}
+
+/// Validates that an external link uses an explicitly allowed safe scheme (`http:`, `https:`, `mailto:`)
+/// and contains no ASCII control characters.
+pub fn validate_external_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err(AppError::InvalidInput("Invalid external URL length".into()));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(AppError::InvalidInput(
+            "External URL contains illegal control characters".into(),
+        ));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = if lower.starts_with("https://") {
+            &trimmed[8..]
+        } else {
+            &trimmed[7..]
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+            return Err(AppError::InvalidInput("Malformed HTTP(S) URL".into()));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    if lower.starts_with("mailto:") {
+        let rest = trimmed[7..].trim();
+        if rest.is_empty() {
+            return Err(AppError::InvalidInput("Empty mailto URL".into()));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    Err(AppError::InvalidInput(
+        "Unsupported external URL scheme (only http, https, mailto are allowed)".into(),
+    ))
+}
+
+#[cfg(windows)]
+fn open_url_in_system_browser(url: &str) -> AppResult<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let op = to_wide_null("open");
+    let target = to_wide_null(url);
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result <= 32 {
+        return Err(AppError::IoError(format!(
+            "Failed to open external URL in system browser (ShellExecuteW code {result})"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_url_in_system_browser(url: &str) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(target_os = "macos"))]
+    let program = "xdg-open";
+
+    std::process::Command::new(program)
+        .arg(url)
+        .spawn()
+        .map_err(|e| AppError::IoError(format!("Failed to launch system browser: {e}")))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> AppResult<()> {
+    let safe_url = validate_external_url(&url)?;
+    open_url_in_system_browser(&safe_url)
 }
 
 #[cfg(test)]
@@ -1217,6 +1806,54 @@ mod tests {
         export_markdown_file_core(&md_path.to_string_lossy(), "# Notes\n\n> Quote").unwrap();
         assert_eq!(std::fs::read_to_string(&md_path).unwrap(), "# Notes\n\n> Quote");
 
+        // Bundle export copies referenced PDF snapshot assets into <bundle_dir>/assets/
+        let snap_src = root.join("snap-b1.png");
+        std::fs::write(&snap_src, b"\x89PNG\r\n\x1a\nSNAP").unwrap();
+        let bundle_dir = root.join("bundle_out");
+        let written = export_markdown_bundle_core(
+            &bundle_dir.to_string_lossy(),
+            &[MarkdownBundleEntry {
+                file_name: "Book-notes.md".to_string(),
+                content: "![Snap](./assets/snap-b1.png)".to_string(),
+            }],
+            &[MarkdownAssetCopy {
+                source_path: snap_src.to_string_lossy().into_owned(),
+                target_name: "snap-b1.png".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        assert!(bundle_dir.join("Book-notes.md").is_file());
+        assert_eq!(
+            std::fs::read(bundle_dir.join("assets").join("snap-b1.png")).unwrap(),
+            b"\x89PNG\r\n\x1a\nSNAP"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_external_urls_strictly_and_blocks_unsafe_schemes() {
+        assert_eq!(
+            validate_external_url(" https://www.economist.com/leaders/2026/05/14/oil?a=1&b=2#top ")
+                .unwrap(),
+            "https://www.economist.com/leaders/2026/05/14/oil?a=1&b=2#top"
+        );
+        assert_eq!(
+            validate_external_url("HTTP://example.com/path").unwrap(),
+            "HTTP://example.com/path"
+        );
+        assert_eq!(
+            validate_external_url("mailto:editor@example.com?subject=Hi").unwrap(),
+            "mailto:editor@example.com?subject=Hi"
+        );
+
+        assert!(validate_external_url("").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_external_url("cmd://calc").is_err());
+        assert!(validate_external_url("https://example.com/\ncalc").is_err());
+        assert!(validate_external_url("https://example.com/has space").is_err());
     }
 }

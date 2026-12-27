@@ -9,6 +9,7 @@ declare module '*vendor/foliate-js/view.js' {
 
   export interface FoliateSection {
     id: string;
+    size?: number;
     cfi?: string;
     linear?: string;
     load?: () => Promise<string>;
@@ -55,6 +56,7 @@ declare module '*vendor/foliate-js/view.js' {
     fraction?: number;
     section?: { current: number; total: number };
     location?: { current: number; next: number; total: number };
+    time?: { section?: number; total?: number };
     tocItem?: { label?: string; href?: string; id?: string | number } | null;
     cfi?: string;
     range?: Range;
@@ -70,9 +72,12 @@ declare module '*vendor/foliate-js/view.js' {
     end?: number;
     size?: number;
     viewSize?: number;
+    page?: number;
+    pages?: number;
     atStart?: boolean;
     atEnd?: boolean;
     setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
     getAttribute(name: string): string | null;
     getContents(): Array<{ doc: Document; index: number; overlayer?: unknown }>;
     setStyles(styles: string | [string, string]): void;
@@ -128,5 +133,41 @@ declare module '*vendor/foliate-js/overlayer.js' {
     static highlight(rects: DOMRectList | DOMRect[], options?: { color?: string }): SVGElement;
     static outline(rects: DOMRectList | DOMRect[], options?: { color?: string }): SVGElement;
     static underline(rects: DOMRectList | DOMRect[], options?: { color?: string }): SVGElement;
+  }
+}
+
+declare module '*vendor/foliate-js/vendor/zip.js' {
+  export interface ZipEntry {
+    filename: string;
+    uncompressedSize: number;
+    getData(writer: TextWriter): Promise<string>;
+    getData(writer: BlobWriter): Promise<Blob>;
+  }
+  export class ZipReader {
+    constructor(reader: unknown, options?: Record<string, unknown>);
+    getEntries(options?: Record<string, unknown>): Promise<ZipEntry[]>;
+    close(): Promise<void>;
+  }
+  export class TextWriter {
+    readonly __writerKind?: 'text';
+    constructor(encoding?: string);
+  }
+  export class BlobWriter {
+    readonly __writerKind?: 'blob';
+    constructor(mimeString?: string);
+  }
+  export function configure(opts: { useWebWorkers?: boolean; [key: string]: unknown }): void;
+}
+
+declare module '*vendor/foliate-js/epub.js' {
+  import type { FoliateBook } from '*vendor/foliate-js/view.js';
+  export class EPUB {
+    constructor(loader: {
+      entries?: unknown[];
+      loadText: (name: string) => Promise<string | null>;
+      loadBlob: (name: string, type?: string) => Promise<Blob | null>;
+      getSize: (name: string) => number;
+    });
+    init(): Promise<FoliateBook>;
   }
 }

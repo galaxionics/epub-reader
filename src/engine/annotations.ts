@@ -1,6 +1,6 @@
 import type { BookRecord } from '../types/library';
 
-export type AnnotationKind = 'bookmark' | 'highlight';
+export type AnnotationKind = 'bookmark' | 'highlight' | 'snapshot';
 export type HighlightColor = 'amber' | 'sage' | 'sky' | 'rose';
 
 export interface PdfHighlightRectPct {
@@ -21,6 +21,7 @@ export interface AnnotationRecord {
   note: string;
   color: HighlightColor;
   rectsJson: string | null;
+  imagePath?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -35,6 +36,7 @@ export interface NewAnnotationInput {
   note?: string;
   color?: HighlightColor;
   rectsJson?: string | null;
+  imagePath?: string | null;
 }
 
 export interface AnnotationPatch {
@@ -251,6 +253,30 @@ function describeLocation(item: AnnotationRecord, format: BookRecord['format']):
   return 'Location';
 }
 
+export interface SnapshotAssetRef {
+  sourcePath: string;
+  targetName: string;
+}
+
+function getPathBasename(rawPath: string): string {
+  const parts = rawPath.split(/[\\/]/);
+  return parts[parts.length - 1] || 'snapshot.png';
+}
+
+export function collectSnapshotAssets(annotations: readonly AnnotationRecord[]): SnapshotAssetRef[] {
+  const out: SnapshotAssetRef[] = [];
+  const seen = new Set<string>();
+  for (const a of annotations) {
+    if (a.kind !== 'snapshot' || !a.imagePath) continue;
+    const base = getPathBasename(a.imagePath);
+    if (!seen.has(base)) {
+      seen.add(base);
+      out.push({ sourcePath: a.imagePath, targetName: base });
+    }
+  }
+  return out;
+}
+
 export function formatAnnotationsToMarkdown(
   book: Pick<BookRecord, 'title' | 'author' | 'format'>,
   annotations: readonly AnnotationRecord[],
@@ -261,8 +287,11 @@ export function formatAnnotationsToMarkdown(
     .sort((a, b) => (a.pageNumber ?? 0) - (b.pageNumber ?? 0) || a.createdAt - b.createdAt);
 
   const highlights = annotations
-    .filter((a) => a.kind === 'highlight')
+    .filter((a) => a.kind === 'highlight' || a.kind === 'snapshot')
     .sort((a, b) => (a.pageNumber ?? 0) - (b.pageNumber ?? 0) || a.createdAt - b.createdAt);
+
+  const snapshotCount = highlights.filter((a) => a.kind === 'snapshot').length;
+  const highlightCount = highlights.length - snapshotCount;
 
   const lines: string[] = [];
   lines.push(`# ${book.title.trim() || 'Untitled Book'}`);
@@ -271,7 +300,7 @@ export function formatAnnotationsToMarkdown(
   }
   lines.push('');
   lines.push(
-    `> Format: ${book.format.toUpperCase()} · Exported: ${formatDateTag(exportedAtMs)} · ${highlights.length} highlight${highlights.length === 1 ? '' : 's'}, ${bookmarks.length} bookmark${bookmarks.length === 1 ? '' : 's'}`,
+    `> Format: ${book.format.toUpperCase()} · Exported: ${formatDateTag(exportedAtMs)} · ${highlightCount} highlight${highlightCount === 1 ? '' : 's'}${snapshotCount > 0 ? `, ${snapshotCount} snapshot${snapshotCount === 1 ? '' : 's'}` : ''}, ${bookmarks.length} bookmark${bookmarks.length === 1 ? '' : 's'}`,
   );
 
   if (bookmarks.length > 0) {
@@ -306,6 +335,11 @@ export function formatAnnotationsToMarkdown(
       lines.push(`### ${groupTitle}`);
       for (const item of items) {
         lines.push('');
+        if (item.kind === 'snapshot' && item.imagePath) {
+          const fname = getPathBasename(item.imagePath);
+          lines.push(`![Snapshot (${groupTitle})](./assets/${fname})`);
+          lines.push('');
+        }
         const quote = item.quote.trim();
         if (quote) {
           lines.push(formatBlockquote(quote));
@@ -318,7 +352,7 @@ export function formatAnnotationsToMarkdown(
         const colorSpec = getHighlightColorSpec(item.color);
         const dateTag = formatDateTag(item.createdAt);
         lines.push('');
-        lines.push(`*${colorSpec.label}${dateTag ? ` · ${dateTag}` : ''}*`);
+        lines.push(`*${item.kind === 'snapshot' ? 'Snapshot · ' : ''}${colorSpec.label}${dateTag ? ` · ${dateTag}` : ''}*`);
       }
     }
   }

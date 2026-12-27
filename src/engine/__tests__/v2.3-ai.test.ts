@@ -160,7 +160,7 @@ describe('v2.3 AI Store Stream State Machine & Integration Contracts', () => {
 
   it('wires AI popover, selection actions, and global settings modal cleanly', () => {
     const readerSrc = readFileSync(resolve(__dirname, '../../pages/ReaderPage.tsx'), 'utf8');
-    expect(readerSrc).toContain('<AiTranslatePopover />');
+    expect(readerSrc).toContain('<AiTranslatePopover');
     expect(readerSrc).toContain('onTranslate=');
     expect(readerSrc).toContain('onAskAi=');
 

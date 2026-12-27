@@ -8,19 +8,21 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
-use crate::db::{AiConfig, Database};
+use crate::db::{AiCacheMetaInput, AiConfig, Database};
 use crate::error::{AppError, AppResult};
 
 pub const AI_STREAM_EVENT_NAME: &str = "ai-stream-event";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub image_data_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiStreamRequest {
     pub request_id: String,
@@ -31,6 +33,11 @@ pub struct AiStreamRequest {
     pub book_id: Option<String>,
     pub mode: Option<String>,
     pub selected_text: Option<String>,
+    pub selection_kind: Option<String>,
+    pub context_text: Option<String>,
+    pub anchor: Option<String>,
+    pub page_number: Option<i64>,
+    pub chapter_label: Option<String>,
     pub bypass_cache: Option<bool>,
 }
 
@@ -135,25 +142,108 @@ pub fn build_models_url(base_url: &str) -> String {
     format!("{}/models", root.trim_end_matches('/'))
 }
 
+pub fn is_likely_vision_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    const HINTS: &[&str] = &[
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "gemini",
+        "claude-3",
+        "claude-4",
+        "claude-sonnet",
+        "claude-opus",
+        "vl",
+        "vision",
+        "llava",
+        "pixtral",
+        "minicpm-v",
+        "internvl",
+        "glm-4v",
+        "bakllava",
+        "moondream",
+    ];
+    HINTS.iter().any(|h| m.contains(h))
+}
+
+pub fn resolve_effective_endpoint(
+    config: &AiConfig,
+    has_images: bool,
+) -> (String, String, String, bool) {
+    if has_images {
+        let vmodel = config.vision_model.trim();
+        if !vmodel.is_empty() {
+            let vurl = if config.vision_base_url.trim().is_empty() {
+                config.base_url.clone()
+            } else {
+                config.vision_base_url.clone()
+            };
+            let vkey = if config.vision_api_key.trim().is_empty() {
+                config.api_key.clone()
+            } else {
+                config.vision_api_key.clone()
+            };
+            return (vurl, vkey, vmodel.to_string(), true);
+        }
+        if is_likely_vision_model(&config.model) {
+            return (
+                config.base_url.clone(),
+                config.api_key.clone(),
+                config.model.clone(),
+                true,
+            );
+        }
+    }
+    (
+        config.base_url.clone(),
+        config.api_key.clone(),
+        config.model.clone(),
+        false,
+    )
+}
+
 /// Builds the official DeepSeek / OpenAI-compatible streaming payload.
 /// Per DeepSeek official docs (`api-docs.deepseek.com`), `deepseek-flash` enables thinking by default;
 /// passing `"thinking": {"type": "disabled"}` keeps translation instant & avoids paying for reasoning tokens.
 pub fn build_chat_payload(config: &AiConfig, req: &AiStreamRequest) -> Value {
+    let has_images = req
+        .messages
+        .iter()
+        .any(|m| m.image_data_url.as_deref().is_some_and(|s| s.starts_with("data:image/")));
+    let (eff_base_url, _, eff_model, use_vision) = resolve_effective_endpoint(config, has_images);
+
     let messages: Vec<Value> = req
         .messages
         .iter()
-        .map(|m| json!({ "role": m.role, "content": m.content }))
+        .map(|m| {
+            if use_vision {
+                if let Some(img_url) = m
+                    .image_data_url
+                    .as_deref()
+                    .filter(|s| s.starts_with("data:image/"))
+                {
+                    return json!({
+                        "role": m.role,
+                        "content": [
+                            { "type": "text", "text": m.content },
+                            { "type": "image_url", "image_url": { "url": img_url } }
+                        ]
+                    });
+                }
+            }
+            json!({ "role": m.role, "content": m.content })
+        })
         .collect();
 
     let mut body = json!({
-        "model": config.model,
+        "model": eff_model,
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
         "max_tokens": req.max_tokens.unwrap_or(900).clamp(64, 4096),
     });
 
-    let deepseek = is_deepseek_target(&config.base_url, &config.model);
+    let deepseek = is_deepseek_target(&eff_base_url, &eff_model);
     if deepseek {
         if config.thinking_mode {
             body["thinking"] = json!({ "type": "enabled" });
@@ -381,6 +471,16 @@ pub async fn run_ai_stream(
             };
             if let Some(cached_text) = cached {
                 if let Ok(guard) = db.lock() {
+                    let _ = guard.touch_ai_cache_hit(
+                        cache_key,
+                        &AiCacheMetaInput {
+                            selection_kind: req.selection_kind.as_deref(),
+                            context_text: req.context_text.as_deref(),
+                            anchor: req.anchor.as_deref(),
+                            page_number: req.page_number,
+                            chapter_label: req.chapter_label.as_deref(),
+                        },
+                    );
                     let _ = guard.record_ai_usage(true, 0, 0, 0, 0.0);
                 }
                 emit_stream_event(
@@ -401,7 +501,16 @@ pub async fn run_ai_stream(
         }
     }
 
-    if config.api_key.trim().is_empty() && !config.base_url.contains("localhost") && !config.base_url.contains("127.0.0.1") {
+    let has_images = req
+        .messages
+        .iter()
+        .any(|m| m.image_data_url.as_deref().is_some_and(|s| s.starts_with("data:image/")));
+    let (eff_base_url, eff_api_key, _, _) = resolve_effective_endpoint(&config, has_images);
+
+    if eff_api_key.trim().is_empty()
+        && !eff_base_url.contains("localhost")
+        && !eff_base_url.contains("127.0.0.1")
+    {
         emit_stream_event(
             &app,
             AiStreamEventPayload {
@@ -412,14 +521,14 @@ pub async fn run_ai_stream(
                 from_cache: false,
                 usage: None,
                 code: Some("MISSING_API_KEY".to_string()),
-                message: Some("尚未配置 API Key，请先在 AI 设置中填入你的 DeepSeek API Key。".to_string()),
+                message: Some("尚未配置 API Key，请先在 AI 设置中填入你的 API Key。".to_string()),
             },
         );
         return Ok(());
     }
 
     let mut cancel_rx = registry.register(&request_id);
-    let url = build_chat_completions_url(&config.base_url);
+    let url = build_chat_completions_url(&eff_base_url);
     let payload = build_chat_payload(&config, &req);
     let is_peak = is_china_peak_hour_now();
 
@@ -427,8 +536,8 @@ pub async fn run_ai_stream(
         .post(&url)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream");
-    if !config.api_key.trim().is_empty() {
-        builder = builder.header("Authorization", format!("Bearer {}", config.api_key.trim()));
+    if !eff_api_key.trim().is_empty() {
+        builder = builder.header("Authorization", format!("Bearer {}", eff_api_key.trim()));
     }
 
     let response = tokio::select! {
@@ -581,12 +690,19 @@ pub async fn run_ai_stream(
     if !full_text.trim().is_empty() {
         if let Ok(guard) = db.lock() {
             if let Some(cache_key) = req.cache_key.as_deref().filter(|s| !s.is_empty()) {
-                let _ = guard.put_ai_cache(
+                let _ = guard.put_ai_cache_with_meta(
                     cache_key,
                     req.book_id.as_deref().unwrap_or(""),
                     req.mode.as_deref().unwrap_or("translate"),
                     req.selected_text.as_deref().unwrap_or(""),
                     &full_text,
+                    &AiCacheMetaInput {
+                        selection_kind: req.selection_kind.as_deref(),
+                        context_text: req.context_text.as_deref(),
+                        anchor: req.anchor.as_deref(),
+                        page_number: req.page_number,
+                        chapter_label: req.chapter_label.as_deref(),
+                    },
                 );
             }
             let u = final_usage.clone().unwrap_or_default();
@@ -760,6 +876,9 @@ mod tests {
             target_lang: "zh-CN".to_string(),
             thinking_mode,
             auto_translate: false,
+            vision_base_url: String::new(),
+            vision_api_key: String::new(),
+            vision_model: String::new(),
             updated_at: 0,
         }
     }
@@ -771,14 +890,11 @@ mod tests {
             messages: vec![AiChatMessage {
                 role: "user".to_string(),
                 content: "hello".to_string(),
+                image_data_url: None,
             }],
             temperature: Some(0.35),
             max_tokens: Some(400),
-            cache_key: None,
-            book_id: None,
-            mode: None,
-            selected_text: None,
-            bypass_cache: None,
+            ..Default::default()
         };
 
         let body_fast = build_chat_payload(&sample_config(false), &req);
@@ -829,5 +945,41 @@ mod tests {
         let (code, msg) = map_http_status_error(402, "");
         assert_eq!(code, "INSUFFICIENT_BALANCE");
         assert!(msg.contains("余额不足"));
+    }
+
+    #[test]
+    fn multimodal_payload_routes_to_vision_model_and_falls_back_on_text_only() {
+        let img_req = AiStreamRequest {
+            request_id: "vis-1".to_string(),
+            messages: vec![AiChatMessage {
+                role: "user".to_string(),
+                content: "Explain this diagram".to_string(),
+                image_data_url: Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+            }],
+            ..Default::default()
+        };
+
+        // 1. Text-only DeepSeek without vision model -> strips image_url safely
+        let ds_cfg = sample_config(false);
+        let fallback = build_chat_payload(&ds_cfg, &img_req);
+        assert_eq!(fallback["model"], "deepseek-flash");
+        assert!(fallback["messages"][0]["content"].is_string());
+
+        // 2. Separate Vision Model configured -> routes to vision endpoint with image_url array
+        let mut vis_cfg = sample_config(false);
+        vis_cfg.vision_base_url = "https://api.openai.com/v1".to_string();
+        vis_cfg.vision_api_key = "sk-vis".to_string();
+        vis_cfg.vision_model = "gpt-4o-mini".to_string();
+        let (eff_url, eff_key, eff_model, using_vis) =
+            resolve_effective_endpoint(&vis_cfg, true);
+        assert!(using_vis);
+        assert_eq!(eff_url, "https://api.openai.com/v1");
+        assert_eq!(eff_key, "sk-vis");
+        assert_eq!(eff_model, "gpt-4o-mini");
+
+        let vis_payload = build_chat_payload(&vis_cfg, &img_req);
+        assert_eq!(vis_payload["model"], "gpt-4o-mini");
+        assert!(vis_payload["messages"][0]["content"].is_array());
+        assert_eq!(vis_payload["messages"][0]["content"][1]["type"], "image_url");
     }
 }

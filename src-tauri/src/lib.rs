@@ -1,5 +1,7 @@
 mod ai;
+mod backup;
 mod commands;
+mod cover_thumb;
 mod db;
 mod epub_meta;
 mod error;
@@ -54,8 +56,10 @@ pub fn run() {
 
             let db_path = app_data_dir.join("library.db");
             let covers_dir = app_cache_dir.join("covers");
+            let snippets_dir = app_data_dir.join("snippets");
             let library_dir = app_data_dir.join("library");
             std::fs::create_dir_all(&covers_dir)?;
+            std::fs::create_dir_all(&snippets_dir)?;
             std::fs::create_dir_all(&library_dir)?;
 
             let database = match Database::open(&db_path) {
@@ -67,12 +71,19 @@ pub fn run() {
                 }
             };
 
-            let app_state = AppState::new(database, covers_dir, library_dir.clone());
+            let app_state = AppState::new(
+                database,
+                db_path.clone(),
+                covers_dir.clone(),
+                snippets_dir.clone(),
+                library_dir.clone(),
+            );
             let initial_paths = file_assoc::extract_book_paths_from_args(std::env::args(), None);
             if !initial_paths.is_empty() {
                 app_state.push_pending_open_paths(initial_paths);
             }
             let migrate_db = Arc::clone(&app_state.db);
+            let covers_opt_db = Arc::clone(&app_state.db);
             app.manage(app_state);
 
             // In release builds on Windows, keep existing shell context menu synced if exe moved
@@ -90,6 +101,11 @@ pub fn run() {
                 if let Err(err) = scanner::migrate_unmanaged_books_concurrent(&migrate_db, &library_dir) {
                     eprintln!("[epub-reader] Background library migration warning: {err}");
                 }
+            });
+
+            // Quietly downscale oversized legacy cover cache files (>250 KiB) in background
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = cover_thumb::optimize_legacy_covers(&covers_dir, &covers_opt_db);
             });
 
             // Restore & persist main window geometry/maximized state cleanly
@@ -134,6 +150,8 @@ pub fn run() {
             commands::add_book_files,
             commands::import_dropped_paths,
             commands::remove_book,
+            commands::batch_remove_books,
+            commands::batch_update_reading_status,
             commands::relocate_book,
             commands::update_book_info,
             commands::set_book_cover_from_file,
@@ -143,11 +161,24 @@ pub fn run() {
             commands::rename_shelf,
             commands::delete_shelf,
             commands::move_books_to_shelf,
+            commands::list_tags,
+            commands::create_tag,
+            commands::update_tag,
+            commands::delete_tag,
+            commands::set_book_tags,
+            commands::batch_add_tag_to_books,
             commands::list_annotations,
+            commands::list_all_annotations,
             commands::create_annotation,
+            commands::save_pdf_snapshot_annotation,
             commands::update_annotation,
             commands::delete_annotation,
             commands::export_markdown_file,
+            commands::export_markdown_with_assets,
+            commands::export_text_file,
+            commands::export_markdown_bundle,
+            commands::record_reading_time,
+            commands::get_reading_stats,
             commands::read_epub_bytes,
             commands::read_book_bytes,
             commands::get_book_file_size,
@@ -162,13 +193,21 @@ pub fn run() {
             commands::get_ai_usage,
             commands::reset_ai_usage,
             commands::clear_ai_cache,
+            commands::list_ai_lookups,
+            commands::set_ai_lookup_starred,
+            commands::delete_ai_lookup,
+            commands::review_vocab_card,
             commands::ai_check_balance,
             commands::ai_stream_chat,
             commands::ai_cancel_stream,
+            commands::create_library_backup,
+            commands::inspect_library_backup,
+            commands::restore_library_backup,
             commands::take_pending_open_files,
             commands::open_external_files,
             commands::get_shell_integration_status,
             commands::set_shell_integration,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { memo, useEffect, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { AnimatePresence, m } from 'motion/react';
@@ -22,7 +23,12 @@ interface BookCardProps {
   book: BookRecord;
   shelves: ShelfRecord[];
   isDragging?: boolean;
+  selectionMode?: boolean;
+  selected?: boolean;
+  coverTransitionName?: string;
+  enableLayoutAnim?: boolean;
   onOpen: (book: BookRecord) => void;
+  onToggleSelect?: (book: BookRecord, shiftKey: boolean) => void;
   onEditInfo: (book: BookRecord) => void;
   onMoveToShelf: (book: BookRecord, shelfId: string | null) => void;
   onRelocate: (book: BookRecord) => void;
@@ -34,7 +40,12 @@ export const BookCard = memo(function BookCard({
   book,
   shelves,
   isDragging = false,
+  selectionMode = false,
+  selected = false,
+  coverTransitionName,
+  enableLayoutAnim = false,
   onOpen,
+  onToggleSelect,
   onEditInfo,
   onMoveToShelf,
   onRelocate,
@@ -88,25 +99,53 @@ export const BookCard = memo(function BookCard({
       ? convertFileSrc(book.coverPath)
       : null;
 
+  const coverStyle = coverTransitionName
+    ? ({ viewTransitionName: coverTransitionName } as CSSProperties)
+    : undefined;
+
   return (
-    <article
+    <m.article
+      layout={enableLayoutAnim ? 'position' : false}
+      transition={SPRING_SNAPPY}
       className={`${styles.card} ${menuOpen ? styles.cardMenuOpen : ''} ${
         isDragging ? styles.cardDragging : ''
-      }`}
+      } ${selected ? styles.cardSelected : ''}`}
     >
       <div className={styles.coverStage} ref={menuRef}>
         <button
           type="button"
           className={styles.coverButton}
-          disabled={isMissing}
+          style={coverStyle}
+          disabled={isMissing && !selectionMode}
           onPointerDown={(e) => {
-            if (e.button === 0 && !isMissing) {
+            if (e.button === 0 && !isMissing && !selectionMode) {
               onDragStartCandidate?.(book, e.clientX, e.clientY);
             }
           }}
-          onClick={() => onOpen(book)}
-          title={isMissing ? `Missing file: ${book.filePath}` : `Read "${book.title}"`}
+          onClick={(e) => {
+            if (selectionMode || e.ctrlKey || e.metaKey) {
+              e.preventDefault();
+              onToggleSelect?.(book, e.shiftKey);
+              return;
+            }
+            onOpen(book);
+          }}
+          title={
+            selectionMode
+              ? `Select "${book.title}"`
+              : isMissing
+                ? `Missing file: ${book.filePath}`
+                : `Read "${book.title}"`
+          }
         >
+          {selectionMode && (
+            <span
+              className={`${styles.selectCheck} ${selected ? styles.selectCheckActive : ''}`}
+              aria-hidden="true"
+            >
+              {selected && <Check size={12} strokeWidth={2.6} />}
+            </span>
+          )}
           <div className={`${styles.coverMedia} ${isMissing ? styles.missingDim : ''}`}>
             {coverSrc ? (
               <img
@@ -326,6 +365,6 @@ export const BookCard = memo(function BookCard({
           <span className={styles.progressLabel}>{progressText}</span>
         </div>
       </div>
-    </article>
+    </m.article>
   );
 });

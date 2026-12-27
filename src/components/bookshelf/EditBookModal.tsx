@@ -3,14 +3,19 @@ import { convertFileSrc } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { AnimatePresence, m } from 'motion/react';
 import { ImagePlus, RotateCcw, Trash2, X } from 'lucide-react';
-import type { BookInfoPatch, BookRecord, ReadingStatus, ShelfRecord } from '../../types/library';
+import type { BookInfoPatch, BookRecord, ReadingStatus, ShelfRecord, TagRecord } from '../../types/library';
 import { SPRING_SMOOTH, TWEEN_EXIT, TWEEN_FADE } from '../../styles/motion';
 import { DefaultCover } from './DefaultCover';
 import styles from './EditBookModal.module.css';
 
+const TAG_PALETTE = ['#3B82F6', '#10B981', '#F59E0B', '#EC4899', '#8B5CF6', '#64748B'];
+
 interface EditBookModalProps {
   book: BookRecord | null;
   shelves: ShelfRecord[];
+  tags?: TagRecord[];
+  onCreateTag?: (name: string, color?: string) => Promise<TagRecord | null>;
+  onSetBookTags?: (bookId: string, tagIds: string[]) => Promise<TagRecord[]>;
   onSaveInfo: (bookId: string, patch: BookInfoPatch) => Promise<BookRecord | null>;
   onReplaceCover: (bookId: string, imagePath: string) => Promise<BookRecord | null>;
   onClearCover: (bookId: string) => Promise<BookRecord | null>;
@@ -26,6 +31,9 @@ const STATUS_OPTIONS: Array<{ id: ReadingStatus; label: string }> = [
 export function EditBookModal({
   book,
   shelves,
+  tags = [],
+  onCreateTag,
+  onSetBookTags,
   onSaveInfo,
   onReplaceCover,
   onClearCover,
@@ -35,6 +43,8 @@ export function EditBookModal({
   const [author, setAuthor] = useState('');
   const [shelfId, setShelfId] = useState('');
   const [readingStatus, setReadingStatus] = useState<ReadingStatus>('unread');
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [newTagDraft, setNewTagDraft] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -45,6 +55,8 @@ export function EditBookModal({
     setAuthor(book.author);
     setShelfId(book.shelfId ?? '');
     setReadingStatus(book.readingStatus ?? 'unread');
+    setSelectedTagIds((book.tags ?? []).map((t) => t.id));
+    setNewTagDraft('');
     setConfirmReset(false);
     setImgFailed(false);
   }, [book?.id]);
@@ -113,6 +125,17 @@ export function EditBookModal({
     }
   };
 
+  const handleAddNewTag = async () => {
+    const clean = newTagDraft.trim().replace(/^#/, '');
+    if (!clean || !onCreateTag) return;
+    const color = TAG_PALETTE[tags.length % TAG_PALETTE.length];
+    const created = await onCreateTag(clean, color);
+    if (created) {
+      setSelectedTagIds((cur) => (cur.includes(created.id) ? cur : [...cur, created.id]));
+      setNewTagDraft('');
+    }
+  };
+
   const handleSave = async () => {
     if (!book || busy || !title.trim()) return;
     setBusy(true);
@@ -123,6 +146,9 @@ export function EditBookModal({
         shelfId: shelfId || null,
         readingStatus,
       });
+      if (onSetBookTags) {
+        await onSetBookTags(book.id, selectedTagIds);
+      }
       if (updated) {
         onClose();
       }
@@ -276,6 +302,72 @@ export function EditBookModal({
                       </button>
                     ))}
                   </div>
+                </div>
+
+                <div className={styles.field}>
+                  <span className={styles.label}>Tags</span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                    {tags.map((t) => {
+                      const active = selectedTagIds.includes(t.id);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedTagIds((cur) =>
+                              cur.includes(t.id) ? cur.filter((id) => id !== t.id) : [...cur, t.id],
+                            )
+                          }
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '3px 8px',
+                            borderRadius: 999,
+                            fontSize: 11.5,
+                            border: `1px solid ${active ? t.color : 'var(--chrome-border)'}`,
+                            background: active ? `${t.color}22` : 'transparent',
+                            color: 'var(--chrome-fg)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: '50%',
+                              background: t.color,
+                            }}
+                          />
+                          {t.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {onCreateTag && (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        type="text"
+                        className={styles.input}
+                        value={newTagDraft}
+                        placeholder="Add tag (Enter to create)..."
+                        onChange={(e) => setNewTagDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleAddNewTag();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className={styles.cancelBtn}
+                        onClick={() => void handleAddNewTag()}
+                      >
+                        Add
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className={styles.resetRow}>

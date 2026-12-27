@@ -1,41 +1,89 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { convertFileSrc } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { AnimatePresence, m } from 'motion/react';
 import {
+  ArchiveRestore,
   ArrowUpDown,
+  BarChart3,
   BookOpen,
+  Check,
+  CheckSquare,
+  Command,
   FileCheck2,
   FilePlus2,
   FolderOpen,
+  Languages,
+  LayoutGrid,
+  List,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  StickyNote,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { ipc, type ShellIntegrationStatus } from '../types/ipc';
-import type { BookRecord } from '../types/library';
+import type {
+  BookRecord,
+  GlobalAiLookupItem,
+  GlobalAnnotationItem,
+  ReadingStatus,
+} from '../types/library';
+import type { LibraryWorkspaceTab } from '../types/reader';
 import { useLibraryStore } from '../stores/useLibraryStore';
+import { useSettingsStore } from '../stores/useSettingsStore';
 import { useAiStore } from '../stores/useAiStore';
-import { SPRING_SMOOTH, SPRING_SNAPPY, TWEEN_EXIT, TWEEN_FADE } from '../styles/motion';
+import { formatReadingDuration } from '../engine/useReadingTimer';
+import {
+  ACTIVE_COVER_VT_NAME,
+  getActiveCoverTransition,
+  SPRING_SMOOTH,
+  SPRING_SNAPPY,
+  subscribeCoverTransition,
+  TWEEN_EXIT,
+  TWEEN_FADE,
+  type CoverTransitionOrigin,
+} from '../styles/motion';
 import { WindowControls, startWindowDragIfEligible } from '../components/chrome/WindowControls';
 import { BookCard } from '../components/bookshelf/BookCard';
 import { ContinueReadingCard } from '../components/bookshelf/ContinueReadingCard';
+import { DefaultCover } from '../components/bookshelf/DefaultCover';
 import { EditBookModal } from '../components/bookshelf/EditBookModal';
 import { FolderManagerModal } from '../components/bookshelf/FolderManagerModal';
 import { ShelfBar } from '../components/bookshelf/ShelfBar';
+import { GlobalNotesView } from '../components/bookshelf/GlobalNotesView';
+import { GlobalVocabView } from '../components/bookshelf/GlobalVocabView';
+import { ReadingStatsView } from '../components/bookshelf/ReadingStatsView';
+import { TagFilterBar } from '../components/bookshelf/TagFilterBar';
+import { BackupRestoreModal } from '../components/bookshelf/BackupRestoreModal';
 import {
   type BookshelfFormatFilter,
   type BookshelfSort,
+  type BookshelfStatusFilter,
   filterAndSortBooks,
   pickContinueReadingBook,
 } from '../components/bookshelf/bookshelfUtils';
 import styles from './BookshelfPage.module.css';
 
 interface BookshelfPageProps {
-  onOpenBook: (book: BookRecord) => void;
+  onOpenBook: (book: BookRecord, origin?: CoverTransitionOrigin) => void;
+  onOpenBookAtAnnotation: (book: BookRecord, annotation: GlobalAnnotationItem) => void;
+  onOpenBookAtLookup?: (book: BookRecord, item: GlobalAiLookupItem) => void;
+  onOpenCommandPalette: () => void;
 }
 
 interface PointerDragState {
@@ -53,6 +101,20 @@ const FORMAT_TABS: Array<{ id: BookshelfFormatFilter; label: string }> = [
   { id: 'pdf', label: 'PDF' },
 ];
 
+const STATUS_TABS: Array<{ id: BookshelfStatusFilter; label: string }> = [
+  { id: 'all', label: 'All Status' },
+  { id: 'reading', label: 'Reading' },
+  { id: 'unread', label: 'Unread' },
+  { id: 'finished', label: 'Finished' },
+];
+
+const WORKSPACE_TABS: Array<{ id: LibraryWorkspaceTab; label: string }> = [
+  { id: 'books', label: 'Books' },
+  { id: 'notes', label: 'Notes' },
+  { id: 'vocab', label: 'Vocab' },
+  { id: 'stats', label: 'Activity' },
+];
+
 function findDropShelfIdAt(x: number, y: number): string | null {
   if (typeof document === 'undefined' || typeof document.elementsFromPoint !== 'function') {
     return null;
@@ -67,13 +129,21 @@ function findDropShelfIdAt(x: number, y: number): string | null {
   return null;
 }
 
-export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
+export function BookshelfPage({
+  onOpenBook,
+  onOpenBookAtAnnotation,
+  onOpenBookAtLookup,
+  onOpenCommandPalette,
+}: BookshelfPageProps) {
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
   const books = useLibraryStore((s) => s.books);
   const folders = useLibraryStore((s) => s.folders);
   const shelves = useLibraryStore((s) => s.shelves);
+  const tags = useLibraryStore((s) => s.tags);
+  const activeTagIds = useLibraryStore((s) => s.activeTagIds);
   const activeShelfFilter = useLibraryStore((s) => s.activeShelfFilter);
+  const activeWorkspaceTab = useLibraryStore((s) => s.activeWorkspaceTab);
   const loading = useLibraryStore((s) => s.loading);
   const scanning = useLibraryStore((s) => s.scanning);
   const folderModalOpen = useLibraryStore((s) => s.folderModalOpen);
@@ -87,24 +157,46 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const importBookFiles = useLibraryStore((s) => s.importBookFiles);
   const importDroppedPaths = useLibraryStore((s) => s.importDroppedPaths);
   const removeBook = useLibraryStore((s) => s.removeBook);
+  const batchRemoveBooks = useLibraryStore((s) => s.batchRemoveBooks);
+  const batchUpdateReadingStatus = useLibraryStore((s) => s.batchUpdateReadingStatus);
   const relocateBook = useLibraryStore((s) => s.relocateBook);
   const updateBookInfo = useLibraryStore((s) => s.updateBookInfo);
   const setBookCoverFromFile = useLibraryStore((s) => s.setBookCoverFromFile);
   const clearBookCover = useLibraryStore((s) => s.clearBookCover);
   const setActiveShelfFilter = useLibraryStore((s) => s.setActiveShelfFilter);
+  const setActiveWorkspaceTab = useLibraryStore((s) => s.setActiveWorkspaceTab);
   const createShelf = useLibraryStore((s) => s.createShelf);
   const renameShelf = useLibraryStore((s) => s.renameShelf);
   const deleteShelf = useLibraryStore((s) => s.deleteShelf);
   const moveBooksToShelf = useLibraryStore((s) => s.moveBooksToShelf);
+  const createTag = useLibraryStore((s) => s.createTag);
+  const updateTag = useLibraryStore((s) => s.updateTag);
+  const deleteTag = useLibraryStore((s) => s.deleteTag);
+  const setBookTags = useLibraryStore((s) => s.setBookTags);
+  const batchAddTagToBooks = useLibraryStore((s) => s.batchAddTagToBooks);
+  const toggleActiveTagId = useLibraryStore((s) => s.toggleActiveTagId);
+  const clearActiveTagIds = useLibraryStore((s) => s.clearActiveTagIds);
   const setFolderModalOpen = useLibraryStore((s) => s.setFolderModalOpen);
   const clearError = useLibraryStore((s) => s.clearError);
   const clearScanSummary = useLibraryStore((s) => s.clearScanSummary);
   const setAiSettingsOpen = useAiStore((s) => s.setSettingsOpen);
 
+  const libraryViewMode = useSettingsStore((s) => s.settings.libraryViewMode);
+  const dailyGoalMinutes = useSettingsStore((s) => s.settings.dailyGoalMinutes);
+  const setLibraryViewMode = useSettingsStore((s) => s.setLibraryViewMode);
+  const setDailyGoalMinutes = useSettingsStore((s) => s.setDailyGoalMinutes);
+
+  const activeCoverTransition = useSyncExternalStore(
+    subscribeCoverTransition,
+    getActiveCoverTransition,
+    () => null,
+  );
+
   const [draggingOver, setDraggingOver] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [formatFilter, setFormatFilter] = useState<BookshelfFormatFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<BookshelfStatusFilter>('all');
   const [sortBy, setSortBy] = useState<BookshelfSort>('recent');
   const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus | null>(null);
   const [shellBusy, setShellBusy] = useState(false);
@@ -112,6 +204,11 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const [editingBookId, setEditingBookId] = useState<string | null>(null);
   const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
   const [dragHoverShelfId, setDragHoverShelfId] = useState<string | null>(null);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBatchRemove, setConfirmBatchRemove] = useState(false);
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const lastSelectedIdRef = useRef<string | null>(null);
 
   const pageRef = useRef<HTMLDivElement | null>(null);
   const scrollSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -120,12 +217,23 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const activeShelfFilterRef = useRef(activeShelfFilter);
   activeShelfFilterRef.current = activeShelfFilter;
 
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const shelfById = useMemo(() => new Map(shelves.map((s) => [s.id, s])), [shelves]);
+  const tagCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const b of books) {
+      for (const t of b.tags ?? []) {
+        counts.set(t.id, (counts.get(t.id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [books]);
+
   const editingBook = useMemo(
     () => (editingBookId ? books.find((b) => b.id === editingBookId) ?? null : null),
     [books, editingBookId],
   );
 
-  // Offload sticky header shadow detection from per-frame onScroll to IntersectionObserver
   useEffect(() => {
     const root = pageRef.current;
     const sentinel = scrollSentinelRef.current;
@@ -160,6 +268,14 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     return () => clearTimeout(timer);
   }, [infoToast]);
 
+  useEffect(() => {
+    if (!selectionMode) {
+      setSelectedIds([]);
+      setConfirmBatchRemove(false);
+      lastSelectedIdRef.current = null;
+    }
+  }, [selectionMode]);
+
   const handleToggleShellIntegration = useCallback(async () => {
     if (!isTauri || shellBusy) return;
     setShellBusy(true);
@@ -181,7 +297,6 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     }
   }, [isTauri, shellBusy, shellStatus]);
 
-  // Auto-dismiss non-error scan summary toast cleanly after 4.5s
   useEffect(() => {
     if (!lastScanSummary) return;
     const timer = setTimeout(() => {
@@ -249,14 +364,23 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     };
   }, [pointerDrag, moveBooksToShelf, shelves]);
 
-  // Keyboard shortcuts: `/` or `Ctrl+F` focuses library search
+  // Keyboard shortcuts: `/` or `Ctrl+F` focuses library search; `Escape` exits selection mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (folderModalOpen || editingBookId) return;
+      if (folderModalOpen || editingBookId || backupModalOpen || useAiStore.getState().settingsOpen) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const isEditing =
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      if (e.key === 'Escape' && selectionMode) {
+        setSelectionMode(false);
+        return;
+      }
+
+      if (activeWorkspaceTab !== 'books') return;
 
       if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
         e.preventDefault();
@@ -272,9 +396,9 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [folderModalOpen, editingBookId]);
+  }, [folderModalOpen, editingBookId, selectionMode, activeWorkspaceTab]);
 
-  // Native Tauri window drag-and-drop: receives real local file & directory paths
+  // Native Tauri window drag-and-drop
   useEffect(() => {
     if (!isTauri) return;
     let unlisten: (() => void) | null = null;
@@ -341,7 +465,7 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   const handleOpenBookCard = useCallback(
     (book: BookRecord) => {
       if (Date.now() < suppressOpenUntilRef.current) return;
-      onOpenBook(book);
+      onOpenBook(book, 'card');
     },
     [onOpenBook],
   );
@@ -407,13 +531,80 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
   );
   const visibleBooks = useMemo(
     () =>
-      filterAndSortBooks(books, deferredSearchQuery, formatFilter, sortBy, activeShelfFilter),
-    [books, deferredSearchQuery, formatFilter, sortBy, activeShelfFilter],
+      filterAndSortBooks(
+        books,
+        deferredSearchQuery,
+        formatFilter,
+        sortBy,
+        activeShelfFilter,
+        statusFilter,
+        activeTagIds,
+      ),
+    [books, deferredSearchQuery, formatFilter, sortBy, activeShelfFilter, statusFilter, activeTagIds],
   );
 
+  const handleToggleSelectBook = useCallback(
+    (book: BookRecord, shiftKey: boolean) => {
+      if (!selectionMode) setSelectionMode(true);
+      setConfirmBatchRemove(false);
+      setSelectedIds((prev) => {
+        if (shiftKey && lastSelectedIdRef.current) {
+          const idxA = visibleBooks.findIndex((b) => b.id === lastSelectedIdRef.current);
+          const idxB = visibleBooks.findIndex((b) => b.id === book.id);
+          if (idxA !== -1 && idxB !== -1) {
+            const [lo, hi] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+            const nextSet = new Set(prev);
+            for (let i = lo; i <= hi; i++) {
+              nextSet.add(visibleBooks[i].id);
+            }
+            return Array.from(nextSet);
+          }
+        }
+        lastSelectedIdRef.current = book.id;
+        return prev.includes(book.id) ? prev.filter((id) => id !== book.id) : [...prev, book.id];
+      });
+    },
+    [selectionMode, visibleBooks],
+  );
+
+  const handleBatchMove = async (target: string) => {
+    if (selectedIds.length === 0 || !target) return;
+    const shelfId = target === '__uncategorized__' ? null : target;
+    await moveBooksToShelf(selectedIds, shelfId);
+    const label =
+      shelfId === null ? 'Uncategorized' : shelfById.get(shelfId)?.name ?? 'Folder';
+    setInfoToast(`Moved ${selectedIds.length} books to ${label}`);
+    setSelectionMode(false);
+  };
+
+  const handleBatchStatus = async (status: ReadingStatus) => {
+    if (selectedIds.length === 0) return;
+    const count = await batchUpdateReadingStatus(selectedIds, status);
+    setInfoToast(`Marked ${count} books as ${status}`);
+    setSelectionMode(false);
+  };
+
+  const handleBatchRemove = async () => {
+    if (selectedIds.length === 0) return;
+    const count = await batchRemoveBooks(selectedIds);
+    setInfoToast(`Removed ${count} books from library`);
+    setSelectionMode(false);
+  };
+
   const isFiltered =
-    deferredSearchQuery.trim().length > 0 || formatFilter !== 'all' || activeShelfFilter !== 'all';
-  const showContinueHero = Boolean(continueBook) && deferredSearchQuery.trim().length === 0 && formatFilter === 'all';
+    deferredSearchQuery.trim().length > 0 ||
+    formatFilter !== 'all' ||
+    statusFilter !== 'all' ||
+    activeShelfFilter !== 'all' ||
+    activeTagIds.length > 0;
+  const showContinueHero =
+    Boolean(continueBook) &&
+    !selectionMode &&
+    deferredSearchQuery.trim().length === 0 &&
+    formatFilter === 'all' &&
+    statusFilter === 'all' &&
+    activeTagIds.length === 0;
+  const enableLayoutAnim = visibleBooks.length <= 120;
 
   return (
     <div ref={pageRef} className={styles.page}>
@@ -431,12 +622,44 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
             <BookOpen size={18} strokeWidth={1.8} />
             Library
           </h1>
-          <span className={styles.bookCount}>
-            {books.length} {books.length === 1 ? 'book' : 'books'}
-          </span>
+          <div className={styles.workspaceNav} role="tablist" aria-label="Library workspace views">
+            {WORKSPACE_TABS.map((tab) => {
+              const active = activeWorkspaceTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={`${styles.workspaceBtn} ${active ? styles.workspaceBtnActive : ''}`}
+                  onClick={() => setActiveWorkspaceTab(tab.id)}
+                >
+                  {active && (
+                    <m.span
+                      layoutId="library-workspace-pill"
+                      className={styles.segmentPill}
+                      transition={SPRING_SNAPPY}
+                    />
+                  )}
+                  <span className={styles.segmentLabel} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    {tab.id === 'books' ? (
+                      <BookOpen size={12} />
+                    ) : tab.id === 'notes' ? (
+                      <StickyNote size={12} />
+                    ) : tab.id === 'vocab' ? (
+                      <Languages size={12} />
+                    ) : (
+                      <BarChart3 size={12} />
+                    )}
+                    {tab.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {books.length > 0 && (
+        {activeWorkspaceTab === 'books' && books.length > 0 && (
           <div className={styles.centerControls}>
             <div className={styles.searchWrap}>
               <Search size={13} className={styles.searchIcon} aria-hidden="true" />
@@ -503,12 +726,24 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
                 <option value="recent">Recent</option>
                 <option value="added">Added</option>
                 <option value="title">Title</option>
+                <option value="progress">Progress</option>
+                <option value="readingTime">Time Read</option>
               </select>
             </div>
           </div>
         )}
 
         <div className={styles.actions}>
+          <button
+            type="button"
+            className={`${styles.toolbarBtn} ${styles.iconOnlyBtn}`}
+            onClick={onOpenCommandPalette}
+            title="Command Palette (Ctrl+K)"
+            aria-label="Open Command Palette"
+          >
+            <Command size={14} />
+          </button>
+
           <button
             type="button"
             className={`${styles.toolbarBtn} ${styles.primaryToolbarBtn}`}
@@ -557,7 +792,7 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
               aria-label="Toggle Windows right-click menu for PDF and EPUB"
               style={
                 shellStatus.registered && shellStatus.pointsToCurrentExe
-                  ? { color: 'var(--accent)' }
+                  ? { color: 'var(--chrome-accent)' }
                   : undefined
               }
             >
@@ -568,6 +803,16 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
               )}
             </button>
           )}
+
+          <button
+            type="button"
+            className={`${styles.toolbarBtn} ${styles.iconOnlyBtn}`}
+            onClick={() => setBackupModalOpen(true)}
+            title="Backup & Restore Library (.zip)"
+            aria-label="Backup and Restore Library"
+          >
+            <ArchiveRestore size={14} />
+          </button>
 
           <button
             type="button"
@@ -584,7 +829,34 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
       </header>
 
       <main className={styles.content}>
-        {books.length === 0 && !loading ? (
+        {activeWorkspaceTab === 'notes' ? (
+          <GlobalNotesView
+            books={books}
+            shelves={shelves}
+            onOpenAnnotation={onOpenBookAtAnnotation}
+            onNotify={(msg) => setInfoToast(msg)}
+          />
+        ) : activeWorkspaceTab === 'vocab' ? (
+          <GlobalVocabView
+            books={books}
+            shelves={shelves}
+            onOpenLookupInBook={(book, item) => {
+              if (onOpenBookAtLookup) {
+                onOpenBookAtLookup(book, item);
+              } else {
+                onOpenBook(book, 'card');
+              }
+            }}
+            onNotify={(msg) => setInfoToast(msg)}
+          />
+        ) : activeWorkspaceTab === 'stats' ? (
+          <ReadingStatsView
+            books={books}
+            dailyGoalMinutes={dailyGoalMinutes}
+            onChangeDailyGoal={(m) => void setDailyGoalMinutes(m)}
+            onOpenBook={(book) => onOpenBook(book, 'card')}
+          />
+        ) : books.length === 0 && !loading ? (
           <section className={styles.emptyState}>
             <BookOpen size={36} strokeWidth={1.3} className={styles.emptyIcon} />
             <h2 className={styles.emptyTitle}>Your bookshelf is empty</h2>
@@ -627,8 +899,101 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
               />
             )}
 
+            <TagFilterBar
+              tags={tags}
+              activeTagIds={activeTagIds}
+              tagCounts={tagCounts}
+              onToggleTag={toggleActiveTagId}
+              onClear={clearActiveTagIds}
+              onUpdateTag={updateTag}
+              onDeleteTag={deleteTag}
+            />
+
+            <div className={styles.subControlRow}>
+              <div className={styles.statusPills} role="tablist" aria-label="Filter by reading status">
+                {STATUS_TABS.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={statusFilter === tab.id}
+                    className={`${styles.statusPill} ${
+                      statusFilter === tab.id ? styles.statusPillActive : ''
+                    }`}
+                    onClick={() => setStatusFilter(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className={styles.viewActions}>
+                <button
+                  type="button"
+                  className={`${styles.toolbarBtn} ${selectionMode ? styles.activeModeBtn : ''}`}
+                  onClick={() => setSelectionMode((prev) => !prev)}
+                  title="Select multiple books for batch actions"
+                >
+                  <CheckSquare size={13} />
+                  <span>{selectionMode ? 'Done' : 'Select'}</span>
+                </button>
+
+                <div className={styles.segmented} role="group" aria-label="Bookshelf view mode">
+                  <button
+                    type="button"
+                    className={`${styles.segmentBtn} ${
+                      libraryViewMode === 'grid' ? styles.segmentBtnActive : ''
+                    }`}
+                    onClick={() => void setLibraryViewMode('grid')}
+                    title="Cover Grid View"
+                    aria-label="Cover Grid View"
+                  >
+                    {libraryViewMode === 'grid' && (
+                      <m.span
+                        layoutId="bookshelf-view-pill"
+                        className={styles.segmentPill}
+                        transition={SPRING_SNAPPY}
+                      />
+                    )}
+                    <span className={styles.segmentLabel}>
+                      <LayoutGrid size={13} />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`${styles.segmentBtn} ${
+                      libraryViewMode === 'list' ? styles.segmentBtnActive : ''
+                    }`}
+                    onClick={() => void setLibraryViewMode('list')}
+                    title="Compact List View"
+                    aria-label="Compact List View"
+                  >
+                    {libraryViewMode === 'list' && (
+                      <m.span
+                        layoutId="bookshelf-view-pill"
+                        className={styles.segmentPill}
+                        transition={SPRING_SNAPPY}
+                      />
+                    )}
+                    <span className={styles.segmentLabel}>
+                      <List size={13} />
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
             {showContinueHero && continueBook && (
-              <ContinueReadingCard book={continueBook} onOpen={onOpenBook} />
+              <ContinueReadingCard
+                book={continueBook}
+                coverTransitionName={
+                  activeCoverTransition?.origin === 'hero' &&
+                  activeCoverTransition.bookId === continueBook.id
+                    ? ACTIVE_COVER_VT_NAME
+                    : undefined
+                }
+                onOpen={(book) => onOpenBook(book, 'hero')}
+              />
             )}
 
             {visibleBooks.length === 0 ? (
@@ -638,7 +1003,10 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
                   {isFiltered ? 'No matching books' : 'This folder is empty'}
                 </h2>
                 <p className={styles.emptyDesc}>
-                  {deferredSearchQuery.trim() || formatFilter !== 'all'
+                  {deferredSearchQuery.trim() ||
+                  formatFilter !== 'all' ||
+                  statusFilter !== 'all' ||
+                  activeTagIds.length > 0
                     ? `Try another keyword or reset the filters to view all ${books.length} books.`
                     : 'Drag any book onto this folder pill, or drop new files here to add them.'}
                 </p>
@@ -650,7 +1018,9 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
                       onClick={() => {
                         setSearchQuery('');
                         setFormatFilter('all');
+                        setStatusFilter('all');
                         setActiveShelfFilter('all');
+                        clearActiveTagIds();
                       }}
                     >
                       Show All Books
@@ -669,29 +1039,292 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
                           ? 'Uncategorized'
                           : shelves.find((s) => s.id === activeShelfFilter)?.name ?? 'Folder'}
                     </h2>
+                    <span className={styles.bookCount}>
+                      {visibleBooks.length} {visibleBooks.length === 1 ? 'book' : 'books'}
+                    </span>
                   </div>
                 )}
-                <section className={styles.grid} aria-label="Bookshelf">
-                  {visibleBooks.map((book) => (
-                    <BookCard
-                      key={book.id}
-                      book={book}
-                      shelves={shelves}
-                      isDragging={Boolean(pointerDrag?.active && pointerDrag.book.id === book.id)}
-                      onOpen={handleOpenBookCard}
-                      onEditInfo={handleEditInfo}
-                      onMoveToShelf={handleMoveToShelf}
-                      onRelocate={handleRelocateBook}
-                      onRemove={handleRemove}
-                      onDragStartCandidate={handleDragStartCandidate}
-                    />
-                  ))}
-                </section>
+
+                {libraryViewMode === 'grid' ? (
+                  <section className={styles.grid} aria-label="Bookshelf">
+                    {visibleBooks.map((book) => (
+                      <BookCard
+                        key={book.id}
+                        book={book}
+                        shelves={shelves}
+                        isDragging={Boolean(pointerDrag?.active && pointerDrag.book.id === book.id)}
+                        selectionMode={selectionMode}
+                        selected={selectedSet.has(book.id)}
+                        enableLayoutAnim={enableLayoutAnim}
+                        coverTransitionName={
+                          activeCoverTransition?.origin === 'card' &&
+                          activeCoverTransition.bookId === book.id
+                            ? ACTIVE_COVER_VT_NAME
+                            : undefined
+                        }
+                        onOpen={handleOpenBookCard}
+                        onToggleSelect={handleToggleSelectBook}
+                        onEditInfo={handleEditInfo}
+                        onMoveToShelf={handleMoveToShelf}
+                        onRelocate={handleRelocateBook}
+                        onRemove={handleRemove}
+                        onDragStartCandidate={handleDragStartCandidate}
+                      />
+                    ))}
+                  </section>
+                ) : (
+                  <section className={styles.listTable} aria-label="Bookshelf list view">
+                    {visibleBooks.map((book) => {
+                      const shelf = book.shelfId ? shelfById.get(book.shelfId) : null;
+                      const pct = Math.round(Math.max(0, Math.min(1, book.progress)) * 100);
+                      const isMissing = book.status === 'missing';
+                      const selected = selectedSet.has(book.id);
+                      const coverSrc =
+                        book.coverPath && isTauri ? convertFileSrc(book.coverPath) : null;
+                      const vtStyle =
+                        activeCoverTransition?.origin === 'list' &&
+                        activeCoverTransition.bookId === book.id
+                          ? ({ viewTransitionName: ACTIVE_COVER_VT_NAME } as CSSProperties)
+                          : undefined;
+
+                      return (
+                        <div
+                          key={book.id}
+                          className={`${styles.listRow} ${
+                            selected ? styles.listRowSelected : ''
+                          } ${isMissing ? styles.listRowMissing : ''}`}
+                          onClick={(e) => {
+                            if (selectionMode || e.ctrlKey || e.metaKey) {
+                              handleToggleSelectBook(book, e.shiftKey);
+                            } else if (!isMissing) {
+                              onOpenBook(book, 'list');
+                            }
+                          }}
+                        >
+                          <div className={styles.listCoverWrap} style={vtStyle}>
+                            {selectionMode ? (
+                              <div
+                                style={{
+                                  width: '100%',
+                                  height: '100%',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  background: selected
+                                    ? 'var(--chrome-accent)'
+                                    : 'var(--chrome-hover)',
+                                  color: selected ? '#fff' : 'var(--chrome-fg-muted)',
+                                }}
+                              >
+                                {selected && <Check size={14} strokeWidth={2.5} />}
+                              </div>
+                            ) : coverSrc ? (
+                              <img src={coverSrc} alt="" className={styles.listCoverImg} />
+                            ) : (
+                              <DefaultCover
+                                title={book.title}
+                                author={book.author}
+                                format={book.format}
+                              />
+                            )}
+                          </div>
+
+                          <div className={styles.listTitleCol}>
+                            <span className={styles.listTitle} title={book.title}>
+                              {book.title}
+                            </span>
+                            <span className={styles.listAuthor}>
+                              {book.author || 'Unknown Author'}
+                            </span>
+                          </div>
+
+                          <div className={styles.listShelfCol}>
+                            {shelf ? (
+                              <>
+                                <span
+                                  className={styles.listShelfDot}
+                                  style={{ backgroundColor: shelf.color }}
+                                />
+                                <span className={styles.listShelfName}>{shelf.name}</span>
+                              </>
+                            ) : (
+                              <span className={styles.listShelfName}>Uncategorized</span>
+                            )}
+                          </div>
+
+                          <span className={styles.listFormatBadge}>
+                            {book.format.toUpperCase()}
+                          </span>
+
+                          <div className={styles.listProgressCol}>
+                            <div className={styles.listProgressTrack}>
+                              <div
+                                className={styles.listProgressFill}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className={styles.listProgressText}>
+                              {book.readingStatus === 'finished' ? 'Done' : `${pct}%`}
+                            </span>
+                          </div>
+
+                          <span className={styles.listTimeCol}>
+                            {book.totalReadingSeconds > 0
+                              ? formatReadingDuration(book.totalReadingSeconds)
+                              : '—'}
+                          </span>
+
+                          <div
+                            className={styles.listRowActions}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className={styles.listActionBtn}
+                              onClick={() => handleEditInfo(book)}
+                              title="Edit Info"
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className={styles.listActionBtn}
+                              onClick={() => handleRemove(book)}
+                              title="Remove from library"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </section>
+                )}
               </>
             )}
           </>
         )}
       </main>
+
+      <AnimatePresence>
+        {selectionMode && selectedIds.length > 0 && activeWorkspaceTab === 'books' && (
+          <m.div
+            key="bookshelf-batch-bar"
+            className={styles.batchBar}
+            role="toolbar"
+            aria-label="Batch book actions"
+            initial={{ opacity: 0, x: '-50%', y: 20, scale: 0.96 }}
+            animate={{ opacity: 1, x: '-50%', y: 0, scale: 1, transition: SPRING_SMOOTH }}
+            exit={{ opacity: 0, x: '-50%', y: 16, scale: 0.96, transition: TWEEN_EXIT }}
+          >
+            <span className={styles.batchCount}>{selectedIds.length} selected</span>
+
+            <select
+              className={styles.batchSelect}
+              defaultValue=""
+              aria-label="Move selected books to folder"
+              onChange={(e) => {
+                const val = e.target.value;
+                e.target.value = '';
+                void handleBatchMove(val);
+              }}
+            >
+              <option value="" disabled>
+                Move to folder...
+              </option>
+              <option value="__uncategorized__">Uncategorized</option>
+              {shelves.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+
+            {tags.length > 0 && (
+              <select
+                className={styles.batchSelect}
+                defaultValue=""
+                aria-label="Add tag to selected books"
+                onChange={(e) => {
+                  const tagId = e.target.value;
+                  e.target.value = '';
+                  if (!tagId) return;
+                  void batchAddTagToBooks(selectedIds, tagId).then((count) => {
+                    const tagName = tags.find((t) => t.id === tagId)?.name ?? 'tag';
+                    setInfoToast(`Added #${tagName} to ${count} book(s)`);
+                    setSelectionMode(false);
+                  });
+                }}
+              >
+                <option value="" disabled>
+                  Add tag...
+                </option>
+                {tags.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    #{t.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              className={styles.batchBtn}
+              onClick={() => void handleBatchStatus('reading')}
+            >
+              Reading
+            </button>
+            <button
+              type="button"
+              className={styles.batchBtn}
+              onClick={() => void handleBatchStatus('finished')}
+            >
+              Finished
+            </button>
+            <button
+              type="button"
+              className={styles.batchBtn}
+              onClick={() => void handleBatchStatus('unread')}
+            >
+              Unread
+            </button>
+
+            {!confirmBatchRemove ? (
+              <button
+                type="button"
+                className={`${styles.batchBtn} ${styles.batchDangerBtn}`}
+                onClick={() => setConfirmBatchRemove(true)}
+              >
+                <Trash2 size={12} /> Remove
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={`${styles.batchBtn} ${styles.batchDangerBtn}`}
+                onClick={() => void handleBatchRemove()}
+              >
+                Confirm Remove ({selectedIds.length})
+              </button>
+            )}
+
+            <button
+              type="button"
+              className={styles.batchBtn}
+              onClick={() => setSelectedIds(visibleBooks.map((b) => b.id))}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              className={styles.batchBtn}
+              onClick={() => setSelectionMode(false)}
+              aria-label="Cancel selection"
+            >
+              <X size={13} />
+            </button>
+          </m.div>
+        )}
+      </AnimatePresence>
 
       <FolderManagerModal
         open={folderModalOpen}
@@ -709,6 +1342,9 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
       <EditBookModal
         book={editingBook}
         shelves={shelves}
+        tags={tags}
+        onCreateTag={createTag}
+        onSetBookTags={setBookTags}
         onSaveInfo={updateBookInfo}
         onReplaceCover={setBookCoverFromFile}
         onClearCover={clearBookCover}
@@ -798,6 +1434,14 @@ export function BookshelfPage({ onOpenBook }: BookshelfPageProps) {
           )}
         </AnimatePresence>
       </div>
+
+      <BackupRestoreModal
+        open={backupModalOpen}
+        onRestored={async () => {
+          await loadLibrary();
+        }}
+        onClose={() => setBackupModalOpen(false)}
+      />
 
       <AnimatePresence>
         {draggingOver && (

@@ -532,6 +532,11 @@ fn write_cover_cache(
     bytes: &[u8],
 ) -> AppResult<PathBuf> {
     std::fs::create_dir_all(covers_dir)?;
+    if let Some((optimized, out_ext)) = crate::cover_thumb::encode_optimized_cover(bytes, ext) {
+        let out_path = covers_dir.join(format!("{book_id}.{out_ext}"));
+        std::fs::write(&out_path, &optimized)?;
+        return Ok(out_path);
+    }
     let out_path = covers_dir.join(format!("{book_id}.{ext}"));
     std::fs::write(&out_path, bytes)?;
     Ok(out_path)

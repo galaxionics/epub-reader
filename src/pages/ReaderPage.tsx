@@ -1,19 +1,29 @@
 import type { CSSProperties } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { convertFileSrc } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { AnimatePresence, m } from 'motion/react';
 import { ArrowLeft, BookOpen, FolderSearch } from 'lucide-react';
 import { ipc, isIpcError } from '../types/ipc';
 import type { BookFormat, BookRecord } from '../types/library';
 import type { WidthMode } from '../types/reader';
-import { SPRING_SMOOTH, TWEEN_EXIT, TWEEN_FADE } from '../styles/motion';
+import {
+  ACTIVE_COVER_VT_NAME,
+  SPRING_SMOOTH,
+  SPRING_SNAPPY,
+  TWEEN_EXIT,
+  TWEEN_FADE,
+} from '../styles/motion';
 import {
   ReaderEngine,
   type EpubFootnotePreview,
   type ReaderEngineOptions,
 } from '../engine/ReaderEngine';
 import {
+  parsePdfPageRotations,
   PdfReaderEngine,
+  serializePdfPageRotations,
   type PdfReaderEngineOptions,
   type PdfTextSelection,
 } from '../engine/PdfReaderEngine';
@@ -21,13 +31,16 @@ import {
   PDF_INITIAL_CHUNK_BYTES,
   PDF_STREAMING_THRESHOLD_BYTES,
 } from '../engine/pdfRangeTransport';
+import { EPUB_STREAMING_THRESHOLD_BYTES } from '../engine/epubRangeLoader';
+import { useReadingTimer } from '../engine/useReadingTimer';
 import type { ForwardedImageClick, ForwardedKeyEvent } from '../engine/eventBridge';
 import { useReaderStore } from '../stores/useReaderStore';
 import { useSettingsStore } from '../stores/useSettingsStore';
 import { useLibraryStore } from '../stores/useLibraryStore';
-import { useAiStore } from '../stores/useAiStore';
+import { useAiStore, type AiTurn } from '../stores/useAiStore';
 import type { AiActionMode } from '../engine/aiPrompts';
 import {
+  collectSnapshotAssets,
   formatAnnotationsToMarkdown,
   type AnnotationRecord,
   type HighlightColor,
@@ -37,6 +50,7 @@ import { TopBar } from '../components/reader/TopBar';
 import { TocDrawer } from '../components/reader/TocDrawer';
 import { AppearancePopover } from '../components/reader/AppearancePopover';
 import { ChapterFooterNav } from '../components/reader/ChapterFooterNav';
+import { ReadingScrubber } from '../components/reader/ReadingScrubber';
 import { ImageLightbox } from '../components/reader/ImageLightbox';
 import { PdfSelectionToolbar } from '../components/reader/PdfSelectionToolbar';
 import { PdfPageJumpPopover } from '../components/reader/PdfPageJumpPopover';
@@ -45,7 +59,18 @@ import { FootnotePopover } from '../components/reader/FootnotePopover';
 import { ShortcutsModal } from '../components/reader/ShortcutsModal';
 import { AiTranslatePopover } from '../components/reader/AiTranslatePopover';
 import { HighlightNotePopover } from '../components/reader/HighlightNotePopover';
-import { SPRING_SNAPPY } from '../styles/motion';
+import { RunningHeaderFooter } from '../components/reader/RunningHeaderFooter';
+import {
+  PdfSnapshotOverlay,
+  type SnapshotRegionSelection,
+} from '../components/reader/PdfSnapshotOverlay';
+import {
+  clampSplitRatio,
+  SplitReaderPane,
+  type SplitReaderPaneHandle,
+} from '../components/reader/SplitReaderPane';
+import { SplitBookPickerModal } from '../components/reader/SplitBookPickerModal';
+import splitStyles from '../components/reader/SplitReaderPane.module.css';
 import styles from './ReaderPage.module.css';
 
 interface UnifiedHistoryState {
@@ -62,17 +87,50 @@ interface UnifiedSearchState {
   activeIndex: number;
 }
 
+function decodePngDataUrlBytes(dataUrl: string): number[] | null {
+  const prefix = 'data:image/png;base64,';
+  if (!dataUrl.startsWith(prefix)) return null;
+  try {
+    const raw = atob(dataUrl.slice(prefix.length));
+    const bytes = new Array<number>(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      bytes[i] = raw.charCodeAt(i);
+    }
+    return bytes.length > 0 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
 function getFileName(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] || 'book.epub';
 }
 
+export interface ReaderCommandBridge {
+  goToHref: (href: string) => void;
+  goToPage: (pageNumber: number) => void;
+  goToAnchor: (anchor: string) => void;
+  toggleSearch: () => void;
+  toggleBookmark: () => void;
+  toggleShortcuts: () => void;
+  exportNotes: () => void;
+  summarizeSection: () => void;
+}
+
 interface ReaderPageProps {
   book: BookRecord;
   onExit: () => void;
+  onOpenCommandPalette?: () => void;
+  onRegisterCommandBridge?: (bridge: ReaderCommandBridge | null) => void;
 }
 
-export function ReaderPage({ book, onExit }: ReaderPageProps) {
+export function ReaderPage({
+  book,
+  onExit,
+  onOpenCommandPalette,
+  onRegisterCommandBridge,
+}: ReaderPageProps) {
   const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
   const bookFormat: BookFormat =
     book.format === 'pdf' || book.filePath.toLowerCase().endsWith('.pdf') ? 'pdf' : 'epub';
@@ -89,18 +147,41 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const toggleWidthModeForFormat = useSettingsStore((s) => s.toggleWidthModeForFormat);
   const setPdfTrimMargins = useSettingsStore((s) => s.setPdfTrimMargins);
   const setPdfDarkStyle = useSettingsStore((s) => s.setPdfDarkStyle);
+  const setEpubFlowMode = useSettingsStore((s) => s.setEpubFlowMode);
+  const setEpubColumnMode = useSettingsStore((s) => s.setEpubColumnMode);
+  const setTocDocked = useSettingsStore((s) => s.setTocDocked);
+  const setAiDocked = useSettingsStore((s) => s.setAiDocked);
+  const setProseFontFamily = useSettingsStore((s) => s.setProseFontFamily);
+  const setFontWeightBoost = useSettingsStore((s) => s.setFontWeightBoost);
+  const setProseAlign = useSettingsStore((s) => s.setProseAlign);
+  const setRunningChromeMode = useSettingsStore((s) => s.setRunningChromeMode);
+  const setPdfViewMode = useSettingsStore((s) => s.setPdfViewMode);
+  const setPdfCoverAlone = useSettingsStore((s) => s.setPdfCoverAlone);
+  const setPdfRotationDeg = useSettingsStore((s) => s.setPdfRotationDeg);
+  const setPdfPageRotations = useSettingsStore((s) => s.setPdfPageRotations);
   const resetToPublisherDefault = useSettingsStore((s) => s.resetToPublisherDefault);
 
   const loading = useReaderStore((s) => s.loading);
   const readerError = useReaderStore((s) => s.error);
   const toc = useReaderStore((s) => s.toc);
+  const chapterTicks = useReaderStore((s) => s.chapterTicks);
   const location = useReaderStore((s) => s.location);
   const nav = useReaderStore((s) => s.nav);
   const tocOpen = useReaderStore((s) => s.tocOpen);
   const appearanceOpen = useReaderStore((s) => s.appearanceOpen);
   const topBarVisible = useReaderStore((s) => s.topBarVisible);
 
+  const { markActivity } = useReadingTimer(book.id, !loading && !readerError);
+
   const [isFileMissingError, setIsFileMissingError] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  );
+  const aiPanelOpen = useAiStore((s) => s.panelOpen);
+  const aiPinnedDrawer = useAiStore((s) => s.pinnedDrawer);
+  const [scrubberHover, setScrubberHover] = useState(false);
+  const [scrubberForcedOpen, setScrubberForcedOpen] = useState(false);
+  const [scrubReturnFraction, setScrubReturnFraction] = useState<number | null>(null);
   const [lightboxImage, setLightboxImage] = useState<ForwardedImageClick | null>(null);
   const [bottomHover, setBottomHover] = useState(false);
   const [pdfSelection, setPdfSelection] = useState<PdfTextSelection | null>(null);
@@ -133,10 +214,34 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     rect: DOMRect | null;
   } | null>(null);
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [snapshotMode, setSnapshotMode] = useState(false);
+  const [splitBook, setSplitBook] = useState<BookRecord | null>(null);
+  const [splitAnchor, setSplitAnchor] = useState<string | null>(null);
+  const [splitSyncSeq, setSplitSyncSeq] = useState(0);
+  const [splitRatio, setSplitRatio] = useState(0.5);
+  const [splitDragging, setSplitDragging] = useState(false);
+  const [splitPickerOpen, setSplitPickerOpen] = useState(false);
+  const [activePane, setActivePane] = useState<'primary' | 'secondary'>('primary');
+  const libraryBooks = useLibraryStore((s) => s.books);
 
+  const panesWrapRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const secondaryPaneRef = useRef<SplitReaderPaneHandle | null>(null);
   const progressHairlineFillRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ReaderEngine | PdfReaderEngine | null>(null);
+  const snapshotModeRef = useRef(false);
+  const splitPickerOpenRef = useRef(false);
+  const splitBookRef = useRef<BookRecord | null>(null);
+  const activePaneRef = useRef<'primary' | 'secondary'>('primary');
+  const canDockSidebarsRef = useRef(true);
+  const peekRelocateCountRef = useRef(0);
+  const peekActiveRef = useRef(false);
+  const markActivityRef = useRef(markActivity);
+  markActivityRef.current = markActivity;
+  const onOpenCommandPaletteRef = useRef(onOpenCommandPalette);
+  onOpenCommandPaletteRef.current = onOpenCommandPalette;
   const hideBarTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -165,6 +270,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   const flashZoomHudRef = useRef<(nextScale: number) => void>(() => {});
   const flashJumpBackPillRef = useRef<(label: string) => void>(() => {});
   const handleToggleBookmarkRef = useRef<() => Promise<void>>(async () => {});
+  const handleSummarizeSectionRef = useRef<() => Promise<void>>(async () => {});
   const textSelectionRef = useRef<PdfTextSelection | null>(null);
   const triggerAiForSelectionRef = useRef<(sel: PdfTextSelection, mode: AiActionMode) => void>(
     () => {},
@@ -181,6 +287,10 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   bookCoverPathRef.current = book.coverPath;
   bookLastCfiRef.current = book.lastCfi;
   textSelectionRef.current = pdfSelection;
+  snapshotModeRef.current = snapshotMode;
+  splitPickerOpenRef.current = splitPickerOpen;
+  splitBookRef.current = splitBook;
+  activePaneRef.current = activePane;
 
   const flashStatusToast = useCallback((msg: string) => {
     setStatusToast(msg);
@@ -349,20 +459,44 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     });
     if (!targetPath) return;
     const md = formatAnnotationsToMarkdown(book, annotations);
-    await ipc.exportMarkdownFile(targetPath, md);
-    flashStatusToast('Notes exported to Markdown');
+    const assets = collectSnapshotAssets(annotations);
+    if (assets.length > 0) {
+      await ipc.exportMarkdownWithAssets(targetPath, md, assets);
+      flashStatusToast(`Notes exported with ${assets.length} snapshot image(s)`);
+    } else {
+      await ipc.exportMarkdownFile(targetPath, md);
+      flashStatusToast('Notes exported to Markdown');
+    }
   }, [annotations, book, flashStatusToast]);
 
   const triggerAiForSelection = useCallback(
     (sel: PdfTextSelection, mode: AiActionMode) => {
       const loc = useReaderStore.getState().location;
+      const rawDraft = engineRef.current?.getSelectionHighlightInput() ?? null;
       void useAiStore.getState().startSelectionAction(
         {
           bookId: book.id,
           bookTitle: book.title,
-          chapterTitle: loc?.tocLabel ?? null,
+          chapterTitle: loc?.tocLabel ?? rawDraft?.chapterLabel ?? null,
           selectedText: sel.text,
           context: sel.context || sel.text,
+          anchorRect: {
+            left: sel.rect.left,
+            top: sel.rect.top,
+            right: sel.rect.right,
+            bottom: sel.rect.bottom,
+            width: sel.rect.width,
+            height: sel.rect.height,
+          },
+          highlightDraft: rawDraft
+            ? {
+                anchor: rawDraft.anchor,
+                pageNumber: rawDraft.pageNumber,
+                chapterLabel: rawDraft.chapterLabel,
+                quote: rawDraft.quote,
+                rectsJson: rawDraft.rectsJson ?? null,
+              }
+            : null,
         },
         mode,
       );
@@ -370,6 +504,157 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     [book.id, book.title],
   );
   triggerAiForSelectionRef.current = triggerAiForSelection;
+
+  const handleSummarizeCurrentSection = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const payload = await engine.extractCurrentChapterSummaryPayload();
+    if (!payload) {
+      flashStatusToast('No readable text found in this section');
+      return;
+    }
+    await useAiStore.getState().startChapterSummary({
+      bookId: book.id,
+      bookTitle: book.title,
+      payload,
+    });
+  }, [book.id, book.title, flashStatusToast]);
+  handleSummarizeSectionRef.current = handleSummarizeCurrentSection;
+
+  const handleSaveAiTurnToNote = useCallback(
+    async (turn: AiTurn, activeMode: AiActionMode) => {
+      if (!isTauri || !turn.content.trim()) return;
+      const aiState = useAiStore.getState();
+      const prefix =
+        activeMode === 'translate'
+          ? '🤖 AI Translation'
+          : activeMode === 'explain'
+            ? '🤖 AI Insight'
+            : '🤖 AI Section Guide';
+      const formattedNote = `${prefix}:\n${turn.content.trim()}`;
+
+      const draft = activeMode !== 'summary' ? aiState.selection?.highlightDraft ?? null : null;
+      const snapshotImageUrl =
+        activeMode === 'explain' ? aiState.selection?.imageDataUrl ?? null : null;
+
+      if (draft && draft.anchor && snapshotImageUrl) {
+        const existingSnap = annotationsRef.current.find(
+          (a) =>
+            a.kind === 'snapshot' &&
+            a.anchor === draft.anchor &&
+            (a.rectsJson ?? '') === (draft.rectsJson ?? ''),
+        );
+        if (existingSnap) {
+          const mergedNote = existingSnap.note.trim()
+            ? `${existingSnap.note.trim()}\n\n---\n${formattedNote}`
+            : formattedNote;
+          const updated = await ipc.updateAnnotation(existingSnap.id, { note: mergedNote });
+          setAnnotations((cur) => cur.map((a) => (a.id === updated.id ? updated : a)));
+          aiState.markTurnSavedToNote(turn.id, updated.id);
+          flashStatusToast('Appended to Snapshot Note');
+          return;
+        }
+        const pngBytes = decodePngDataUrlBytes(snapshotImageUrl);
+        if (pngBytes) {
+          const createdSnap = await ipc.savePdfSnapshotAnnotation({
+            bookId: book.id,
+            anchor: draft.anchor,
+            pageNumber: draft.pageNumber ?? undefined,
+            chapterLabel: draft.chapterLabel,
+            quote: draft.quote,
+            note: formattedNote,
+            color: 'sky',
+            rectsJson: draft.rectsJson ?? null,
+            pngBytes,
+          });
+          setAnnotations((cur) => [createdSnap, ...cur]);
+          aiState.markTurnSavedToNote(turn.id, createdSnap.id);
+          flashStatusToast('Saved Snapshot & AI Note');
+          return;
+        }
+      }
+
+      if (draft && draft.anchor) {
+        const existing = annotationsRef.current.find(
+          (a) =>
+            a.kind === 'highlight' &&
+            a.anchor === draft.anchor &&
+            (bookFormat !== 'pdf' || (a.rectsJson ?? '') === (draft.rectsJson ?? '')),
+        );
+        if (existing) {
+          const mergedNote = existing.note.trim()
+            ? `${existing.note.trim()}\n\n---\n${formattedNote}`
+            : formattedNote;
+          const updated = await ipc.updateAnnotation(existing.id, { note: mergedNote });
+          setAnnotations((cur) => cur.map((a) => (a.id === updated.id ? updated : a)));
+          aiState.markTurnSavedToNote(turn.id, updated.id);
+          flashStatusToast('Appended to Highlight Note');
+          return;
+        }
+
+        const created = await ipc.createAnnotation({
+          bookId: book.id,
+          kind: 'highlight',
+          anchor: draft.anchor,
+          pageNumber: draft.pageNumber ?? undefined,
+          chapterLabel: draft.chapterLabel,
+          quote: draft.quote,
+          note: formattedNote,
+          color: 'sky',
+          rectsJson: draft.rectsJson ?? null,
+        });
+        setAnnotations((cur) => [created, ...cur]);
+        aiState.markTurnSavedToNote(turn.id, created.id);
+        flashStatusToast('Saved to Highlight Note');
+        return;
+      }
+
+      // Summary mode (or fallback if selection range wasn't available): save to section/page bookmark
+      const summaryPayload = aiState.chapterSummaryPayload;
+      const bmTarget = engineRef.current?.getCurrentBookmarkTarget();
+      const anchor = summaryPayload?.anchor || bmTarget?.anchor || '';
+      if (!anchor) return;
+      const pageNumber = summaryPayload?.pageNumber ?? bmTarget?.pageNumber ?? null;
+      const chapterLabel =
+        summaryPayload?.scopeLabel ||
+        bmTarget?.chapterLabel ||
+        useReaderStore.getState().location?.tocLabel ||
+        '';
+
+      const existingBm = annotationsRef.current.find(
+        (a) =>
+          a.kind === 'bookmark' &&
+          (a.anchor === anchor || (bookFormat === 'pdf' && pageNumber !== null && a.pageNumber === pageNumber)),
+      );
+      if (existingBm) {
+        const mergedNote = existingBm.note.trim()
+          ? `${existingBm.note.trim()}\n\n---\n${formattedNote}`
+          : formattedNote;
+        const updated = await ipc.updateAnnotation(existingBm.id, { note: mergedNote });
+        setAnnotations((cur) => cur.map((a) => (a.id === updated.id ? updated : a)));
+        aiState.markTurnSavedToNote(turn.id, updated.id);
+        flashStatusToast('Saved to Chapter Bookmark');
+        return;
+      }
+
+      const createdBm = await ipc.createAnnotation({
+        bookId: book.id,
+        kind: 'bookmark',
+        anchor,
+        pageNumber: pageNumber ?? undefined,
+        chapterLabel,
+        quote: aiState.selection && !aiState.selection.isSummaryOnly ? aiState.selection.selectedText : '',
+        note: formattedNote,
+        color: 'sky',
+      });
+      setAnnotations((cur) =>
+        cur.some((a) => a.id === createdBm.id) ? cur : [createdBm, ...cur],
+      );
+      aiState.markTurnSavedToNote(turn.id, createdBm.id);
+      flashStatusToast('Saved to Chapter Bookmark');
+    },
+    [book.id, bookFormat, flashStatusToast, isTauri],
+  );
 
   const flashJumpBackPill = useCallback((label: string) => {
     setJumpBackLabel(label);
@@ -481,14 +766,177 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     }, 650);
   }, [clearHideTimer]);
 
+  const handleRotateCurrentPdfPage = useCallback(
+    (deltaDeg: -90 | 90) => {
+      if (bookFormat !== 'pdf') return;
+      const engine = engineRef.current;
+      const pageNum = engine instanceof PdfReaderEngine ? engine.getCurrentPageNumber() : nav.sectionIndex + 1;
+      const map = parsePdfPageRotations(settings.pdfPageRotations);
+      const nextDeg = (((map[pageNum] ?? 0) + deltaDeg) % 360 + 360) % 360;
+      if (nextDeg === 0) delete map[pageNum];
+      else map[pageNum] = nextDeg;
+      void setPdfPageRotations(serializePdfPageRotations(map));
+      flashStatusToast(`Page ${pageNum} rotated ${deltaDeg > 0 ? '+90°' : '-90°'}`);
+    },
+    [bookFormat, flashStatusToast, nav.sectionIndex, setPdfPageRotations, settings.pdfPageRotations],
+  );
+  const handleRotatePdfPageRef = useRef<(deltaDeg: -90 | 90) => void>(() => {});
+  handleRotatePdfPageRef.current = handleRotateCurrentPdfPage;
+
+  const handleSnapshotCopy = useCallback(
+    async (region: SnapshotRegionSelection) => {
+      const engine = engineRef.current;
+      if (!(engine instanceof PdfReaderEngine)) return;
+      const captured = await engine.capturePageRegion(region.pageNumber, region.normRect);
+      if (!captured) return;
+      try {
+        const blob = new Blob([new Uint8Array(captured.pngBytes)], { type: 'image/png' });
+        if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          flashStatusToast('Snapshot copied to clipboard');
+          return;
+        }
+      } catch (err) {
+        console.warn('[ReaderPage] Image clipboard copy failed:', err);
+      }
+      flashStatusToast('Snapshot image ready (clipboard unavailable)');
+    },
+    [flashStatusToast],
+  );
+
+  const handleSnapshotSave = useCallback(
+    async (region: SnapshotRegionSelection) => {
+      const engine = engineRef.current;
+      if (!(engine instanceof PdfReaderEngine) || !isTauri) return;
+      const captured = await engine.capturePageRegion(region.pageNumber, region.normRect);
+      if (!captured) return;
+      try {
+        const created = await ipc.savePdfSnapshotAnnotation({
+          bookId: book.id,
+          anchor: captured.anchor,
+          pageNumber: captured.pageNumber,
+          chapterLabel: captured.chapterLabel,
+          quote: captured.extractedText,
+          color: 'sky',
+          rectsJson: captured.rectsJson,
+          pngBytes: Array.from(captured.pngBytes),
+        });
+        setAnnotations((cur) => [created, ...cur]);
+        flashStatusToast(`Snapshot saved to Page ${captured.pageNumber} Notes`);
+      } catch (err) {
+        console.warn('[ReaderPage] Failed saving PDF snapshot:', err);
+        flashStatusToast('Failed saving snapshot note');
+      }
+    },
+    [book.id, flashStatusToast, isTauri],
+  );
+
+  const handleSnapshotAskAi = useCallback(
+    async (region: SnapshotRegionSelection) => {
+      const engine = engineRef.current;
+      if (!(engine instanceof PdfReaderEngine)) return;
+      const captured = await engine.capturePageRegion(region.pageNumber, region.normRect);
+      if (!captured) return;
+      await useAiStore.getState().startSnapshotExplain({
+        bookId: book.id,
+        bookTitle: book.title,
+        chapterTitle: captured.chapterLabel,
+        pageNumber: captured.pageNumber,
+        anchor: captured.anchor,
+        extractedText: captured.extractedText,
+        contextText: captured.contextText,
+        imageDataUrl: captured.dataUrl,
+        rectsJson: captured.rectsJson,
+      });
+    },
+    [book.id, book.title],
+  );
+
+  const handleToggleSplit = useCallback(() => {
+    setSplitBook((prev) => {
+      if (prev) {
+        setActivePane('primary');
+        setSplitAnchor(null);
+        return null;
+      }
+      setSplitAnchor(useReaderStore.getState().location?.cfi ?? book.lastCfi ?? null);
+      setActivePane('secondary');
+      return book;
+    });
+  }, [book]);
+  const handleToggleSplitRef = useRef<() => void>(() => {});
+  handleToggleSplitRef.current = handleToggleSplit;
+
+  const handleOpenHrefInSplit = useCallback(
+    (href: string) => {
+      setSplitBook(book);
+      setSplitAnchor(href);
+      setSplitSyncSeq((s) => s + 1);
+      setActivePane('secondary');
+      if (!settings.tocDocked) {
+        useReaderStore.getState().setTocOpen(false);
+      }
+    },
+    [book, settings.tocDocked],
+  );
+
+  const handleStartSplitDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    setSplitDragging(true);
+    const onMove = (ev: PointerEvent) => {
+      const rect = panesWrapRef.current?.getBoundingClientRect();
+      const rawRatio =
+        rect && rect.width > 0
+          ? (ev.clientX - rect.left) / rect.width
+          : ev.clientX / Math.max(1, window.innerWidth);
+      setSplitRatio(clampSplitRatio(rawRatio));
+    };
+    const onUp = () => {
+      setSplitDragging(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      engineRef.current?.notifyContainerResize();
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }, []);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    if (!isTauri) {
+      setIsFullscreen((prev) => !prev);
+      return;
+    }
+    try {
+      const win = getCurrentWindow();
+      const current = await win.isFullscreen();
+      await win.setFullscreen(!current);
+      setIsFullscreen(!current);
+    } catch (err) {
+      console.warn('[ReaderPage] Failed toggling fullscreen:', err);
+    }
+  }, [isTauri]);
+  const handleToggleFullscreenRef = useRef<() => Promise<void>>(async () => {});
+  handleToggleFullscreenRef.current = handleToggleFullscreen;
+
   const handleExit = useCallback(async () => {
     clearHideTimer();
+    if (isTauri) {
+      try {
+        const win = getCurrentWindow();
+        if (await win.isFullscreen()) {
+          await win.setFullscreen(false);
+        }
+      } catch {
+        // Ignore
+      }
+    }
     await useSettingsStore.getState().flushPendingSettings();
     if (engineRef.current) {
       await engineRef.current.closeBook();
     }
     onExit();
-  }, [clearHideTimer, onExit]);
+  }, [clearHideTimer, isTauri, onExit]);
 
   const handlePointerY = useCallback(
     (clientY: number) => {
@@ -524,10 +972,20 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       const store = useReaderStore.getState();
       const engine = engineRef.current;
 
+      if (e.key === 'F11') {
+        e.preventDefault();
+        void handleToggleFullscreenRef.current();
+        return;
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault();
         const aiState = useAiStore.getState();
-        if (aiState.settingsOpen) {
+        if (splitPickerOpenRef.current) {
+          setSplitPickerOpen(false);
+        } else if (snapshotModeRef.current) {
+          setSnapshotMode(false);
+        } else if (aiState.settingsOpen) {
           aiState.setSettingsOpen(false);
         } else if (shortcutsOpenRef.current) {
           setShortcutsOpen(false);
@@ -547,6 +1005,8 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           store.setAppearanceOpen(false);
         } else if (store.tocOpen) {
           store.setTocOpen(false);
+        } else if (secondaryPaneRef.current?.clearSelection()) {
+          // Cleared active selection in split secondary pane
         } else if (engine?.clearSelection()) {
           setPdfSelection(null);
         } else {
@@ -558,6 +1018,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       if (lightboxImageRef.current) return;
 
       if (e.ctrlKey || e.metaKey) {
+        if (e.key === 'k' || e.key === 'K') {
+          e.preventDefault();
+          onOpenCommandPaletteRef.current?.();
+          return;
+        }
         if (e.key === '/' || e.key === '?') {
           e.preventDefault();
           setShortcutsOpen((prev) => !prev);
@@ -626,6 +1091,16 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       }
 
       if (e.altKey) {
+        if (e.key === 'v' || e.key === 'V') {
+          e.preventDefault();
+          handleToggleSplitRef.current();
+          return;
+        }
+        if ((e.key === 'x' || e.key === 'X') && bookFormat === 'pdf') {
+          e.preventDefault();
+          setSnapshotMode((prev) => !prev);
+          return;
+        }
         if ((e.key === 't' || e.key === 'T') && textSelectionRef.current) {
           e.preventDefault();
           triggerAiForSelectionRef.current(textSelectionRef.current, 'translate');
@@ -636,10 +1111,19 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           triggerAiForSelectionRef.current(textSelectionRef.current, 'explain');
           return;
         }
+        if (e.key === 's' || e.key === 'S') {
+          e.preventDefault();
+          void handleSummarizeSectionRef.current();
+          return;
+        }
         if (engine) {
           if (e.key === 'ArrowLeft') {
             e.preventDefault();
             setJumpBackLabel(null);
+            if (peekActiveRef.current) {
+              peekActiveRef.current = false;
+              engine.setProgressSavePaused(false);
+            }
             void engine.goBack();
             return;
           }
@@ -659,6 +1143,12 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       }
 
       if (shortcutsOpenRef.current) return;
+
+      if ((e.key === 'r' || e.key === 'R') && bookFormat === 'pdf' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleRotatePdfPageRef.current(e.shiftKey ? -90 : 90);
+        return;
+      }
 
       if (e.key === 't' || e.key === 'T') {
         e.preventDefault();
@@ -680,61 +1170,102 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
       if (!engine) return;
 
-      // Do not hijack scroll/navigation keys while TOC drawer, Appearance, Footnote, or Page Jump is open
+      // Do not hijack scroll/navigation keys while floating TOC drawer, Appearance, Footnote, or Page Jump is open
+      const tocIsFloatingOpen =
+        store.tocOpen && !(useSettingsStore.getState().settings.tocDocked && canDockSidebarsRef.current);
       if (
-        store.tocOpen ||
+        tocIsFloatingOpen ||
         store.appearanceOpen ||
         pageJumpOpenRef.current ||
-        footnotePreviewRef.current
+        footnotePreviewRef.current ||
+        splitPickerOpenRef.current ||
+        snapshotModeRef.current
       ) {
         return;
       }
 
+      const useSecondary =
+        Boolean(splitBookRef.current) &&
+        activePaneRef.current === 'secondary' &&
+        secondaryPaneRef.current !== null;
+      const targetNav = useSecondary ? secondaryPaneRef.current! : engine;
+      const isTargetEpubPaginated = useSecondary
+        ? secondaryPaneRef.current!.isEpubPaginated()
+        : engine instanceof ReaderEngine && engine.isPaginated();
+
       if (e.key === 'ArrowDown' && !e.shiftKey) {
         e.preventDefault();
-        void engine.scrollLineDown(undefined, !e.repeat);
+        if (isTargetEpubPaginated && 'nextPage' in targetNav) {
+          void targetNav.nextPage();
+        } else {
+          void targetNav.scrollLineDown(undefined, !e.repeat);
+        }
         return;
       }
 
       if (e.key === 'ArrowUp' && !e.shiftKey) {
         e.preventDefault();
-        void engine.scrollLineUp(undefined, !e.repeat);
+        if (isTargetEpubPaginated && 'prevPage' in targetNav) {
+          void targetNav.prevPage();
+        } else {
+          void targetNav.scrollLineUp(undefined, !e.repeat);
+        }
         return;
       }
 
-      if (e.key === ']' || (e.key === 'ArrowRight' && !e.hasTextSelection && !e.shiftKey)) {
+      if (e.key === ']') {
         e.preventDefault();
-        void engine.nextSection();
+        void targetNav.nextSection();
         return;
       }
 
-      if (e.key === '[' || (e.key === 'ArrowLeft' && !e.hasTextSelection && !e.shiftKey)) {
+      if (e.key === '[') {
         e.preventDefault();
-        void engine.prevSection();
+        void targetNav.prevSection();
+        return;
+      }
+
+      if (e.key === 'ArrowRight' && !e.hasTextSelection && !e.shiftKey) {
+        e.preventDefault();
+        if (isTargetEpubPaginated && 'nextPage' in targetNav) {
+          void (targetNav as { nextPage: () => Promise<void> }).nextPage();
+        } else {
+          void targetNav.nextSection();
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' && !e.hasTextSelection && !e.shiftKey) {
+        e.preventDefault();
+        if (isTargetEpubPaginated && 'prevPage' in targetNav) {
+          void (targetNav as { prevPage: () => Promise<void> }).prevPage();
+        } else {
+          void targetNav.prevSection();
+        }
         return;
       }
 
       if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {
         e.preventDefault();
-        void engine.scrollPageDown();
+        void targetNav.scrollPageDown();
         return;
       }
 
       if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) {
         e.preventDefault();
-        void engine.scrollPageUp();
+        void targetNav.scrollPageUp();
         return;
       }
 
       if (e.key === 'Home') {
         e.preventDefault();
-        void engine.scrollToSectionTop();
+        void targetNav.scrollToSectionTop();
         return;
       }
 
       if (e.key === 'End') {
         e.preventDefault();
-        void engine.scrollToSectionBottom();
+        void targetNav.scrollToSectionBottom();
       }
     },
     [bookFormat, handleExit, flashZoomHud, handleCloseSearch],
@@ -748,8 +1279,85 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
   flashZoomHudRef.current = flashZoomHud;
   flashJumpBackPillRef.current = flashJumpBackPill;
 
-  // Live in-place application of theme/font-scale/width without reloading the book
+  // Track viewport width for dockable split sidebars & auto-recenter stage on split resize
   useEffect(() => {
+    const onResize = () => {
+      setViewportWidth(window.innerWidth);
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl || typeof ResizeObserver === 'undefined') return;
+    let prevWidth = stageEl.clientWidth;
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = Math.round(entries[0]?.contentRect.width ?? 0);
+      if (nextWidth > 0 && Math.abs(nextWidth - prevWidth) >= 8) {
+        prevWidth = nextWidth;
+        engineRef.current?.notifyContainerResize();
+      }
+    });
+    observer.observe(stageEl);
+    return () => observer.disconnect();
+  }, []);
+
+  // Sync persisted AI dock preference into AiStore pinnedDrawer
+  useEffect(() => {
+    if (useAiStore.getState().pinnedDrawer !== settings.aiDocked) {
+      useAiStore.getState().setPinnedDrawer(settings.aiDocked);
+    }
+  }, [settings.aiDocked]);
+
+  // Register live reader actions for the global Ctrl+K Command Palette
+  useEffect(() => {
+    if (!onRegisterCommandBridge) return;
+    onRegisterCommandBridge({
+      goToHref: (href) => {
+        void engineRef.current?.goTo(href, { recordHistory: true, triggerBackPill: true });
+      },
+      goToPage: (pageNumber) => {
+        if (engineRef.current instanceof PdfReaderEngine) {
+          void engineRef.current.jumpToPage(pageNumber, 0, true);
+        } else if (engineRef.current instanceof ReaderEngine) {
+          const total = Math.max(1, useReaderStore.getState().nav.totalSections);
+          const idx = Math.max(0, Math.min(total - 1, pageNumber - 1));
+          void engineRef.current.goTo(idx, { recordHistory: true, triggerBackPill: true });
+        }
+      },
+      goToAnchor: (anchor) => {
+        void engineRef.current?.goTo(anchor, { recordHistory: true, triggerBackPill: true });
+      },
+      toggleSearch: () => {
+        setPageJumpOpen(false);
+        setShortcutsOpen(false);
+        setSearchOpen((prev) => !prev);
+      },
+      toggleBookmark: () => {
+        void handleToggleBookmarkRef.current();
+      },
+      toggleShortcuts: () => {
+        setShortcutsOpen((prev) => !prev);
+      },
+      exportNotes: () => {
+        void handleExportAnnotationsMd();
+      },
+      summarizeSection: () => {
+        void handleSummarizeSectionRef.current();
+      },
+    });
+    return () => onRegisterCommandBridge(null);
+  }, [onRegisterCommandBridge, handleExportAnnotationsMd]);
+
+  // Frame-coalesced live application of theme/font-scale/width/flow without reloading the book
+  useEffect(() => {
+    if (typeof requestAnimationFrame === 'function') {
+      const raf = requestAnimationFrame(() => {
+        engineRef.current?.applySettings(settings);
+      });
+      return () => cancelAnimationFrame(raf);
+    }
     engineRef.current?.applySettings(settings);
   }, [settings]);
 
@@ -794,13 +1402,30 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       }
     };
 
+    // Non-blocking outside-click dismiss for Floating AI Translation Card
+    const onPointerDownCapture = (e: PointerEvent) => {
+      const aiState = useAiStore.getState();
+      if (!aiState.panelOpen || aiState.pinnedDrawer || aiState.settingsOpen) return;
+      const target = e.target as Element | null;
+      if (
+        target?.closest?.(
+          '[data-ai-popover="true"], [data-ai-trigger="true"], [data-ai-settings-modal="true"]',
+        )
+      ) {
+        return;
+      }
+      aiState.closePanel();
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('mousemove', onMouseMove, { passive: true });
     window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('pointerdown', onPointerDownCapture, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('pointerdown', onPointerDownCapture, true);
       clearHideTimer();
     };
   }, [clearHideTimer, handlePointerY, handleShortcut]);
@@ -832,6 +1457,14 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       onScrollStateChange: ({ scrolledDown, nearSectionEnd }) => {
         if (cancelled) return;
         pulseScrollHairlineRef.current();
+        if (peekActiveRef.current) {
+          peekRelocateCountRef.current += 1;
+          // Only unlock progress saving after explicit user scrolling (not resize/font-load relocates)
+          if (scrolledDown && peekRelocateCountRef.current >= 4) {
+            peekActiveRef.current = false;
+            engineRef.current?.setProgressSavePaused(false);
+          }
+        }
         const store = useReaderStore.getState();
         store.setNearSectionEnd(nearSectionEnd);
         if (scrolledDown && !store.tocOpen && !store.appearanceOpen && !hoveringTopBarRef.current) {
@@ -843,6 +1476,18 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       },
       onKeyDown: (ev) => handleShortcutRef.current(ev),
       onMouseMove: (pos) => handlePointerYRef.current(pos.clientY),
+      onPointerDown: () => {
+        if (cancelled) return;
+        const aiState = useAiStore.getState();
+        if (aiState.panelOpen && !aiState.pinnedDrawer && !aiState.settingsOpen) {
+          aiState.closePanel();
+        }
+      },
+      onLinkHoverUrl: (url) => {
+        if (!cancelled) {
+          setHoverExternalUrl(url);
+        }
+      },
       onImageClick: (img) => {
         if (!cancelled) {
           setLightboxImage(img);
@@ -902,6 +1547,9 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         if (!cancelled) {
           setEditingAnnotation({ id, rect });
         }
+      },
+      onUserActivity: () => {
+        markActivityRef.current();
       },
     };
 
@@ -974,6 +1622,11 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           });
         }
       },
+      onChapterTicksLoaded: (ticks) => {
+        if (!cancelled) {
+          useReaderStore.getState().setChapterTicks(ticks);
+        }
+      },
     };
     const engine: ReaderEngine | PdfReaderEngine = isPdf
       ? new PdfReaderEngine(viewportRef.current, pdfOptions)
@@ -982,12 +1635,22 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
 
     void (async () => {
       try {
-        if (isPdf) {
-          const bookSettings = await useSettingsStore.getState().loadBookPdfSettings(book.id);
-          if (cancelled) return;
-          engine.applySettings(bookSettings);
+        const format: BookFormat = isPdf ? 'pdf' : 'epub';
+        const bookSettings = await useSettingsStore.getState().loadBookSettings(book.id, format);
+        if (cancelled) return;
+        engine.applySettings(bookSettings);
+
+        const openTarget = useReaderStore.getState().pendingOpenTarget;
+        const initialAnchor = openTarget?.anchor || bookLastCfiRef.current;
+        if (openTarget) {
+          useReaderStore.getState().clearPendingOpenTarget();
+          peekActiveRef.current = true;
+          peekRelocateCountRef.current = 0;
+          engine.setProgressSavePaused(true);
         } else {
-          useSettingsStore.getState().restoreGlobalSettings();
+          peekActiveRef.current = false;
+          peekRelocateCountRef.current = 0;
+          engine.setProgressSavePaused(false);
         }
 
         let result;
@@ -1007,7 +1670,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
                 },
               },
               getFileName(book.filePath),
-              bookLastCfiRef.current,
+              initialAnchor,
               book.id,
               new Uint8Array(initialBuf),
             );
@@ -1017,7 +1680,48 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
             result = await engine.openBook(
               bytes,
               getFileName(book.filePath),
-              bookLastCfiRef.current,
+              initialAnchor,
+              book.id,
+            );
+          }
+        } else if (!isPdf && engine instanceof ReaderEngine && isTauri) {
+          const fileSize = await ipc.getBookFileSize(book.id);
+          if (cancelled) return;
+          if (fileSize > EPUB_STREAMING_THRESHOLD_BYTES) {
+            try {
+              result = await engine.openBookFromRange(
+                {
+                  fileSize,
+                  readRange: async (offset, length) => {
+                    const buf = await ipc.readBookRange(book.id, offset, length);
+                    return new Uint8Array(buf);
+                  },
+                },
+                initialAnchor,
+                book.id,
+              );
+            } catch (rangeErr) {
+              if (cancelled) return;
+              console.warn(
+                '[ReaderPage] Streaming EPUB open failed, falling back to full-file open:',
+                rangeErr,
+              );
+              const bytes = await ipc.readBookBytes(book.id);
+              if (cancelled) return;
+              result = await engine.openBook(
+                bytes,
+                getFileName(book.filePath),
+                initialAnchor,
+                book.id,
+              );
+            }
+          } else {
+            const bytes = await ipc.readBookBytes(book.id);
+            if (cancelled) return;
+            result = await engine.openBook(
+              bytes,
+              getFileName(book.filePath),
+              initialAnchor,
               book.id,
             );
           }
@@ -1027,13 +1731,25 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           result = await engine.openBook(
             bytes,
             getFileName(book.filePath),
-            bookLastCfiRef.current,
+            initialAnchor,
             book.id,
           );
         }
 
         if (!cancelled) {
-          useReaderStore.getState().setBookReady(result.toc, result.totalSections);
+          useReaderStore
+            .getState()
+            .setBookReady(result.toc, result.totalSections, result.chapterTicks ?? []);
+          if (openTarget?.preserveLastCfi) {
+            const savedPct = Math.round(Math.max(0, Math.min(1, openTarget.preservedFraction)) * 100);
+            const backLabel = `saved spot (${savedPct}%)`;
+            if (engine instanceof ReaderEngine) {
+              engine.pushHistoryAnchor(openTarget.preserveLastCfi, backLabel);
+            } else if (engine instanceof PdfReaderEngine) {
+              engine.pushHistoryAnchor(openTarget.preserveLastCfi);
+            }
+            flashJumpBackPillRef.current(backLabel);
+          }
           if (annotationsRef.current.length > 0) {
             engine.setAnnotations(annotationsRef.current);
           }
@@ -1119,6 +1835,9 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
       setFootnotePreview(null);
       setShortcutsOpen(false);
       setPdfPageLabels(null);
+      setScrubberHover(false);
+      setScrubberForcedOpen(false);
+      setScrubReturnFraction(null);
       setNavHistory({ canGoBack: false, canGoForward: false, backLabel: null });
       lastAutoTranslatedKeyRef.current = '';
       useAiStore.getState().closePanel();
@@ -1142,22 +1861,74 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     }
   };
 
+  const canDockSidebars = useMemo(() => {
+    if (viewportWidth < 880) return false;
+    if (!splitBook) return true;
+    const reservedSidebars =
+      (tocOpen && settings.tocDocked ? 300 : 0) + (aiPanelOpen && aiPinnedDrawer ? 360 : 0);
+    return viewportWidth - reservedSidebars >= 760;
+  }, [viewportWidth, splitBook, tocOpen, settings.tocDocked, aiPanelOpen, aiPinnedDrawer]);
+  canDockSidebarsRef.current = canDockSidebars;
+
+  const isTocDockedActive = tocOpen && settings.tocDocked && canDockSidebars;
+  const isEpubPaginated = bookFormat === 'epub' && settings.epubFlowMode === 'paginated';
   const showTopBar =
     !lightboxImage && (topBarVisible || tocOpen || appearanceOpen || Boolean(readerError));
-  const showFooterNav =
+  const footerNavEligible =
     !loading &&
     !readerError &&
-    !tocOpen &&
+    (!tocOpen || isTocDockedActive) &&
     !appearanceOpen &&
     !lightboxImage &&
-    (nav.nearSectionEnd || topBarVisible || bottomHover);
+    !searchOpen &&
+    !isEpubPaginated &&
+    nav.totalSections > 1 &&
+    nav.nearSectionEnd;
+  // Never hijack an already-visible ChapterFooterNav when the user moves the cursor down to click Next/Previous.
+  // ReadingScrubber still opens on bottom hover mid-chapter / in paginated mode, when hovering the top bar,
+  // or when clicking the chapter counter on EPUB.
+  const showScrubber =
+    !loading &&
+    !readerError &&
+    !appearanceOpen &&
+    !lightboxImage &&
+    !searchOpen &&
+    (scrubberHover ||
+      scrubberForcedOpen ||
+      topBarVisible ||
+      (!footerNavEligible && bottomHover));
+  const showFooterNav = footerNavEligible && !showScrubber;
   const showProgressBadge =
     !loading &&
     !readerError &&
-    !tocOpen &&
     !appearanceOpen &&
     !lightboxImage &&
-    !showFooterNav;
+    !showFooterNav &&
+    !showScrubber;
+  const canStepPrev = isEpubPaginated
+    ? nav.hasPrevSection || (location?.pageInSection ?? 1) > 1
+    : nav.hasPrevSection;
+  const canStepNext = isEpubPaginated
+    ? nav.hasNextSection || (location?.pageInSection ?? 1) < (location?.pagesInSection ?? 1)
+    : nav.hasNextSection;
+  const handleScrubberPrev = () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (isEpubPaginated && engine instanceof ReaderEngine) {
+      void engine.prevPage();
+    } else {
+      void engine.prevSection();
+    }
+  };
+  const handleScrubberNext = () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (isEpubPaginated && engine instanceof ReaderEngine) {
+      void engine.nextPage();
+    } else {
+      void engine.nextSection();
+    }
+  };
   const progressFraction = Math.max(0, Math.min(1, location?.fraction ?? book.progress ?? 0));
   const progressPercent = Math.round(progressFraction * 100);
   const showProgressHairline =
@@ -1168,15 +1939,227 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
     '--viewport-fade-bg':
       bookFormat === 'pdf' && settings.theme === 'default' ? '#F2F3F5' : 'var(--reader-bg)',
   } as CSSProperties;
+  const pageBadgeLabel =
+    bookFormat === 'pdf' && nav.totalSections > 0
+      ? `${nav.sectionIndex + 1} / ${nav.totalSections}`
+      : isEpubPaginated && location?.pageInSection && location?.pagesInSection
+        ? `p.${location.pageInSection}/${location.pagesInSection}`
+        : null;
   const progressBadgeText = location?.tocLabel
     ? `${location.tocLabel} · ${progressPercent}%`
     : nav.totalSections > 1
       ? `${bookFormat === 'pdf' ? 'Page' : 'Chapter'} ${nav.sectionIndex + 1} / ${nav.totalSections} · ${progressPercent}%`
       : `${progressPercent}%`;
+  const loadingCoverSrc =
+    book.coverPath && isTauri ? convertFileSrc(book.coverPath) : null;
 
   return (
     <div className={styles.root}>
-      <div ref={viewportRef} className={styles.viewport} />
+      <TocDrawer
+        open={tocOpen}
+        docked={settings.tocDocked}
+        canDock={canDockSidebars}
+        bookId={book.id}
+        bookFormat={bookFormat}
+        items={toc}
+        activeHref={location?.tocHref ?? null}
+        totalPages={bookFormat === 'pdf' ? nav.totalSections : 0}
+        currentPage={nav.sectionIndex + 1}
+        pageLabels={pdfPageLabels}
+        annotations={annotations}
+        onRenderThumbnail={bookFormat === 'pdf' ? handleRenderPdfThumbnail : undefined}
+        onSelect={(href) => {
+          void engineRef.current?.goTo(href, { recordHistory: true });
+          if (!isTocDockedActive) {
+            useReaderStore.getState().setTocOpen(false);
+          }
+        }}
+        onOpenInSplit={handleOpenHrefInSplit}
+        onSelectPage={(pageNum) => {
+          if (engineRef.current instanceof PdfReaderEngine) {
+            void engineRef.current.jumpToPage(pageNum, 0, true);
+          }
+          if (!isTocDockedActive) {
+            useReaderStore.getState().setTocOpen(false);
+          }
+        }}
+        onSelectAnnotation={(ann) => {
+          void engineRef.current?.goTo(ann.anchor, { recordHistory: true, triggerBackPill: true });
+          if (!isTocDockedActive) {
+            useReaderStore.getState().setTocOpen(false);
+          }
+        }}
+        onSelectLookup={(lookup) => {
+          if (lookup.anchor) {
+            void engineRef.current?.goTo(lookup.anchor, {
+              recordHistory: true,
+              triggerBackPill: true,
+            });
+            if (!isTocDockedActive) {
+              useReaderStore.getState().setTocOpen(false);
+            }
+          }
+        }}
+        onEditAnnotation={(ann, rect) => {
+          if (!isTocDockedActive) {
+            useReaderStore.getState().setTocOpen(false);
+          }
+          setEditingAnnotation({ id: ann.id, rect });
+        }}
+        onPreviewSnapshot={(src, caption) => {
+          setLightboxImage({ src, alt: caption, caption, naturalWidth: 0, naturalHeight: 0 });
+        }}
+        onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
+        onCopyAnnotationsMd={handleCopyAnnotationsMd}
+        onExportAnnotationsMd={handleExportAnnotationsMd}
+        onToggleDocked={() => void setTocDocked(!settings.tocDocked)}
+        onClose={() => useReaderStore.getState().setTocOpen(false)}
+      />
+
+      <div ref={panesWrapRef} className={styles.panesContainer}>
+        <div
+          ref={stageRef}
+          className={styles.stage}
+          style={
+            splitBook
+              ? { flex: `0 0 ${(splitRatio * 100).toFixed(2)}%`, minWidth: 260 }
+              : undefined
+          }
+          onMouseDown={() => {
+            if (splitBook) setActivePane('primary');
+          }}
+        >
+          <div ref={viewportRef} className={styles.viewport} />
+
+          <ReadingScrubber
+            visible={showScrubber}
+            fraction={progressFraction}
+            chapterTitle={location?.tocLabel ?? null}
+            pageLabel={pageBadgeLabel}
+            sectionTimeLeftMin={location?.sectionTimeLeftMin}
+            bookTimeLeftMin={location?.bookTimeLeftMin}
+            ticks={chapterTicks}
+            canReturnFromScrub={scrubReturnFraction !== null && navHistory.canGoBack}
+            returnFraction={scrubReturnFraction}
+            hasPrev={canStepPrev}
+            hasNext={canStepNext}
+            prevTitle={isEpubPaginated ? 'Previous Page (←)' : 'Previous Chapter ([)'}
+            nextTitle={isEpubPaginated ? 'Next Page (→)' : 'Next Chapter (])'}
+            onPrev={nav.totalSections > 1 || isEpubPaginated ? handleScrubberPrev : undefined}
+            onNext={nav.totalSections > 1 || isEpubPaginated ? handleScrubberNext : undefined}
+            onScrubCommit={(targetFrac) => {
+              if (Math.abs(targetFrac - progressFraction) >= 0.015) {
+                setScrubReturnFraction(progressFraction);
+              }
+              void engineRef.current?.goToFraction(targetFrac, { recordHistory: true });
+            }}
+            onReturnFromScrub={() => {
+              setScrubReturnFraction(null);
+              void engineRef.current?.goBack();
+            }}
+            onMouseEnter={() => setScrubberHover(true)}
+            onMouseLeave={() => {
+              setScrubberHover(false);
+              setScrubberForcedOpen(false);
+            }}
+          />
+
+          <ChapterFooterNav
+            visible={showFooterNav}
+            sectionIndex={nav.sectionIndex}
+            totalSections={nav.totalSections}
+            hasPrev={nav.hasPrevSection}
+            hasNext={nav.hasNextSection}
+            onPrev={() => void engineRef.current?.prevSection()}
+            onNext={() => void engineRef.current?.nextSection()}
+            onCounterClick={
+              nav.totalSections > 1
+                ? bookFormat === 'pdf'
+                  ? () => setPageJumpOpen(true)
+                  : () => setScrubberForcedOpen(true)
+                : undefined
+            }
+            counterTitle={
+              bookFormat === 'pdf' ? 'Go to Page (Ctrl+G)' : 'Open Reading Progress Scrubber'
+            }
+          />
+        </div>
+
+        {splitBook && (
+          <>
+            <div
+              className={`${splitStyles.divider} ${splitDragging ? splitStyles.dividerDragging : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize split reading panes"
+              onPointerDown={handleStartSplitDrag}
+              onDoubleClick={() => setSplitRatio(0.5)}
+            />
+            <div style={{ flex: 1, minWidth: 260, height: '100%' }}>
+              <SplitReaderPane
+                ref={secondaryPaneRef}
+                key={`${splitBook.id}-${splitSyncSeq}`}
+                book={splitBook}
+                isSameBook={splitBook.id === book.id}
+                initialAnchor={splitAnchor}
+                active={activePane === 'secondary'}
+                globalSettings={settings}
+                sharedAnnotations={annotations}
+                onSharedAnnotationsChange={setAnnotations}
+                onFocus={() => setActivePane('secondary')}
+                onKeyDown={(ev) => handleShortcutRef.current(ev)}
+                onMouseMove={(clientY) => handlePointerYRef.current(clientY)}
+                onOpenPicker={() => setSplitPickerOpen(true)}
+                onSyncFromPrimary={() => {
+                  setSplitAnchor(useReaderStore.getState().location?.cfi ?? book.lastCfi ?? null);
+                  setSplitSyncSeq((s) => s + 1);
+                }}
+                onSwapPanes={() => {
+                  const nextPrimary = splitBook;
+                  const nextSecondary = book;
+                  setSplitBook(nextSecondary);
+                  setSplitAnchor(
+                    useReaderStore.getState().location?.cfi ?? nextSecondary.lastCfi ?? null,
+                  );
+                  setSplitSyncSeq((s) => s + 1);
+                  useReaderStore.getState().startOpeningBook(nextPrimary);
+                }}
+                onClose={() => {
+                  setSplitBook(null);
+                  setActivePane('primary');
+                }}
+                onNotify={flashStatusToast}
+              />
+            </div>
+          </>
+        )}
+      </div>
+
+      <SplitBookPickerModal
+        open={splitPickerOpen}
+        books={libraryBooks}
+        primaryBookId={book.id}
+        currentSecondaryBookId={splitBook?.id ?? null}
+        onSelect={(picked) => {
+          setSplitBook(picked);
+          setSplitAnchor(
+            picked.id === book.id
+              ? useReaderStore.getState().location?.cfi ?? book.lastCfi ?? null
+              : picked.lastCfi ?? null,
+          );
+          setSplitSyncSeq((s) => s + 1);
+          setActivePane('secondary');
+        }}
+        onClose={() => setSplitPickerOpen(false)}
+      />
+
+      <AiTranslatePopover
+        dockedInSplit={canDockSidebars}
+        onDockedChange={(docked) => void setAiDocked(docked)}
+        onSaveTurnToNote={handleSaveAiTurnToNote}
+        onRequestChapterSummary={() => void handleSummarizeCurrentSection()}
+      />
+
       <div className={styles.topFadeMask} style={topFadeStyle} aria-hidden="true" />
       <div
         className={`${styles.progressHairlineTrack} ${
@@ -1200,11 +2183,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         bookTitle={book.title}
         chapterTitle={location?.tocLabel ?? null}
         progressPercent={progressPercent}
-        pageBadgeText={
-          bookFormat === 'pdf' && nav.totalSections > 0
-            ? `${nav.sectionIndex + 1} / ${nav.totalSections}`
-            : null
-        }
+        pageBadgeText={pageBadgeLabel}
         tocOpen={tocOpen}
         appearanceOpen={appearanceOpen}
         searchOpen={searchOpen}
@@ -1212,11 +2191,19 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         isBookmarked={Boolean(activeBookmark)}
         annotationsCount={annotations.length}
         widthMode={activeWidthMode}
+        isPdf={bookFormat === 'pdf'}
+        isFullscreen={isFullscreen}
+        splitOpen={Boolean(splitBook)}
+        snapshotMode={snapshotMode}
         canGoBack={navHistory.canGoBack}
         canGoForward={navHistory.canGoForward}
         onBack={() => void handleExit()}
         onHistoryBack={() => {
           setJumpBackLabel(null);
+          if (peekActiveRef.current) {
+            peekActiveRef.current = false;
+            engineRef.current?.setProgressSavePaused(false);
+          }
           void engineRef.current?.goBack();
         }}
         onHistoryForward={() => {
@@ -1224,6 +2211,12 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         }}
         onToggleToc={() => useReaderStore.getState().toggleToc()}
         onToggleBookmark={() => void handleToggleBookmark()}
+        onOpenCommandPalette={onOpenCommandPalette}
+        onToggleSplit={handleToggleSplit}
+        onToggleSnapshotMode={() => setSnapshotMode((prev) => !prev)}
+        onRotatePage={() => handleRotateCurrentPdfPage(90)}
+        onToggleFullscreen={() => void handleToggleFullscreen()}
+        onExportNotes={() => void handleExportAnnotationsMd()}
         onToggleSearch={() => {
           if (searchOpen) {
             handleCloseSearch();
@@ -1234,6 +2227,7 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           }
         }}
         onToggleShortcuts={() => setShortcutsOpen((prev) => !prev)}
+        onSummarizeSection={() => void handleSummarizeCurrentSection()}
         onOpenAiSettings={() => useAiStore.getState().setSettingsOpen(true)}
         onOpenPageJump={
           bookFormat === 'pdf' && nav.totalSections > 1
@@ -1254,40 +2248,6 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
           hoveringTopBarRef.current = false;
           scheduleHideTopBar();
         }}
-      />
-
-      <TocDrawer
-        open={tocOpen}
-        bookFormat={bookFormat}
-        items={toc}
-        activeHref={location?.tocHref ?? null}
-        totalPages={bookFormat === 'pdf' ? nav.totalSections : 0}
-        currentPage={nav.sectionIndex + 1}
-        pageLabels={pdfPageLabels}
-        annotations={annotations}
-        onRenderThumbnail={bookFormat === 'pdf' ? handleRenderPdfThumbnail : undefined}
-        onSelect={(href) => {
-          void engineRef.current?.goTo(href, { recordHistory: true });
-          useReaderStore.getState().setTocOpen(false);
-        }}
-        onSelectPage={(pageNum) => {
-          if (engineRef.current instanceof PdfReaderEngine) {
-            void engineRef.current.jumpToPage(pageNum, 0, true);
-          }
-          useReaderStore.getState().setTocOpen(false);
-        }}
-        onSelectAnnotation={(ann) => {
-          void engineRef.current?.goTo(ann.anchor, { recordHistory: true, triggerBackPill: true });
-          useReaderStore.getState().setTocOpen(false);
-        }}
-        onEditAnnotation={(ann, rect) => {
-          useReaderStore.getState().setTocOpen(false);
-          setEditingAnnotation({ id: ann.id, rect });
-        }}
-        onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
-        onCopyAnnotationsMd={handleCopyAnnotationsMd}
-        onExportAnnotationsMd={handleExportAnnotationsMd}
-        onClose={() => useReaderStore.getState().setTocOpen(false)}
       />
 
       {appearanceOpen && (
@@ -1312,22 +2272,23 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         onSetWidthMode={(mode) => void setWidthModeForFormat(bookFormat, mode)}
         onSetPdfTrimMargins={(enabled) => void setPdfTrimMargins(enabled)}
         onSetPdfDarkStyle={(style) => void setPdfDarkStyle(style)}
-        onReset={() => void resetToPublisherDefault()}
-      />
-
-      <ChapterFooterNav
-        visible={showFooterNav}
-        sectionIndex={nav.sectionIndex}
-        totalSections={nav.totalSections}
-        hasPrev={nav.hasPrevSection}
-        hasNext={nav.hasNextSection}
-        onPrev={() => void engineRef.current?.prevSection()}
-        onNext={() => void engineRef.current?.nextSection()}
-        onCounterClick={
-          bookFormat === 'pdf' && nav.totalSections > 1
-            ? () => setPageJumpOpen(true)
-            : undefined
+        onSetEpubFlowMode={(mode) => void setEpubFlowMode(mode)}
+        onSetEpubColumnMode={(mode) => void setEpubColumnMode(mode)}
+        onSetProseFontFamily={(family) => void setProseFontFamily(family)}
+        onSetFontWeightBoost={(boost) => void setFontWeightBoost(boost)}
+        onSetProseAlign={(align) => void setProseAlign(align)}
+        onSetRunningChromeMode={(mode) => void setRunningChromeMode(mode)}
+        onSetPdfViewMode={(mode) => void setPdfViewMode(mode)}
+        onSetPdfCoverAlone={(alone) => void setPdfCoverAlone(alone)}
+        onRotatePdfBook={(delta) =>
+          void setPdfRotationDeg((settings.pdfRotationDeg ?? 0) + delta)
         }
+        onResetPdfPageRotations={() => {
+          void setPdfRotationDeg(0);
+          void setPdfPageRotations('{}');
+          flashStatusToast('Reset all PDF rotations');
+        }}
+        onReset={() => void resetToPublisherDefault()}
       />
 
       {bookFormat === 'pdf' && (
@@ -1423,6 +2384,10 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
               exit={{ opacity: 0, x: '-50%', y: 6, scale: 0.95, transition: TWEEN_EXIT }}
               onClick={() => {
                 setJumpBackLabel(null);
+                if (peekActiveRef.current) {
+                  peekActiveRef.current = false;
+                  engineRef.current?.setProgressSavePaused(false);
+                }
                 void engineRef.current?.goBack();
               }}
             >
@@ -1445,18 +2410,40 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         )}
       </AnimatePresence>
 
+      <RunningHeaderFooter
+        mode={settings.runningChromeMode ?? 'minimal'}
+        visible={!loading && !readerError && !showTopBar && !lightboxImage && !showScrubber}
+        bookTitle={book.title}
+        chapterTitle={location?.tocLabel ?? null}
+        pageLabel={pageBadgeLabel}
+        progressPercent={progressPercent}
+        sectionTimeLeftMin={location?.sectionTimeLeftMin}
+      />
+
       <div
         className={`${styles.progressMicroBadge} ${
-          showProgressBadge ? styles.progressMicroBadgeVisible : ''
+          showProgressBadge && (settings.runningChromeMode ?? 'minimal') === 'minimal'
+            ? styles.progressMicroBadgeVisible
+            : ''
         }`}
-        aria-hidden={!showProgressBadge}
+        aria-hidden={!showProgressBadge || (settings.runningChromeMode ?? 'minimal') !== 'minimal'}
       >
         {progressBadgeText}
       </div>
 
       <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
 
-      {!loading && !readerError && !tocOpen && !appearanceOpen && !lightboxImage && (
+      {bookFormat === 'pdf' && (
+        <PdfSnapshotOverlay
+          active={snapshotMode}
+          onCancel={() => setSnapshotMode(false)}
+          onCopyImage={handleSnapshotCopy}
+          onSaveToNote={handleSnapshotSave}
+          onAskAi={handleSnapshotAskAi}
+        />
+      )}
+
+      {!loading && !readerError && (!splitBook || activePane === 'primary') && (!tocOpen || isTocDockedActive) && !appearanceOpen && !lightboxImage && (
         <PdfSelectionToolbar
           selection={pdfSelection}
           copiedMode={pdfCopiedMode}
@@ -1485,8 +2472,6 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
         onClose={() => setEditingAnnotation(null)}
       />
 
-      <AiTranslatePopover />
-
       <AnimatePresence>
         {loading && (
           <m.div
@@ -1498,8 +2483,16 @@ export function ReaderPage({ book, onExit }: ReaderPageProps) {
             exit={{ opacity: 0, transition: TWEEN_EXIT }}
           >
             <div className={styles.loadingCard}>
-              <div className={styles.loadingBookEmblem} aria-hidden="true">
-                <BookOpen size={20} strokeWidth={1.6} />
+              <div
+                className={styles.loadingBookEmblem}
+                style={{ viewTransitionName: ACTIVE_COVER_VT_NAME } as CSSProperties}
+                aria-hidden="true"
+              >
+                {loadingCoverSrc ? (
+                  <img src={loadingCoverSrc} alt="" className={styles.loadingCoverImg} />
+                ) : (
+                  <BookOpen size={22} strokeWidth={1.6} />
+                )}
               </div>
               <p className={styles.loadingTitle}>{book.title}</p>
               <p className={styles.loadingSub}>Preparing pages...</p>

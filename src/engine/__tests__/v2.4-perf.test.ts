@@ -185,6 +185,12 @@ describe('v2.4 EPUB Dark Mode Read-Batch / Write-Batch (Zero Layout Thrashing)',
       paragraphSpacingEm: 0.45,
       pdfTrimMargins: false,
       pdfDarkStyle: 'soft',
+      epubFlowMode: 'scrolled',
+      epubColumnMode: 'auto',
+      tocDocked: false,
+      aiDocked: false,
+      libraryViewMode: 'grid',
+      dailyGoalMinutes: 30,
       updatedAt: 0,
     };
 

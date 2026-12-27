@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { memo, useEffect, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { ArrowRight } from 'lucide-react';
@@ -8,11 +9,13 @@ import styles from './ContinueReadingCard.module.css';
 
 interface ContinueReadingCardProps {
   book: BookRecord;
+  coverTransitionName?: string;
   onOpen: (book: BookRecord) => void;
 }
 
 export const ContinueReadingCard = memo(function ContinueReadingCard({
   book,
+  coverTransitionName,
   onOpen,
 }: ContinueReadingCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
@@ -42,7 +45,14 @@ export const ContinueReadingCard = memo(function ContinueReadingCard({
         aria-hidden="true"
       />
 
-      <div className={styles.coverWrap}>
+      <div
+        className={styles.coverWrap}
+        style={
+          coverTransitionName
+            ? ({ viewTransitionName: coverTransitionName } as CSSProperties)
+            : undefined
+        }
+      >
         {coverSrc ? (
           <img
             src={coverSrc}

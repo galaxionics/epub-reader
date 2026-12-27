@@ -540,15 +540,16 @@ pub fn relocate_book(
     )
 }
 
-/// Remove a book index record from SQLite and clean up its cached cover thumbnail and
-/// app-managed book copy inside `library_dir`. NEVER deletes original source files outside `library_dir`.
+/// Remove a book index record from SQLite and clean up its cached cover thumbnail,
+/// PDF snapshot images, and app-managed book copy inside `library_dir`.
+/// NEVER deletes original source files outside `library_dir`.
 pub fn remove_book_and_cover(
     db: &Database,
     book_id: &str,
     covers_dir: &Path,
     library_dir: &Path,
-) -> AppResult<()> {
-    let (cover_path, file_path) = db.delete_book(book_id)?;
+) -> AppResult<Vec<String>> {
+    let (cover_path, file_path, snippet_paths) = db.delete_book(book_id)?;
     if let Some(cp) = cover_path {
         let cover = Path::new(&cp);
         if cover.is_file() && is_path_inside_dir(cover, covers_dir) {
@@ -559,7 +560,7 @@ pub fn remove_book_and_cover(
     if managed.is_file() && is_path_inside_dir(managed, library_dir) {
         let _ = std::fs::remove_file(managed);
     }
-    Ok(())
+    Ok(snippet_paths)
 }
 
 // -----------------------------------------------------------------------------

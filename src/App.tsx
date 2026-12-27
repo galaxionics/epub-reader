@@ -1,9 +1,14 @@
-import { useCallback, useEffect } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { domMax, LazyMotion, MotionConfig } from 'motion/react';
-import type { BookRecord } from './types/library';
+import type {
+  BookRecord,
+  GlobalAiLookupItem,
+  GlobalAnnotationItem,
+} from './types/library';
+import type { LibraryWorkspaceTab, ReaderSettings } from './types/reader';
 import { ipc } from './types/ipc';
 import {
   parseCssColor,
@@ -14,10 +19,19 @@ import { useSettingsStore } from './stores/useSettingsStore';
 import { useReaderStore } from './stores/useReaderStore';
 import { useLibraryStore } from './stores/useLibraryStore';
 import { useAiStore } from './stores/useAiStore';
-import { runViewTransition } from './styles/motion';
+import {
+  runViewTransition,
+  setActiveCoverTransition,
+  type CoverTransitionOrigin,
+} from './styles/motion';
 import { BookshelfPage } from './pages/BookshelfPage';
-import { ReaderPage } from './pages/ReaderPage';
+import type { ReaderCommandBridge } from './pages/ReaderPage';
 import { AiSettingsModal } from './components/chrome/AiSettingsModal';
+import { CommandPalette } from './components/chrome/CommandPalette';
+
+const LazyReaderPage = lazy(() =>
+  import('./pages/ReaderPage').then((mod) => ({ default: mod.ReaderPage })),
+);
 
 declare global {
   interface Window {
@@ -26,12 +40,36 @@ declare global {
 }
 
 export default function App() {
-  const settings = useSettingsStore((s) => s.settings);
+  const theme = useSettingsStore((s) => s.settings.theme);
+  const customBgColor = useSettingsStore((s) => s.settings.customBgColor);
+  const epubFlowMode = useSettingsStore((s) => s.settings.epubFlowMode);
+  const tocDocked = useSettingsStore((s) => s.settings.tocDocked);
   const loadSettings = useSettingsStore((s) => s.loadSettings);
+  const setTheme = useSettingsStore((s) => s.setTheme);
+  const setEpubFlowMode = useSettingsStore((s) => s.setEpubFlowMode);
+  const setTocDocked = useSettingsStore((s) => s.setTocDocked);
+
   const currentBook = useReaderStore((s) => s.currentBook);
+  const currentToc = useReaderStore((s) => s.toc);
   const startOpeningBook = useReaderStore((s) => s.startOpeningBook);
+
+  const books = useLibraryStore((s) => s.books);
+  const shelves = useLibraryStore((s) => s.shelves);
   const loadLibrary = useLibraryStore((s) => s.loadLibrary);
+  const refreshLibrary = useLibraryStore((s) => s.refreshLibrary);
+  const setActiveWorkspaceTab = useLibraryStore((s) => s.setActiveWorkspaceTab);
+
   const loadAiConfig = useAiStore((s) => s.loadAiConfig);
+  const setAiSettingsOpen = useAiStore((s) => s.setSettingsOpen);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const readerBridgeRef = useRef<ReaderCommandBridge | null>(null);
+  const lastCoverOriginRef = useRef<CoverTransitionOrigin>('card');
+  const lastNativeDarkRef = useRef<boolean | null>(null);
+
+  const registerReaderBridge = useCallback((bridge: ReaderCommandBridge | null) => {
+    readerBridgeRef.current = bridge;
+  }, []);
 
   useEffect(() => {
     if (import.meta.env.DEV) {
@@ -39,7 +77,35 @@ export default function App() {
     }
     void loadSettings();
     void loadAiConfig();
+
+    // Idle pre-warm ReaderPage chunk so the first book click opens with zero chunk-load delay
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(() => {
+        void import('./pages/ReaderPage');
+      }, { timeout: 1800 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = setTimeout(() => {
+      void import('./pages/ReaderPage');
+    }, 450);
+    return () => clearTimeout(timer);
   }, [loadSettings, loadAiConfig]);
+
+  // Global Ctrl+K shortcut for Command Palette across Library & Reader
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Open PDF/EPUB files launched via Windows right-click / "Open with" (cold launch & single-instance)
   useEffect(() => {
@@ -80,7 +146,7 @@ export default function App() {
 
   // Keep host UI chrome palette, optical glass tokens, scrollbars, and native window theme synced
   useEffect(() => {
-    const palette = resolveThemePalette(settings);
+    const palette = resolveThemePalette({ theme, customBgColor } as ReaderSettings);
     const optical = resolveOpticalTokens(palette);
     const root = document.documentElement;
 
@@ -122,43 +188,190 @@ export default function App() {
       `rgba(${mutedRgb.r}, ${mutedRgb.g}, ${mutedRgb.b}, ${thumbHoverAlpha})`,
     );
 
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    if (
+      typeof window !== 'undefined' &&
+      '__TAURI_INTERNALS__' in window &&
+      lastNativeDarkRef.current !== palette.isDark
+    ) {
+      lastNativeDarkRef.current = palette.isDark;
       void getCurrentWindow()
         .setTheme(palette.isDark ? 'dark' : 'light')
         .catch((err) => {
           console.warn('[App] Failed to sync window titlebar theme:', err);
         });
     }
-  }, [settings]);
+  }, [theme, customBgColor]);
 
   const handleExitReader = useCallback(() => {
-    runViewTransition(() => {
+    const exitingBook = useReaderStore.getState().currentBook;
+    if (exitingBook) {
       flushSync(() => {
-        useReaderStore.getState().closeBookSession();
+        setActiveCoverTransition({
+          bookId: exitingBook.id,
+          origin: lastCoverOriginRef.current,
+        });
       });
-    });
+    }
+    runViewTransition(
+      () => {
+        flushSync(() => {
+          useReaderStore.getState().closeBookSession();
+        });
+      },
+      () => setActiveCoverTransition(null),
+    );
     void loadLibrary();
   }, [loadLibrary]);
 
   const handleOpenBook = useCallback(
-    (book: BookRecord) => {
+    (book: BookRecord, origin: CoverTransitionOrigin = 'card') => {
+      lastCoverOriginRef.current = origin;
+      flushSync(() => {
+        setActiveCoverTransition({ bookId: book.id, origin });
+      });
+      runViewTransition(
+        () => {
+          flushSync(() => {
+            startOpeningBook(book, null);
+          });
+        },
+        () => setActiveCoverTransition(null),
+      );
+    },
+    [startOpeningBook],
+  );
+
+  const handleOpenBookAtAnnotation = useCallback(
+    (book: BookRecord, annotation: GlobalAnnotationItem) => {
+      const current = useReaderStore.getState().currentBook;
+      if (current && current.id === book.id && readerBridgeRef.current) {
+        readerBridgeRef.current.goToAnchor(annotation.anchor);
+        return;
+      }
       runViewTransition(() => {
         flushSync(() => {
-          startOpeningBook(book);
+          startOpeningBook(book, {
+            anchor: annotation.anchor,
+            preserveLastCfi: book.lastCfi,
+            preservedFraction: book.progress,
+            label: annotation.chapterLabel || undefined,
+          });
         });
       });
     },
     [startOpeningBook],
   );
 
+  const handleOpenBookAtLookup = useCallback(
+    (book: BookRecord, item: GlobalAiLookupItem) => {
+      if (!item.anchor) {
+        handleOpenBook(book, 'card');
+        return;
+      }
+      const current = useReaderStore.getState().currentBook;
+      if (current && current.id === book.id && readerBridgeRef.current) {
+        readerBridgeRef.current.goToAnchor(item.anchor);
+        return;
+      }
+      runViewTransition(() => {
+        flushSync(() => {
+          startOpeningBook(book, {
+            anchor: item.anchor,
+            preserveLastCfi: book.lastCfi,
+            preservedFraction: book.progress,
+            label: item.chapterLabel || undefined,
+          });
+        });
+      });
+    },
+    [handleOpenBook, startOpeningBook],
+  );
+
+  const handleNavigateLibraryTab = useCallback(
+    (tab: LibraryWorkspaceTab) => {
+      setActiveWorkspaceTab(tab);
+      if (useReaderStore.getState().currentBook) {
+        handleExitReader();
+      }
+    },
+    [setActiveWorkspaceTab, handleExitReader],
+  );
+
   return (
     <LazyMotion features={domMax} strict>
       <MotionConfig reducedMotion="user">
         {currentBook ? (
-          <ReaderPage key={currentBook.id} book={currentBook} onExit={handleExitReader} />
+          <Suspense fallback={<div style={{ width: '100%', height: '100%', background: 'var(--reader-bg)' }} />}>
+            <LazyReaderPage
+              key={currentBook.id}
+              book={currentBook}
+              onExit={handleExitReader}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onRegisterCommandBridge={registerReaderBridge}
+            />
+          </Suspense>
         ) : (
-          <BookshelfPage onOpenBook={handleOpenBook} />
+          <BookshelfPage
+            onOpenBook={handleOpenBook}
+            onOpenBookAtAnnotation={handleOpenBookAtAnnotation}
+            onOpenBookAtLookup={handleOpenBookAtLookup}
+            onOpenCommandPalette={() => setPaletteOpen(true)}
+          />
         )}
+
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          books={books}
+          shelves={shelves}
+          currentBook={currentBook}
+          currentToc={currentToc}
+          currentTheme={theme}
+          currentEpubFlow={epubFlowMode}
+          tocDocked={tocDocked}
+          onOpenBook={(book) => handleOpenBook(book, 'card')}
+          onOpenBookAtAnnotation={handleOpenBookAtAnnotation}
+          onOpenBookAtLookup={handleOpenBookAtLookup}
+          onSummarizeSection={
+            currentBook ? () => readerBridgeRef.current?.summarizeSection() : undefined
+          }
+          onJumpToHref={(href) => readerBridgeRef.current?.goToHref(href)}
+          onJumpToPage={(page) => readerBridgeRef.current?.goToPage(page)}
+          onSelectTheme={(nextTheme) => void setTheme(nextTheme)}
+          onToggleEpubFlow={
+            currentBook?.format === 'epub'
+              ? () =>
+                  void setEpubFlowMode(
+                    epubFlowMode === 'paginated' ? 'scrolled' : 'paginated',
+                  )
+              : undefined
+          }
+          onToggleTocDocked={
+            currentBook
+              ? () => {
+                  const next = !tocDocked;
+                  void setTocDocked(next);
+                  if (next) useReaderStore.getState().setTocOpen(true);
+                }
+              : undefined
+          }
+          onNavigateLibraryTab={handleNavigateLibraryTab}
+          onRefreshLibrary={() => void refreshLibrary()}
+          onOpenAiSettings={() => setAiSettingsOpen(true)}
+          onToggleReaderSearch={
+            currentBook ? () => readerBridgeRef.current?.toggleSearch() : undefined
+          }
+          onToggleBookmark={
+            currentBook ? () => readerBridgeRef.current?.toggleBookmark() : undefined
+          }
+          onToggleShortcuts={
+            currentBook ? () => readerBridgeRef.current?.toggleShortcuts() : undefined
+          }
+          onExportCurrentNotes={
+            currentBook ? () => readerBridgeRef.current?.exportNotes() : undefined
+          }
+        />
+
         <AiSettingsModal />
       </MotionConfig>
     </LazyMotion>

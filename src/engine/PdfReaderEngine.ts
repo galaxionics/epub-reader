@@ -5,9 +5,106 @@ import type {
   RenderTask,
 } from 'pdfjs-dist/types/src/display/api';
 import type { TextLayer } from 'pdfjs-dist/types/src/display/text_layer';
-import type { ReaderSettings, ReadingLocation, TocItem, WidthMode } from '../types/reader';
+import type {
+  ChapterTick,
+  PdfViewMode,
+  ReaderSettings,
+  ReadingLocation,
+  TocItem,
+  WidthMode,
+} from '../types/reader';
+
+export function parsePdfPageRotations(raw: string | null | undefined): Record<number, number> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<number, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const pageNum = Number(k);
+      const deg = Number(v);
+      if (Number.isInteger(pageNum) && pageNum >= 1 && Number.isFinite(deg)) {
+        const norm = (((Math.round(deg) % 360) + 360) % 360);
+        const snapped = (Math.round(norm / 90) * 90) % 360;
+        if (snapped !== 0) out[pageNum] = snapped;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function serializePdfPageRotations(map: Record<number, number>): string {
+  const cleaned: Record<string, number> = {};
+  for (const [k, v] of Object.entries(map)) {
+    const p = Number(k);
+    const norm = (((Math.round(v) % 360) + 360) % 360);
+    const snapped = (Math.round(norm / 90) * 90) % 360;
+    if (Number.isInteger(p) && p >= 1 && snapped !== 0) {
+      cleaned[String(p)] = snapped;
+    }
+  }
+  return JSON.stringify(cleaned);
+}
+
+export function computeEffectivePageRotation(
+  nativeRotate: number,
+  bookRotationDeg: number,
+  pageRotationDeg: number,
+): number {
+  const sum = (nativeRotate || 0) + (bookRotationDeg || 0) + (pageRotationDeg || 0);
+  return (((Math.round(sum) % 360) + 360) % 360);
+}
+
+/**
+ * Pure page-pairing helper for PDF spread layouts.
+ * - Single modes return [[1], [2], [3], ...]
+ * - Spread mode with `coverAlone=true` returns [[1], [2, 3], [4, 5], ...]
+ * - Spread mode with `coverAlone=false` returns [[1, 2], [3, 4], ...]
+ */
+export function buildPdfSpreadGroups(
+  totalPages: number,
+  isSpread: boolean,
+  coverAlone: boolean,
+): number[][] {
+  const n = Math.max(0, Math.floor(totalPages));
+  if (n === 0) return [];
+  const groups: number[][] = [];
+  if (!isSpread) {
+    for (let p = 1; p <= n; p++) groups.push([p]);
+    return groups;
+  }
+  let cursor = 1;
+  if (coverAlone) {
+    groups.push([1]);
+    cursor = 2;
+  }
+  while (cursor <= n) {
+    if (cursor + 1 <= n) {
+      groups.push([cursor, cursor + 1]);
+      cursor += 2;
+    } else {
+      groups.push([cursor]);
+      cursor += 1;
+    }
+  }
+  return groups;
+}
+
+export interface PdfCapturedRegion {
+  pngBytes: Uint8Array;
+  dataUrl: string;
+  extractedText: string;
+  contextText: string;
+  rectsJson: string;
+  anchor: string;
+  pageNumber: number;
+  chapterLabel: string;
+}
 import type {
   BookmarkAnchorDraft,
+  ChapterSummarySource,
   OpenBookResult,
   ReaderEngineOptions,
   SectionNavigationState,
@@ -39,7 +136,7 @@ import {
   NO_MARGIN_CROP,
   type PdfMarginCrop,
 } from './pdfMarginTrim';
-import { renderPdfLinkAnnotations } from './pdfLinkLayer';
+import { openSafeExternalUrl, renderPdfLinkAnnotations } from './pdfLinkLayer';
 import {
   buildPdfPageSearchIndex,
   computeMatchHighlightRects,
@@ -92,6 +189,7 @@ export interface PdfReaderEngineOptions
   onLinkHoverUrl?: (url: string | null) => void;
   onInternalJump?: (fromPage: number, toPage: number) => void;
   onSearchStateChange?: (state: PdfSearchState) => void;
+  onChapterTicksLoaded?: (ticks: ChapterTick[]) => void;
 }
 
 const DEFAULT_MAX_WIDTH_PX = 720;
@@ -202,6 +300,8 @@ interface PageSlot {
   renderedWidth: number;
   renderedDpr: number;
   renderedCropKey: string;
+  renderedRotation: number;
+  nativeRotate: number | null;
   renderTask: RenderTask | null;
   textLayer: TextLayer | null;
   renderToken: number;
@@ -240,6 +340,11 @@ export class PdfReaderEngine {
   private lastAppliedWidth = 0;
 
   private slots: PageSlot[] = [];
+  private spreadRows: HTMLDivElement[] = [];
+  private spreadGroups: number[][] = [];
+  private pageToRowIndex = new Map<number, number>();
+  private lastLayoutKey = '';
+  private lastRotationKey = '';
   private visiblePages = new Set<number>();
   private renderedPages = new Set<number>();
   private readonly renderScheduler = new PdfRenderScheduler(2);
@@ -259,6 +364,7 @@ export class PdfReaderEngine {
   private pageLabels: string[] | null = null;
   private readonly history = new NavigationHistory<PdfHistoryEntry>(isSamePdfHistoryEntry, 50);
   private lastWheelZoomAt = 0;
+  private lastWheelPageTurnAt = 0;
   private detectedMarginCrop: PdfMarginCrop | null = null;
   private marginDetectionInFlight = false;
   private lastAppliedTrimMargins = false;
@@ -273,6 +379,7 @@ export class PdfReaderEngine {
   private searchIndexProgress = 0;
 
   private activeBookId: string | null = null;
+  private progressSavePaused = false;
   private currentSettings: ReaderSettings | null;
   private currentPage = 1;
   private lastScrollTop = 0;
@@ -474,12 +581,15 @@ export class PdfReaderEngine {
         renderedWidth: 0,
         renderedDpr: 0,
         renderedCropKey: '',
+        renderedRotation: -1,
+        nativeRotate: null,
         renderTask: null,
         textLayer: null,
         renderToken: 0,
       });
     }
 
+    this.applySpreadLayout(columnEl);
     this.attachSelectionHandlers(scrollEl);
     scrollEl.addEventListener('wheel', this.handleWheel, { passive: false });
 
@@ -580,6 +690,30 @@ export class PdfReaderEngine {
     }
 
     return { toc, totalSections: pdfDoc.numPages };
+  }
+
+  setProgressSavePaused(paused: boolean): void {
+    this.progressSavePaused = paused;
+  }
+
+  pushHistoryAnchor(anchor: string): void {
+    const parsed = parsePdfAnchor(anchor);
+    if (!parsed) return;
+    this.history.push({ page: parsed.page, yRatio: parsed.yRatio });
+    this.emitHistoryState();
+  }
+
+  async goToFraction(
+    fraction: number,
+    options: { recordHistory?: boolean; triggerBackPill?: boolean } = {},
+  ): Promise<void> {
+    await this.goTo({ fraction }, options);
+  }
+
+  notifyContainerResize(): void {
+    if (this.currentSettings) {
+      this.applySettings(this.currentSettings);
+    }
   }
 
   async goTo(
@@ -906,7 +1040,7 @@ export class PdfReaderEngine {
   private renderHighlightsForSlot(slot: PageSlot): void {
     slot.highlightLayerEl.replaceChildren();
     const pageHighlights = this.annotations.filter(
-      (a) => a.kind === 'highlight' && a.pageNumber === slot.pageNumber,
+      (a) => (a.kind === 'highlight' || a.kind === 'snapshot') && a.pageNumber === slot.pageNumber,
     );
     if (pageHighlights.length === 0) return;
 
@@ -918,6 +1052,9 @@ export class PdfReaderEngine {
         box.className = 'pdf-highlight-rect';
         box.dataset.annotationId = ann.id;
         box.dataset.color = ann.color;
+        if (ann.kind === 'snapshot') {
+          box.dataset.kind = 'snapshot';
+        }
         box.style.left = `${r.leftPct.toFixed(3)}%`;
         box.style.top = `${r.topPct.toFixed(3)}%`;
         box.style.width = `${r.widthPct.toFixed(3)}%`;
@@ -926,6 +1063,177 @@ export class PdfReaderEngine {
       }
     }
     slot.highlightLayerEl.appendChild(fragment);
+  }
+
+  private isSpreadMode(): boolean {
+    const mode: PdfViewMode = this.currentSettings?.pdfViewMode ?? 'scroll-single';
+    return mode === 'scroll-spread' || mode === 'paginated-spread';
+  }
+
+  private isPaginatedMode(): boolean {
+    const mode: PdfViewMode = this.currentSettings?.pdfViewMode ?? 'scroll-single';
+    return mode === 'paginated-single' || mode === 'paginated-spread';
+  }
+
+  private getEffectiveRotation(pageNumber: number, nativeRotate: number): number {
+    const bookRot = this.currentSettings?.pdfRotationDeg ?? 0;
+    const perPage = parsePdfPageRotations(this.currentSettings?.pdfPageRotations);
+    return computeEffectivePageRotation(nativeRotate, bookRot, perPage[pageNumber] ?? 0);
+  }
+
+  private applySpreadLayout(columnEl?: HTMLElement): void {
+    const col = columnEl ?? this.scrollEl?.querySelector<HTMLElement>('.pdf-pages-column');
+    if (!col || this.slots.length === 0) return;
+
+    const viewMode: PdfViewMode = this.currentSettings?.pdfViewMode ?? 'scroll-single';
+    const isSpread = this.isSpreadMode();
+    const coverAlone = this.currentSettings?.pdfCoverAlone ?? true;
+    const layoutKey = `${viewMode}:${coverAlone ? 1 : 0}:${this.slots.length}`;
+    if (this.scrollEl) {
+      this.scrollEl.setAttribute('data-pdf-view-mode', viewMode);
+    }
+    if (this.lastLayoutKey === layoutKey && this.spreadRows.length > 0) {
+      this.syncActiveSpreadRow();
+      return;
+    }
+    this.lastLayoutKey = layoutKey;
+
+    const groups = buildPdfSpreadGroups(this.slots.length, isSpread, coverAlone);
+    this.spreadGroups = groups;
+    this.pageToRowIndex.clear();
+    const newRows: HTMLDivElement[] = [];
+
+    const frag = document.createDocumentFragment();
+    groups.forEach((group, rowIdx) => {
+      const row = document.createElement('div');
+      row.className = 'pdf-spread-row';
+      row.dataset.rowIndex = String(rowIdx);
+      for (const pageNum of group) {
+        const slot = this.slots[pageNum - 1];
+        if (slot) {
+          row.appendChild(slot.el);
+          this.pageToRowIndex.set(pageNum, rowIdx);
+        }
+      }
+      newRows.push(row);
+      frag.appendChild(row);
+    });
+    col.replaceChildren(frag);
+    this.spreadRows = newRows;
+    this.syncActiveSpreadRow();
+  }
+
+  private syncActiveSpreadRow(): void {
+    if (this.spreadRows.length === 0) return;
+    const activeRow = this.pageToRowIndex.get(this.currentPage) ?? 0;
+    for (let i = 0; i < this.spreadRows.length; i++) {
+      if (i === activeRow) {
+        this.spreadRows[i].dataset.active = 'true';
+      } else {
+        delete this.spreadRows[i].dataset.active;
+      }
+    }
+    if (this.isPaginatedMode()) {
+      const group = this.spreadGroups[activeRow] ?? [this.currentPage];
+      for (const p of group) {
+        this.visiblePages.add(p);
+        this.renderScheduler.enqueue(p);
+      }
+    }
+  }
+
+  async capturePageRegion(
+    pageNumber: number,
+    normRect: { leftPct: number; topPct: number; widthPct: number; heightPct: number },
+  ): Promise<PdfCapturedRegion | null> {
+    if (this.destroyed || !this.pdfDoc) return null;
+    const clampedPage = Math.max(1, Math.min(this.pdfDoc.numPages, pageNumber));
+    const page = await this.pdfDoc.getPage(clampedPage);
+    if (this.destroyed) return null;
+
+    const effRot = this.getEffectiveRotation(clampedPage, page.rotate || 0);
+    const baseVp = page.getViewport({ scale: 1, rotation: effRot });
+    const renderScale = Math.min(2.5, Math.max(1.5, 1600 / Math.max(1, baseVp.width)));
+    const vp = page.getViewport({ scale: renderScale, rotation: effRot });
+
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = Math.max(1, Math.floor(vp.width));
+    fullCanvas.height = Math.max(1, Math.floor(vp.height));
+    const fullCtx = fullCanvas.getContext('2d', { alpha: false });
+    if (!fullCtx) return null;
+
+    await page.render({ canvas: fullCanvas, canvasContext: fullCtx, viewport: vp }).promise;
+
+    const sx = Math.max(0, Math.floor((normRect.leftPct / 100) * fullCanvas.width));
+    const sy = Math.max(0, Math.floor((normRect.topPct / 100) * fullCanvas.height));
+    const sw = Math.max(1, Math.min(fullCanvas.width - sx, Math.ceil((normRect.widthPct / 100) * fullCanvas.width)));
+    const sh = Math.max(1, Math.min(fullCanvas.height - sy, Math.ceil((normRect.heightPct / 100) * fullCanvas.height)));
+
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = sw;
+    cropCanvas.height = sh;
+    const cropCtx = cropCanvas.getContext('2d', { alpha: false });
+    if (!cropCtx) return null;
+    cropCtx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    fullCanvas.width = 0;
+    fullCanvas.height = 0;
+
+    const dataUrl = cropCanvas.toDataURL('image/png');
+    const blob = await new Promise<Blob | null>((resolve) =>
+      cropCanvas.toBlob((b) => resolve(b), 'image/png'),
+    );
+    cropCanvas.width = 0;
+    cropCanvas.height = 0;
+    if (!blob) return null;
+    const pngBytes = new Uint8Array(await blob.arrayBuffer());
+
+    // Extract text strictly intersecting the snapshot region + full page context fallback
+    let extractedText = '';
+    let contextText = '';
+    try {
+      const slot = this.slots[clampedPage - 1];
+      if (slot && slot.textDivs.length > 0) {
+        const stageRect = slot.stageEl.getBoundingClientRect();
+        const regionL = stageRect.left + (normRect.leftPct / 100) * stageRect.width;
+        const regionT = stageRect.top + (normRect.topPct / 100) * stageRect.height;
+        const regionR = regionL + (normRect.widthPct / 100) * stageRect.width;
+        const regionB = regionT + (normRect.heightPct / 100) * stageRect.height;
+        const hits: string[] = [];
+        for (const div of slot.textDivs) {
+          const r = div.getBoundingClientRect();
+          if (r.right >= regionL && r.left <= regionR && r.bottom >= regionT && r.top <= regionB) {
+            const t = (div.textContent ?? '').trim();
+            if (t) hits.push(t);
+          }
+        }
+        extractedText = normalizePdfText(hits.join(' ')).trim();
+        contextText = normalizePdfText(slot.textLayerEl.textContent ?? '').slice(0, 1400);
+      }
+      if (!contextText) {
+        const tc = await page.getTextContent({ includeMarkedContent: false });
+        const joined = tc.items
+          .map((it) => ('str' in it && typeof it.str === 'string' ? it.str : ''))
+          .join(' ');
+        contextText = normalizePdfText(joined).slice(0, 1400);
+      }
+    } catch {
+      // Pure raster/scanned PDF region — gracefully proceed with image-only snapshot
+    }
+
+    const yRatio = Math.max(0, Math.min(1, normRect.topPct / 100));
+    const anchor = encodePdfAnchor(clampedPage, yRatio);
+    const chapterLabel =
+      this.findActiveOutlineEntry(clampedPage)?.label ?? `Page ${clampedPage}`;
+    return {
+      pngBytes,
+      dataUrl,
+      extractedText,
+      contextText,
+      rectsJson: JSON.stringify([normRect]),
+      anchor,
+      pageNumber: clampedPage,
+      chapterLabel,
+    };
   }
 
   getSelectionHighlightInput(): SelectionHighlightDraft | null {
@@ -1031,6 +1339,119 @@ export class PdfReaderEngine {
     return this.pdfDoc?.numPages ?? 0;
   }
 
+  async extractCurrentChapterSummaryPayload(): Promise<ChapterSummarySource | null> {
+    if (this.destroyed || !this.pdfDoc) return null;
+    const pdfDoc = this.pdfDoc;
+    const totalPages = pdfDoc.numPages;
+    const curPage = Math.max(1, Math.min(totalPages, this.currentPage));
+
+    const activeOutline = this.findActiveOutlineEntry(curPage);
+    let pagesToExtract: number[] = [];
+    let chapterTitle: string;
+    let scopeLabel: string;
+    let scopeKey: string;
+    let anchorPage = curPage;
+
+    if (activeOutline) {
+      const nextOutline = this.outlinePageIndex.find(
+        (e) => e.pageNumber > activeOutline.pageNumber,
+      );
+      const sectionStart = Math.max(1, Math.min(totalPages, activeOutline.pageNumber));
+      const sectionEnd = nextOutline
+        ? Math.max(sectionStart, Math.min(totalPages, nextOutline.pageNumber - 1))
+        : totalPages;
+      const MAX_SUMMARY_PAGES = 12;
+      if (sectionEnd - sectionStart + 1 <= MAX_SUMMARY_PAGES) {
+        for (let p = sectionStart; p <= sectionEnd; p++) pagesToExtract.push(p);
+      } else {
+        const picked = new Set<number>();
+        // Always include section opening pages + pages around current reading position
+        for (let p = sectionStart; p <= Math.min(sectionEnd, sectionStart + 2); p++) {
+          picked.add(p);
+        }
+        const windowStart = Math.max(sectionStart, curPage - 2);
+        for (
+          let p = windowStart;
+          p <= sectionEnd && picked.size < MAX_SUMMARY_PAGES;
+          p++
+        ) {
+          picked.add(p);
+        }
+        pagesToExtract = Array.from(picked).sort((a, b) => a - b);
+      }
+      anchorPage = sectionStart;
+      chapterTitle = activeOutline.label;
+      scopeLabel =
+        sectionStart === sectionEnd
+          ? `${activeOutline.label} (p. ${sectionStart})`
+          : `${activeOutline.label} (pp. ${sectionStart}–${sectionEnd})`;
+      scopeKey = `pdf-sec:${sectionStart}-${sectionEnd}:${pagesToExtract[0]}-${pagesToExtract[pagesToExtract.length - 1]}`;
+    } else {
+      pagesToExtract = [curPage];
+      chapterTitle = `Page ${curPage}`;
+      scopeLabel = `Page ${curPage}`;
+      scopeKey = `pdf-page:${curPage}`;
+    }
+
+    const readPageText = async (pageNum: number): Promise<string> => {
+      const cached = this.searchIndexCache.get(pageNum);
+      if (cached) return cached.normalized.trim();
+      try {
+        const page = await pdfDoc.getPage(pageNum);
+        if (this.destroyed || this.pdfDoc !== pdfDoc) return '';
+        const tc = await page.getTextContent({
+          includeMarkedContent: false,
+          disableNormalization: true,
+        });
+        const itemStrings: string[] = [];
+        for (const item of tc.items) {
+          if ('str' in item && typeof item.str === 'string') {
+            itemStrings.push(item.str);
+          }
+        }
+        const built = buildPdfPageSearchIndex(pageNum, itemStrings);
+        this.searchIndexCache.set(pageNum, built);
+        return built.normalized.trim();
+      } catch {
+        return '';
+      }
+    };
+
+    const chunks: string[] = [];
+    for (const p of pagesToExtract) {
+      if (this.destroyed || this.pdfDoc !== pdfDoc) return null;
+      const t = await readPageText(p);
+      if (t) {
+        chunks.push(`[Page ${p}]\n${t}`);
+      }
+    }
+
+    // If outline-less PDF had very sparse text on current page (e.g. title slide), append next page
+    if (!activeOutline && chunks.join('\n').length < 450 && curPage < totalPages) {
+      const nextText = await readPageText(curPage + 1);
+      if (nextText) {
+        chunks.push(`[Page ${curPage + 1}]\n${nextText}`);
+        scopeLabel = `Pages ${curPage}–${curPage + 1}`;
+        scopeKey = `pdf-page:${curPage}-${curPage + 1}`;
+      }
+    }
+
+    const combined = chunks.join('\n\n').trim();
+    if (!combined) return null;
+
+    return {
+      chapterTitle,
+      scopeLabel,
+      scopeKey,
+      text: combined,
+      anchor: encodePdfAnchor(
+        anchorPage,
+        anchorPage === curPage ? this.computeCurrentPageYRatio(curPage) : 0,
+      ),
+      pageNumber: anchorPage,
+    };
+  }
+
   private getCurrentHistoryEntry(): PdfHistoryEntry {
     return {
       page: this.currentPage,
@@ -1043,18 +1464,50 @@ export class PdfReaderEngine {
   }
 
   private readonly handleWheel = (event: WheelEvent) => {
-    if (!event.ctrlKey && !event.metaKey) return;
-    if (event.deltaY === 0) return;
-    event.preventDefault();
-    const now = performance.now();
-    if (now - this.lastWheelZoomAt < 65) return;
-    this.lastWheelZoomAt = now;
-    const delta = event.deltaY < 0 ? 10 : -10;
-    this.options.onRequestZoomDelta?.(delta);
+    if (event.ctrlKey || event.metaKey) {
+      if (event.deltaY === 0) return;
+      event.preventDefault();
+      const now = performance.now();
+      if (now - this.lastWheelZoomAt < 65) return;
+      this.lastWheelZoomAt = now;
+      const delta = event.deltaY < 0 ? 10 : -10;
+      this.options.onRequestZoomDelta?.(delta);
+      return;
+    }
+
+    if (!this.isPaginatedMode() || !this.scrollEl || Math.abs(event.deltaY) < 16) {
+      return;
+    }
+    const atBottom =
+      this.scrollEl.scrollTop + this.scrollEl.clientHeight >= this.scrollEl.scrollHeight - 4;
+    const atTop = this.scrollEl.scrollTop <= 4;
+    if ((event.deltaY > 0 && atBottom) || (event.deltaY < 0 && atTop)) {
+      event.preventDefault();
+      const now = performance.now();
+      if (now - this.lastWheelPageTurnAt < 190) return;
+      this.lastWheelPageTurnAt = now;
+      if (event.deltaY > 0) {
+        void this.nextSection();
+      } else {
+        void this.prevSection();
+      }
+    }
   };
 
   async nextSection(): Promise<void> {
     if (!this.pdfDoc) return;
+    if (this.isPaginatedMode()) {
+      const curRow = this.pageToRowIndex.get(this.currentPage) ?? 0;
+      if (curRow + 1 < this.spreadGroups.length) {
+        await this.progressTracker.flush();
+        const nextPage = this.spreadGroups[curRow + 1][0];
+        this.currentPage = nextPage;
+        this.syncActiveSpreadRow();
+        if (this.scrollEl) this.scrollEl.scrollTop = 0;
+        this.emitCurrentLocation(true);
+      }
+      return;
+    }
     if (this.currentPage < this.pdfDoc.numPages) {
       await this.progressTracker.flush();
       this.scrollToPageImmediate(this.currentPage + 1, 0);
@@ -1064,6 +1517,18 @@ export class PdfReaderEngine {
 
   async prevSection(): Promise<void> {
     if (!this.pdfDoc) return;
+    if (this.isPaginatedMode()) {
+      const curRow = this.pageToRowIndex.get(this.currentPage) ?? 0;
+      if (curRow > 0) {
+        await this.progressTracker.flush();
+        const prevPage = this.spreadGroups[curRow - 1][0];
+        this.currentPage = prevPage;
+        this.syncActiveSpreadRow();
+        if (this.scrollEl) this.scrollEl.scrollTop = 0;
+        this.emitCurrentLocation(true);
+      }
+      return;
+    }
     if (this.currentPage > 1) {
       await this.progressTracker.flush();
       this.scrollToPageImmediate(this.currentPage - 1, 0);
@@ -1089,12 +1554,23 @@ export class PdfReaderEngine {
 
   async scrollPageDown(distance?: number): Promise<void> {
     if (!this.scrollEl) return;
+    if (
+      this.isPaginatedMode() &&
+      this.scrollEl.scrollTop + this.scrollEl.clientHeight >= this.scrollEl.scrollHeight - 4
+    ) {
+      await this.nextSection();
+      return;
+    }
     const step = distance ?? Math.max(120, Math.round(this.scrollEl.clientHeight * 0.86));
     this.scrollEl.scrollBy({ top: step, behavior: 'smooth' });
   }
 
   async scrollPageUp(distance?: number): Promise<void> {
     if (!this.scrollEl) return;
+    if (this.isPaginatedMode() && this.scrollEl.scrollTop <= 4) {
+      await this.prevSection();
+      return;
+    }
     const step = distance ?? Math.max(120, Math.round(this.scrollEl.clientHeight * 0.86));
     this.scrollEl.scrollBy({ top: -step, behavior: 'smooth' });
   }
@@ -1165,12 +1641,13 @@ export class PdfReaderEngine {
     try {
       const page = await this.pdfDoc.getPage(pageNumber);
       if (this.destroyed || !this.pdfDoc || signal?.aborted) return false;
-      const baseVp = page.getViewport({ scale: 1 });
+      const effRot = this.getEffectiveRotation(pageNumber, page.rotate || 0);
+      const baseVp = page.getViewport({ scale: 1, rotation: effRot });
       if (baseVp.width <= 0 || baseVp.height <= 0) return false;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const scale = (targetWidthPx * dpr) / baseVp.width;
-      const viewport = page.getViewport({ scale });
+      const viewport = page.getViewport({ scale, rotation: effRot });
 
       canvas.width = Math.max(1, Math.floor(viewport.width));
       canvas.height = Math.max(1, Math.floor(viewport.height));
@@ -1194,16 +1671,21 @@ export class PdfReaderEngine {
   applySettings(settings: ReaderSettings): void {
     this.currentSettings = settings;
     this.applyThemeVisuals();
+    this.applySpreadLayout();
 
     const wantTrim = Boolean(settings.pdfTrimMargins);
     const trimChanged = wantTrim !== this.lastAppliedTrimMargins;
     this.lastAppliedTrimMargins = wantTrim;
 
+    const rotationKey = `${settings.pdfRotationDeg ?? 0}:${settings.pdfPageRotations ?? '{}'}`;
+    const rotationChanged = rotationKey !== this.lastRotationKey;
+    this.lastRotationKey = rotationKey;
+
     if (wantTrim && !this.detectedMarginCrop) {
       void this.ensureMarginCropDetected();
     }
 
-    this.relayoutPagesForCurrentWidth(trimChanged);
+    this.relayoutPagesForCurrentWidth(trimChanged || rotationChanged);
   }
 
   private getActiveMarginCrop(): PdfMarginCrop {
@@ -1409,11 +1891,14 @@ export class PdfReaderEngine {
     const maxWidthPx = this.currentSettings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
     const fontScale = this.currentSettings?.fontScale ?? 100;
     const viewportWidth = this.scrollEl?.clientWidth || this.container.clientWidth || 0;
+    const effectiveVpWidth = this.isSpreadMode()
+      ? Math.max(320, Math.floor((viewportWidth - 34) / 2))
+      : viewportWidth;
     return computePdfPageWidth({
       widthMode,
       maxWidthPx,
       fontScale,
-      viewportWidth,
+      viewportWidth: effectiveVpWidth,
     });
   }
 
@@ -1498,7 +1983,7 @@ export class PdfReaderEngine {
   }
 
   private updateCurrentPageFromScroll(): void {
-    if (!this.scrollEl || this.slots.length === 0) return;
+    if (!this.scrollEl || this.slots.length === 0 || this.isPaginatedMode()) return;
     const viewportMid = this.scrollEl.scrollTop + this.scrollEl.clientHeight * 0.35;
 
     // Binary search for the page containing `viewportMid`
@@ -1520,6 +2005,10 @@ export class PdfReaderEngine {
 
   private computeCurrentPageYRatio(pageNumber: number): number {
     if (!this.scrollEl) return 0;
+    if (this.isPaginatedMode()) {
+      const maxScroll = this.scrollEl.scrollHeight - this.scrollEl.clientHeight;
+      return maxScroll > 2 ? Math.max(0, Math.min(1, this.scrollEl.scrollTop / maxScroll)) : 0;
+    }
     const slot = this.slots[pageNumber - 1];
     if (!slot || slot.el.offsetHeight <= 0) return 0;
     const offsetInPage = this.scrollEl.scrollTop - slot.el.offsetTop;
@@ -1536,26 +2025,42 @@ export class PdfReaderEngine {
       0,
       slot.el.offsetTop + Math.round(slot.el.offsetHeight * Math.max(0, Math.min(1, yRatio))) - 12,
     );
-    this.scrollEl.scrollTop = targetTop;
-    this.lastScrollTop = targetTop;
+    this.syncActiveSpreadRow();
+    this.scrollEl.scrollTop = this.isPaginatedMode() ? 0 : targetTop;
+    this.lastScrollTop = this.scrollEl.scrollTop;
   }
 
   private emitCurrentLocation(recordProgress: boolean): void {
     if (!this.pdfDoc) return;
     const total = this.pdfDoc.numPages;
+    const isPag = this.isPaginatedMode();
+    const curRow = this.pageToRowIndex.get(this.currentPage) ?? 0;
+    const isLastRow =
+      isPag && this.spreadGroups.length > 0 && curRow >= this.spreadGroups.length - 1;
     const yRatio = this.computeCurrentPageYRatio(this.currentPage);
     const cfi = encodePdfAnchor(this.currentPage, yRatio);
+    const fitsViewport =
+      this.scrollEl !== null && this.scrollEl.scrollHeight <= this.scrollEl.clientHeight + 4;
     const atVeryBottom =
       this.scrollEl !== null &&
       this.scrollEl.scrollHeight > this.scrollEl.clientHeight &&
       this.scrollEl.scrollHeight - (this.scrollEl.scrollTop + this.scrollEl.clientHeight) <= 4;
-    const fraction = atVeryBottom
-      ? 1
-      : total <= 1
-        ? yRatio
-        : Math.max(0, Math.min(1, (this.currentPage - 1 + yRatio) / total));
+    const fraction =
+      (isLastRow && (atVeryBottom || fitsViewport)) || (!isPag && atVeryBottom)
+        ? 1
+        : total <= 1
+          ? yRatio
+          : Math.max(0, Math.min(1, (this.currentPage - 1 + yRatio) / total));
 
     const activeOutline = this.findActiveOutlineEntry(this.currentPage);
+    const nextOutline = this.outlinePageIndex.find((e) => e.pageNumber > this.currentPage);
+    const pagesLeftInChapter = nextOutline
+      ? Math.max(0, nextOutline.pageNumber - this.currentPage)
+      : Math.max(0, total - this.currentPage);
+    const pagesLeftInBook = Math.max(0, total - this.currentPage);
+    // Conservative technical/academic PDF estimate (~1.2 min/page)
+    const sectionTimeLeftMin = Math.max(0, Number((pagesLeftInChapter * 1.2).toFixed(1)));
+    const bookTimeLeftMin = Math.max(0, Number((pagesLeftInBook * 1.2).toFixed(1)));
 
     const location: ReadingLocation = {
       cfi,
@@ -1563,19 +2068,21 @@ export class PdfReaderEngine {
       sectionIndex: this.currentPage - 1,
       tocLabel: activeOutline?.label ?? `Page ${this.currentPage}`,
       tocHref: activeOutline?.href ?? null,
+      sectionTimeLeftMin,
+      bookTimeLeftMin,
     };
 
     const nav: SectionNavigationState = {
       sectionIndex: this.currentPage - 1,
       totalSections: total,
-      hasPrevSection: this.currentPage > 1,
-      hasNextSection: this.currentPage < total,
-      nearSectionEnd: this.computeNearBottom(),
+      hasPrevSection: isPag ? curRow > 0 : this.currentPage > 1,
+      hasNextSection: isPag ? curRow + 1 < this.spreadGroups.length : this.currentPage < total,
+      nearSectionEnd: isPag ? atVeryBottom || fitsViewport : this.computeNearBottom(),
     };
 
     this.options.onRelocate?.(location, nav);
 
-    if (recordProgress && this.activeBookId) {
+    if (recordProgress && this.activeBookId && !this.progressSavePaused) {
       this.progressTracker.record({
         bookId: this.activeBookId,
         cfi,
@@ -1601,9 +2108,11 @@ export class PdfReaderEngine {
 
     if (
       !force &&
+      slot.nativeRotate !== null &&
       slot.renderedWidth === targetWidth &&
       slot.renderedDpr === dpr &&
-      slot.renderedCropKey === cropKey
+      slot.renderedCropKey === cropKey &&
+      slot.renderedRotation === this.getEffectiveRotation(pageNumber, slot.nativeRotate)
     ) {
       return;
     }
@@ -1638,7 +2147,20 @@ export class PdfReaderEngine {
       const page: PDFPageProxy = await this.pdfDoc.getPage(pageNumber);
       if (this.destroyed || !this.pdfDoc || slot.renderToken !== token) return;
 
-      const baseVp = page.getViewport({ scale: 1 });
+      const nativeRot = page.rotate || 0;
+      slot.nativeRotate = nativeRot;
+      const effectiveRotation = this.getEffectiveRotation(pageNumber, nativeRot);
+      if (
+        !force &&
+        slot.renderedWidth === targetWidth &&
+        slot.renderedDpr === dpr &&
+        slot.renderedCropKey === cropKey &&
+        slot.renderedRotation === effectiveRotation
+      ) {
+        return;
+      }
+
+      const baseVp = page.getViewport({ scale: 1, rotation: effectiveRotation });
       if (baseVp.width > 0 && baseVp.height > 0) {
         slot.aspectRatio = baseVp.height / baseVp.width;
         slot.baseWidth = baseVp.width;
@@ -1646,7 +2168,7 @@ export class PdfReaderEngine {
 
       const crop = this.getActiveMarginCrop();
       const geom = computeCroppedPageGeometry(baseVp.width, baseVp.height, targetWidth, crop);
-      const viewport = page.getViewport({ scale: geom.cssScale });
+      const viewport = page.getViewport({ scale: geom.cssScale, rotation: effectiveRotation });
 
       slot.el.style.width = `${geom.slotWidth}px`;
       slot.el.style.height = `${geom.slotHeight}px`;
@@ -1708,6 +2230,7 @@ export class PdfReaderEngine {
       slot.renderedWidth = targetWidth;
       slot.renderedDpr = dpr;
       slot.renderedCropKey = cropKey;
+      slot.renderedRotation = effectiveRotation;
       slot.renderTask = null;
       this.renderedPages.add(pageNumber);
       this.renderHighlightsForSlot(slot);
@@ -1766,11 +2289,7 @@ export class PdfReaderEngine {
               });
             },
             onExternalUrl: (url) => {
-              try {
-                window.open(url, '_blank', 'noopener,noreferrer');
-              } catch {
-                // Ignore blocked popups
-              }
+              void openSafeExternalUrl(url);
             },
             onHoverUrl: (url) => {
               if (!this.destroyed) {
@@ -1844,6 +2363,7 @@ export class PdfReaderEngine {
         slot.renderedWidth = 0;
         slot.renderedDpr = 0;
         slot.renderedCropKey = '';
+        slot.renderedRotation = -1;
         this.renderedPages.delete(pageNumber);
       }
     }
@@ -2308,6 +2828,14 @@ export class PdfReaderEngine {
     if (!this.destroyed && this.pdfDoc === pdfDoc) {
       resolved.sort((a, b) => a.pageNumber - b.pageNumber);
       this.outlinePageIndex = resolved;
+      const total = Math.max(1, pdfDoc.numPages);
+      const ticks: ChapterTick[] = resolved.map((entry) => ({
+        fraction: Math.max(0, Math.min(1, (entry.pageNumber - 1) / total)),
+        label: entry.label,
+        href: entry.href,
+        pageNumber: entry.pageNumber,
+      }));
+      this.options.onChapterTicksLoaded?.(ticks);
       this.emitCurrentLocation(false);
     }
   }

@@ -34,6 +34,12 @@ function makeSettings(overrides: Partial<ReaderSettings> = {}): ReaderSettings {
     paragraphSpacingEm: 0.45,
     pdfTrimMargins: false,
     pdfDarkStyle: 'soft',
+    epubFlowMode: 'scrolled',
+    epubColumnMode: 'auto',
+    tocDocked: false,
+    aiDocked: false,
+    libraryViewMode: 'grid',
+    dailyGoalMinutes: 30,
     updatedAt: 0,
     ...overrides,
   };
@@ -92,8 +98,10 @@ describe('styleInjector invariants, editorial baseline & proportional scaling', 
     }
   });
 
-  it('clamps out-of-bounds scale percentages into 75..200', () => {
-    expect(computeScaledPx(16, 20)).toBe(12); // 75%
+  it('clamps out-of-bounds scale percentages into 50..200', () => {
+    expect(computeScaledPx(16, 20)).toBe(8); // 50%
+    expect(computeScaledPx(16, 50)).toBe(8);
+    expect(computeScaledPx(16, 75)).toBe(12);
     expect(computeScaledPx(16, 400)).toBe(32); // 200%
   });
 });

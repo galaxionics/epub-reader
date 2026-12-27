@@ -32,8 +32,9 @@ export function ShortcutsModal({ open, bookFormat, onClose }: ShortcutsModalProp
         { keys: ['↑', '↓'], label: 'Line-by-line smooth scroll' },
         {
           keys: ['←', '→'],
-          label: isPdf ? 'Previous / next page' : 'Previous / next chapter',
+          label: isPdf ? 'Previous / next page' : 'Previous / next page (Paginated) or chapter',
         },
+        { keys: ['[', ']'], label: 'Previous / next chapter' },
         { keys: ['Alt+←', 'Alt+→'], label: 'Jump history back / forward (or mouse side buttons)' },
         ...(isPdf
           ? [{ keys: ['Ctrl+G'], label: 'Quick jump to printed or physical page' }]
@@ -43,15 +44,21 @@ export function ShortcutsModal({ open, bookFormat, onClose }: ShortcutsModalProp
     {
       title: 'Search, Panels & Zoom',
       rows: [
+        { keys: ['Ctrl+K'], label: 'Open global Command Palette (books, chapters, notes, vocab, themes)' },
         { keys: ['Ctrl+F'], label: 'Find in book (Enter / Shift+Enter to step)' },
         { keys: ['Ctrl+D'], label: 'Add or remove bookmark at current position' },
-        { keys: ['Alt+T'], label: 'AI context translation for selected text' },
+        { keys: ['Alt+T'], label: 'AI context translation (click anywhere outside card to close)' },
         { keys: ['Alt+A'], label: 'Ask AI to explain selected text with context' },
-        { keys: ['T'], label: isPdf ? 'Toggle Contents & Thumbnails' : 'Toggle Table of Contents' },
+        { keys: ['Alt+S'], label: isPdf ? 'AI section / page guide summary' : 'AI chapter guide summary' },
+        { keys: ['Alt+V'], label: 'Toggle side-by-side Split Reference View' },
+        { keys: ['F11'], label: 'Toggle native fullscreen immersion mode' },
+        { keys: ['T'], label: isPdf ? 'Toggle Contents, Pages, Notes & Vocab' : 'Toggle Contents, Notes & Vocab' },
         { keys: ['S'], label: 'Toggle Appearance & Layout panel' },
         { keys: ['Ctrl++', 'Ctrl+-', 'Ctrl+0'], label: 'Zoom in / zoom out / reset scale' },
         ...(isPdf
           ? [
+              { keys: ['Alt+X'], label: 'Area Snapshot to clipboard, note or AI' },
+              { keys: ['R', 'Shift+R'], label: 'Rotate current PDF page ±90°' },
               { keys: ['Ctrl+Wheel'], label: 'Smooth anchor zoom with HUD' },
               { keys: ['Ctrl+Shift+C'], label: 'Copy selection & join wrapped lines' },
             ]

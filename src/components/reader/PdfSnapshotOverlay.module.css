@@ -1,0 +1,85 @@
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 46;
+  cursor: crosshair;
+  background: rgba(15, 23, 42, 0.14);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.hintBanner {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-md);
+  color: var(--chrome-fg);
+  font-size: 12px;
+  font-weight: 550;
+  pointer-events: none;
+}
+
+.selectionBox {
+  position: fixed;
+  border: 2px solid var(--chrome-accent);
+  background: color-mix(in oklch, var(--chrome-accent) 12%, transparent);
+  border-radius: 4px;
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.22);
+  pointer-events: none;
+}
+
+.actionsBar {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-lg);
+  z-index: 48;
+  cursor: default;
+}
+
+.actionBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--chrome-fg);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.actionBtn:hover {
+  background: var(--chrome-hover);
+}
+
+.actionBtnPrimary {
+  background: var(--chrome-accent);
+  color: #ffffff;
+}
+
+.actionBtnPrimary:hover {
+  background: var(--chrome-accent);
+  filter: brightness(1.06);
+}

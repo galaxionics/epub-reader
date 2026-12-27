@@ -1,0 +1,349 @@
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.kpiGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.kpiCard {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--glass-border);
+  background: var(--chrome-surface);
+  box-shadow: var(--chrome-shadow-sm);
+}
+
+.ringWrap {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ringProgress {
+  transition: stroke-dashoffset 400ms var(--ease-out);
+}
+
+.ringPct {
+  position: absolute;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--chrome-fg);
+}
+
+.kpiIconBox {
+  width: 46px;
+  height: 46px;
+  border-radius: var(--radius-md);
+  background: var(--chrome-accent-soft);
+  color: var(--chrome-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.kpiBody {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.kpiLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--chrome-fg-muted);
+}
+
+.kpiValue {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--chrome-fg);
+}
+
+.kpiUnit {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--chrome-fg-muted);
+}
+
+.kpiSub {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--chrome-fg-muted);
+}
+
+.goalChips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 2px;
+}
+
+.goalChip {
+  padding: 2px 6px;
+  border: 1px solid var(--glass-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--chrome-fg-muted);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.goalChipActive {
+  background: var(--chrome-accent);
+  border-color: transparent;
+  color: #fff;
+}
+
+.panel {
+  padding: 18px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--glass-border);
+  background: var(--chrome-surface);
+  box-shadow: var(--chrome-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.panelHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.panelTitle {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.panelSub {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--chrome-fg-muted);
+}
+
+.legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--chrome-fg-muted);
+}
+
+.legendCell {
+  width: 11px;
+  height: 11px;
+  border-radius: 2.5px;
+  display: inline-block;
+}
+
+.heatmapScroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.heatmapSvg {
+  width: 100%;
+  min-width: 660px;
+  height: auto;
+  display: block;
+}
+
+.heatRect {
+  transition: opacity 120ms ease;
+  cursor: pointer;
+}
+
+.heatRect:hover {
+  opacity: 0.78;
+}
+
+.level0 {
+  fill: var(--chrome-hover);
+  background: var(--chrome-hover);
+}
+
+.level1 {
+  fill: color-mix(in oklch, var(--chrome-accent) 26%, var(--chrome-hover));
+  background: color-mix(in oklch, var(--chrome-accent) 26%, var(--chrome-hover));
+}
+
+.level2 {
+  fill: color-mix(in oklch, var(--chrome-accent) 50%, var(--chrome-hover));
+  background: color-mix(in oklch, var(--chrome-accent) 50%, var(--chrome-hover));
+}
+
+.level3 {
+  fill: color-mix(in oklch, var(--chrome-accent) 76%, var(--chrome-hover));
+  background: color-mix(in oklch, var(--chrome-accent) 76%, var(--chrome-hover));
+}
+
+.level4 {
+  fill: var(--chrome-accent);
+  background: var(--chrome-accent);
+}
+
+.bottomGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.barChart {
+  display: grid;
+  grid-template-columns: repeat(14, 1fr);
+  gap: 6px;
+  height: 156px;
+  align-items: end;
+  padding-top: 8px;
+}
+
+.barCol {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+}
+
+.barTrack {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.barFill {
+  width: min(16px, 78%);
+  border-radius: 5px 5px 2px 2px;
+  background: color-mix(in oklch, var(--chrome-accent) 52%, transparent);
+  transition: height 280ms var(--ease-out);
+}
+
+.barFillGoal {
+  background: var(--chrome-accent);
+}
+
+.barLabel {
+  font-size: 9.5px;
+  color: var(--chrome-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.emptyRank {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--chrome-fg-muted);
+}
+
+.rankList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rankRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 130ms ease, border-color 130ms ease;
+}
+
+.rankRow:hover:not(:disabled) {
+  background: var(--chrome-hover);
+  border-color: var(--glass-border);
+}
+
+.rankNum {
+  width: 18px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--chrome-fg-muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.rankCover {
+  width: 28px;
+  height: 40px;
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid var(--glass-border);
+}
+
+.rankCoverImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.rankInfo {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rankTitle {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rankMeta {
+  font-size: 11.5px;
+  color: var(--chrome-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rankTime {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--chrome-accent);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}

@@ -4,10 +4,13 @@ import type {
   BookInfoPatch,
   BookRecord,
   ImportDroppedSummary,
+  ReadingStatus,
   ScanSummary,
   ShelfRecord,
+  TagRecord,
   WatchedFolder,
 } from '../types/library';
+import type { LibraryWorkspaceTab } from '../types/reader';
 import type { ShelfFilter } from '../components/bookshelf/bookshelfUtils';
 
 function isTauriEnv(): boolean {
@@ -33,7 +36,10 @@ export interface LibraryState {
   books: BookRecord[];
   folders: WatchedFolder[];
   shelves: ShelfRecord[];
+  tags: TagRecord[];
   activeShelfFilter: ShelfFilter;
+  activeTagIds: string[];
+  activeWorkspaceTab: LibraryWorkspaceTab;
   loading: boolean;
   scanning: boolean;
   folderModalOpen: boolean;
@@ -50,15 +56,26 @@ export interface LibraryState {
     shelfId?: string | null,
   ) => Promise<ImportDroppedSummary | null>;
   removeBook: (bookId: string) => Promise<void>;
+  batchRemoveBooks: (bookIds: string[]) => Promise<number>;
+  batchUpdateReadingStatus: (bookIds: string[], status: ReadingStatus) => Promise<number>;
   relocateBook: (bookId: string, newPath: string) => Promise<BookRecord | null>;
   updateBookInfo: (bookId: string, patch: BookInfoPatch) => Promise<BookRecord | null>;
   setBookCoverFromFile: (bookId: string, imagePath: string) => Promise<BookRecord | null>;
   clearBookCover: (bookId: string) => Promise<BookRecord | null>;
   setActiveShelfFilter: (filter: ShelfFilter) => void;
+  setActiveWorkspaceTab: (tab: LibraryWorkspaceTab) => void;
+  updateBookReadingSeconds: (bookId: string, totalReadingSeconds: number) => void;
   createShelf: (name: string, color?: string) => Promise<ShelfRecord | null>;
   renameShelf: (id: string, name: string, color?: string) => Promise<ShelfRecord | null>;
   deleteShelf: (id: string) => Promise<void>;
   moveBooksToShelf: (bookIds: string[], shelfId: string | null) => Promise<void>;
+  createTag: (name: string, color?: string) => Promise<TagRecord | null>;
+  updateTag: (id: string, name: string, color?: string) => Promise<TagRecord | null>;
+  deleteTag: (id: string) => Promise<void>;
+  setBookTags: (bookId: string, tagIds: string[]) => Promise<TagRecord[]>;
+  batchAddTagToBooks: (bookIds: string[], tagId: string) => Promise<number>;
+  toggleActiveTagId: (tagId: string) => void;
+  clearActiveTagIds: () => void;
   setBookCoverPath: (bookId: string, coverPath: string) => void;
   setFolderModalOpen: (open: boolean) => void;
   clearError: () => void;
@@ -69,7 +86,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   books: [],
   folders: [],
   shelves: [],
+  tags: [],
   activeShelfFilter: 'all',
+  activeTagIds: [],
+  activeWorkspaceTab: 'books',
   loading: false,
   scanning: false,
   folderModalOpen: false,
@@ -80,20 +100,24 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     if (!isTauriEnv()) return;
     set({ loading: true, error: null });
     try {
-      const [books, folders, shelves] = await Promise.all([
+      const [books, folders, shelves, tags] = await Promise.all([
         ipc.listBooks(),
         ipc.listWatchedFolders(),
         ipc.listShelves(),
+        ipc.listTags(),
       ]);
       const currentFilter = get().activeShelfFilter;
       const filterStillValid =
         currentFilter === 'all' ||
         currentFilter === 'uncategorized' ||
         shelves.some((s) => s.id === currentFilter);
+      const validTags = get().activeTagIds.filter((tid) => tags.some((t) => t.id === tid));
       set({
         books,
         folders,
         shelves,
+        tags,
+        activeTagIds: validTags,
         activeShelfFilter: filterStillValid ? currentFilter : 'all',
         loading: false,
       });
@@ -196,6 +220,49 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
   },
 
+  batchRemoveBooks: async (bookIds) => {
+    if (!isTauriEnv() || bookIds.length === 0) return 0;
+    set({ error: null });
+    try {
+      const removed = await ipc.batchRemoveBooks(bookIds);
+      const idSet = new Set(bookIds);
+      set({ books: get().books.filter((b) => !idSet.has(b.id)) });
+      return removed;
+    } catch (err) {
+      set({ error: formatError(err) });
+      return 0;
+    }
+  },
+
+  batchUpdateReadingStatus: async (bookIds, readingStatus) => {
+    if (!isTauriEnv() || bookIds.length === 0) return 0;
+    const prevBooks = get().books;
+    const idSet = new Set(bookIds);
+    set({
+      books: prevBooks.map((b) => {
+        if (!idSet.has(b.id)) return b;
+        return {
+          ...b,
+          readingStatus,
+          progress:
+            readingStatus === 'finished' && b.progress < 1
+              ? 1
+              : readingStatus === 'unread'
+                ? 0
+                : b.progress,
+          lastCfi: readingStatus === 'unread' ? null : b.lastCfi,
+        };
+      }),
+      error: null,
+    });
+    try {
+      return await ipc.batchUpdateReadingStatus(bookIds, readingStatus);
+    } catch (err) {
+      set({ books: prevBooks, error: formatError(err) });
+      return 0;
+    }
+  },
+
   relocateBook: async (bookId, newPath) => {
     if (!isTauriEnv()) return null;
     set({ error: null });
@@ -257,6 +324,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
   },
 
   setActiveShelfFilter: (filter) => set({ activeShelfFilter: filter }),
+  setActiveWorkspaceTab: (tab) => set({ activeWorkspaceTab: tab }),
+  updateBookReadingSeconds: (bookId, totalReadingSeconds) => {
+    set({
+      books: get().books.map((b) =>
+        b.id === bookId ? { ...b, totalReadingSeconds } : b,
+      ),
+    });
+  },
 
   createShelf: async (name, color) => {
     if (!isTauriEnv()) return null;
@@ -321,6 +396,113 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       books: get().books.map((b) => (b.id === bookId ? { ...b, coverPath } : b)),
     });
   },
+
+  createTag: async (name, color) => {
+    if (!isTauriEnv()) return null;
+    try {
+      const created = await ipc.createTag(name, color);
+      const exists = get().tags.some((t) => t.id === created.id);
+      if (!exists) {
+        set({
+          tags: [...get().tags, created].sort((a, b) => a.name.localeCompare(b.name)),
+        });
+      }
+      return created;
+    } catch (err) {
+      set({ error: formatError(err) });
+      return null;
+    }
+  },
+
+  updateTag: async (id, name, color) => {
+    if (!isTauriEnv()) return null;
+    try {
+      const updated = await ipc.updateTag(id, name, color);
+      set({
+        tags: get()
+          .tags.map((t) => (t.id === updated.id ? updated : t))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+        books: get().books.map((b) => {
+          const cur = b.tags ?? [];
+          if (!cur.some((t) => t.id === updated.id)) return b;
+          return {
+            ...b,
+            tags: cur
+              .map((t) => (t.id === updated.id ? updated : t))
+              .sort((a, b2) => a.name.localeCompare(b2.name)),
+          };
+        }),
+        error: null,
+      });
+      return updated;
+    } catch (err) {
+      set({ error: formatError(err) });
+      return null;
+    }
+  },
+
+  deleteTag: async (id) => {
+    if (!isTauriEnv()) return;
+    try {
+      await ipc.deleteTag(id);
+      set({
+        tags: get().tags.filter((t) => t.id !== id),
+        activeTagIds: get().activeTagIds.filter((tid) => tid !== id),
+        books: get().books.map((b) => ({
+          ...b,
+          tags: (b.tags ?? []).filter((t) => t.id !== id),
+        })),
+      });
+    } catch (err) {
+      set({ error: formatError(err) });
+    }
+  },
+
+  setBookTags: async (bookId, tagIds) => {
+    if (!isTauriEnv()) return [];
+    try {
+      const updatedTags = await ipc.setBookTags(bookId, tagIds);
+      set({
+        books: get().books.map((b) => (b.id === bookId ? { ...b, tags: updatedTags } : b)),
+      });
+      return updatedTags;
+    } catch (err) {
+      set({ error: formatError(err) });
+      return [];
+    }
+  },
+
+  batchAddTagToBooks: async (bookIds, tagId) => {
+    if (!isTauriEnv() || bookIds.length === 0) return 0;
+    try {
+      const count = await ipc.batchAddTagToBooks(bookIds, tagId);
+      const tag = get().tags.find((t) => t.id === tagId);
+      if (tag) {
+        const idSet = new Set(bookIds);
+        set({
+          books: get().books.map((b) => {
+            if (!idSet.has(b.id)) return b;
+            const existing = b.tags ?? [];
+            if (existing.some((t) => t.id === tagId)) return b;
+            return { ...b, tags: [...existing, tag].sort((a, b2) => a.name.localeCompare(b2.name)) };
+          }),
+        });
+      }
+      return count;
+    } catch (err) {
+      set({ error: formatError(err) });
+      return 0;
+    }
+  },
+
+  toggleActiveTagId: (tagId) => {
+    const cur = get().activeTagIds;
+    set({
+      activeTagIds: cur.includes(tagId) ? cur.filter((id) => id !== tagId) : [...cur, tagId],
+    });
+  },
+
+  clearActiveTagIds: () => set({ activeTagIds: [] }),
   setFolderModalOpen: (open) => set({ folderModalOpen: open }),
   clearError: () => set({ error: null }),
   clearScanSummary: () => set({ lastScanSummary: null }),

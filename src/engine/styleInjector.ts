@@ -1,6 +1,7 @@
 import type { ReaderSettings } from '../types/reader';
 
 export const BASE_STYLE_ID = 'reader-base-style';
+export const PROSE_PREFS_STYLE_ID = 'reader-prose-prefs-style';
 export const DEFAULT_EPUB_MAX_WIDTH_PX = 720;
 export const DEFAULT_BASELINE_LINE_HEIGHT = 1.65;
 export const DEFAULT_PARAGRAPH_GAP_EM = 0.45;
@@ -10,7 +11,7 @@ export const MIN_FIGURE_HEIGHT_PX = 240;
 const ABSOLUTE_FONT_SIZE_RE = /^-?\d*\.?\d+(px|pt|pc|mm|cm|in|q)$/i;
 
 const CANDIDATE_FONT_SELECTOR =
-  'body, p, h1, h2, h3, h4, h5, h6, pre, code, kbd, samp, blockquote, table, thead, tbody, tr, td, th, caption, ul, ol, li, dl, dt, dd, span, div, section, article, aside, header, footer, figure, figcaption, small, sub, sup, a, em, strong, b, i, cite, q';
+  'body, p, h1, h2, h3, h4, h5, h6, pre, code, kbd, samp, blockquote, table, thead, tbody, tr, td, th, caption, ul, ol, li, dl, dt, dd, div, section, article, aside, header, footer, figure, figcaption, small, sub, sup, font';
 
 interface SavedFontEntry {
   el: HTMLElement;
@@ -30,10 +31,10 @@ const baselineCache = new WeakMap<Document, FontBaseline>();
 const paragraphGapScannedDocs = new WeakSet<Document>();
 
 /**
- * Compute target scaled pixel size for a baseline pixel value and integer percentage scale (75..200).
+ * Compute target scaled pixel size for a baseline pixel value and integer percentage scale (50..200).
  */
 export function computeScaledPx(basePx: number, fontScalePercent: number): number {
-  const clampedScale = Math.max(75, Math.min(200, fontScalePercent));
+  const clampedScale = Math.max(50, Math.min(200, fontScalePercent));
   return Number(((basePx * clampedScale) / 100).toFixed(3));
 }
 
@@ -79,6 +80,29 @@ body {
   text-rendering: optimizeLegibility;
   font-kerning: normal;
   -webkit-font-smoothing: antialiased;
+}
+
+html[data-reader-flow="paginated"] body {
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: 0;
+  padding-right: 0;
+  max-width: none;
+}
+
+html[data-reader-flow="paginated"] pre,
+html[data-reader-flow="paginated"] figure,
+html[data-reader-flow="paginated"] table,
+html[data-reader-flow="paginated"] .reader-table-scroll,
+html[data-reader-flow="paginated"] img,
+html[data-reader-flow="paginated"] svg {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+html[data-reader-flow="paginated"] pre {
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
 }
 
 /* User-adjusted line-height: gently applied to prose while exempting <pre>, headings, drop-caps, sup/sub */
@@ -341,7 +365,14 @@ export function injectBaseStyles(
   // Preserve publisher scene-break margins before enabling gentle paragraph spacing
   markPreservedParagraphGaps(doc);
 
-  // Format-aware EPUB reading column width (default: centered 720px)
+  // Format-aware EPUB reading column width & flow mode
+  const isPaginated = (settings?.epubFlowMode ?? 'scrolled') === 'paginated';
+  if (isPaginated) {
+    html.setAttribute('data-reader-flow', 'paginated');
+  } else {
+    html.removeAttribute('data-reader-flow');
+  }
+
   const isFitWidth = (settings?.epubWidthMode ?? 'fixed') === 'fit-width';
   const maxWidthValue = isFitWidth
     ? 'none'
@@ -374,6 +405,73 @@ export function injectBaseStyles(
 
   // Viewport-bounded figure height (`min(65vh, 580px)` using real host viewport height)
   updateViewportImageBound(doc, viewportHeightPx);
+
+  // Opt-in gentle prose overrides (mounted ONLY when user moves away from Publisher Original)
+  const prefsCss = buildOptInProsePrefsCss(settings);
+  let prefsEl = doc.getElementById(PROSE_PREFS_STYLE_ID) as HTMLStyleElement | null;
+  if (prefsCss) {
+    if (!prefsEl) {
+      prefsEl = doc.createElement('style');
+      prefsEl.id = PROSE_PREFS_STYLE_ID;
+      head.appendChild(prefsEl);
+    }
+    if (prefsEl.textContent !== prefsCss) {
+      prefsEl.textContent = prefsCss;
+    }
+  } else if (prefsEl) {
+    prefsEl.remove();
+  }
+}
+
+export function buildOptInProsePrefsCss(settings: ReaderSettings | null): string {
+  if (!settings) return '';
+  const rules: string[] = [];
+
+  const fontPref = settings.proseFontFamily ?? 'original';
+  const stackMap: Record<string, string> = {
+    serif: '"Sitka Text", "Charter", "Georgia", "Times New Roman", serif',
+    sans: '"Segoe UI", "Inter", system-ui, -apple-system, sans-serif',
+    humanist: '"Palatino Linotype", "Book Antiqua", "Palatino", Georgia, serif',
+  };
+  if (fontPref !== 'original' && stackMap[fontPref]) {
+    // Low-specificity rule strictly on prose blocks; NEVER overrides <pre>/<code>/<kbd>/<samp>/headings
+    rules.push(`
+:where(body) > :where(p, li, dd, blockquote),
+:where(section, article, main, div) > :where(p, li, dd, blockquote) {
+  font-family: ${stackMap[fontPref]};
+}`.trim());
+  }
+
+  const boost = settings.fontWeightBoost ?? 0;
+  if (boost >= 100) {
+    const strokePx = boost >= 200 ? '0.3px' : '0.16px';
+    const targetWeight = boost >= 200 ? 500 : 450;
+    rules.push(`
+:where(p, li, dd, blockquote) {
+  font-weight: ${targetWeight};
+  -webkit-text-stroke: ${strokePx} currentColor;
+}
+:where(pre, code, kbd, samp, h1, h2, h3, h4, h5, h6, strong, b) {
+  -webkit-text-stroke: 0;
+}`.trim());
+  }
+
+  const align = settings.proseAlign ?? 'original';
+  if (align === 'justify') {
+    rules.push(`
+:where(p, li, dd, blockquote) {
+  text-align: justify;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+}`.trim());
+  } else if (align === 'left') {
+    rules.push(`
+:where(p, li, dd, blockquote) {
+  text-align: left;
+}`.trim());
+  }
+
+  return rules.join('\n\n');
 }
 
 function collectRuleMatchedAbsoluteElements(doc: Document): Set<HTMLElement> {
@@ -543,13 +641,21 @@ function restoreInlineFontSize(el: HTMLElement, value: string, priority: string)
   }
 }
 
+export function hasCapturedFontBaseline(doc: Document): boolean {
+  return baselineCache.has(doc);
+}
+
 /**
- * Apply proportional font scaling (75%..200%) while preserving exact publisher
+ * Apply proportional font scaling (50%..200%) while preserving exact publisher
  * hierarchy ratios (h1 / body / pre / code / footnote).
- * When `fontScale === 100`, removes ALL runtime-injected inline font sizes cleanly.
+ * - At default `100%` before any scaling has occurred, skips synchronous 2x probing completely.
+ * - When returning to `fontScale === 100`, removes ALL runtime-injected inline font sizes cleanly.
  */
 export function applyFontScale(doc: Document, fontScale: number): void {
-  const clamped = Math.max(75, Math.min(200, Math.round(fontScale)));
+  const clamped = Math.max(50, Math.min(200, Math.round(fontScale)));
+  if (clamped === 100 && !baselineCache.has(doc)) {
+    return;
+  }
   const baseline = captureFontBaseline(doc);
   const htmlEl = doc.documentElement;
 

@@ -1,11 +1,18 @@
 import type {
+  FoliateBook,
   FoliateLoadDetail,
   FoliateRawTocItem,
   FoliateRelocateDetail,
   FoliateSection,
   View as FoliateViewElement,
 } from '../vendor/foliate-js/view.js';
-import type { ReaderSettings, ReadingLocation, TocItem } from '../types/reader';
+import type { ChapterTick, ReaderSettings, ReadingLocation, TocItem } from '../types/reader';
+import {
+  openStreamingEpubBook,
+  type EpubByteRangeSource,
+  type StreamingEpubHandle,
+} from './epubRangeLoader';
+import { prefersReducedMotion } from '../styles/motion';
 import {
   attachIframeEventBridge,
   translateIframePointerToHost,
@@ -25,9 +32,10 @@ import { applyFontScale, injectBaseStyles, updateViewportImageBound } from './st
 import { applyTechBookGuards } from './techBookGuards';
 import { applyThemeToDocument } from './darkModeAdapter';
 import { NavigationHistory } from './navigationHistory';
-import { sanitizeExternalPdfUrl } from './pdfLinkLayer';
+import { openSafeExternalUrl, sanitizeExternalPdfUrl } from './pdfLinkLayer';
 import {
   attachCodeBlockCopyButtons,
+  CODE_COPY_BTN_CLASS,
   extractAndSanitizeFootnote,
   isFootnoteLinkElement,
   isSameEpubHistoryEntry,
@@ -46,10 +54,24 @@ export interface EpubHistoryState {
 export interface EpubSearchMatch {
   id: string;
   cfi: string;
+  sectionIndex?: number;
   locationLabel: string;
   snippetBefore: string;
   snippetMatch: string;
   snippetAfter: string;
+}
+
+export function pickInitialEpubSearchMatchIndex(
+  matches: readonly { sectionIndex?: number }[],
+  currentSectionIndex: number,
+  isComplete: boolean,
+): number {
+  if (matches.length === 0) return -1;
+  const aheadIdx = matches.findIndex(
+    (m) => typeof m.sectionIndex === 'number' && m.sectionIndex >= currentSectionIndex,
+  );
+  if (aheadIdx !== -1) return aheadIdx;
+  return isComplete ? 0 : -1;
 }
 
 export interface EpubSearchState {
@@ -75,6 +97,7 @@ export interface SectionNavigationState {
 export interface OpenBookResult {
   toc: TocItem[];
   totalSections: number;
+  chapterTicks?: ChapterTick[];
 }
 
 export interface LoadedSectionDocument {
@@ -89,6 +112,7 @@ export interface ReaderEngineOptions {
   onApplySettings?: (settings: ReaderSettings, docs: LoadedSectionDocument[]) => void;
   onKeyDown?: (event: ForwardedKeyEvent) => void;
   onMouseMove?: (pos: ForwardedPointerPosition) => void;
+  onPointerDown?: (pos: ForwardedPointerPosition) => void;
   onImageClick?: (image: ForwardedImageClick) => void;
   onTextSelectionChange?: (selection: ForwardedTextSelection | null) => void;
   onScrollStateChange?: (state: { scrolledDown: boolean; nearSectionEnd: boolean }) => void;
@@ -99,8 +123,19 @@ export interface ReaderEngineOptions {
   onSearchStateChange?: (state: EpubSearchState) => void;
   onCodeCopied?: () => void;
   onAnnotationClick?: (annotationId: string, rect: DOMRect) => void;
+  onUserActivity?: () => void;
+  onLinkHoverUrl?: (url: string | null) => void;
   progressDebounceMs?: number;
   initialSettings?: ReaderSettings | null;
+}
+
+export interface ChapterSummarySource {
+  chapterTitle: string;
+  scopeLabel: string;
+  scopeKey: string;
+  text: string;
+  anchor: string;
+  pageNumber: number;
 }
 
 export interface SelectionHighlightDraft {
@@ -181,9 +216,14 @@ export class ReaderEngine {
   private readonly progressTracker: ProgressTracker;
 
   private view: FoliateViewElement | null = null;
+  private streamingHandle: StreamingEpubHandle | null = null;
   private activeBookId: string | null = null;
   private currentSettings: ReaderSettings | null;
+  private progressSavePaused = false;
+  private lastWheelTurnTs = 0;
+  private chapterTicks: ChapterTick[] = [];
   private detachIframeBridge: (() => void) | null = null;
+  private refreshIframeSelection: (() => void) | null = null;
   private boundLoadListener: ((e: Event) => void) | null = null;
   private boundRelocateListener: ((e: Event) => void) | null = null;
   private boundScrollListener: (() => void) | null = null;
@@ -208,6 +248,7 @@ export class ReaderEngine {
   private lastScrollStart = 0;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingImgRaf: number | null = null;
+  private readonly appliedDocThemeKey = new WeakMap<Document, string>();
   private destroyed = false;
 
   private readonly handleBeforeUnload = () => {
@@ -221,12 +262,15 @@ export class ReaderEngine {
   };
 
   private readonly handleWindowResize = () => {
+    this.notifyContainerResize();
+  };
+
+  notifyContainerResize(): void {
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     this.resizeTimer = setTimeout(() => {
       this.resizeTimer = null;
-      if ((this.currentSettings?.epubWidthMode ?? 'fixed') === 'fit-width') {
-        this.applyRendererWidth(this.currentSettings);
-      }
+      if (this.destroyed) return;
+      this.applyRendererWidth(this.currentSettings);
       const viewportHeight = this.container.clientHeight || window.innerHeight || 0;
       const docs = this.getLoadedDocuments();
       for (const { doc } of docs) {
@@ -236,8 +280,27 @@ export class ReaderEngine {
       if (docs.length > 0 && this.view?.renderer) {
         this.view.renderer.setStyles('');
       }
-    }, 150);
-  };
+    }, 120);
+  }
+
+  isPaginated(): boolean {
+    return (this.currentSettings?.epubFlowMode ?? 'scrolled') === 'paginated';
+  }
+
+  setProgressSavePaused(paused: boolean): void {
+    this.progressSavePaused = paused;
+  }
+
+  pushHistoryAnchor(cfi: string, label: string): void {
+    const trimmed = cfi.trim();
+    if (!trimmed) return;
+    this.history.push({ cfi: trimmed, label: label || 'previous reading spot' });
+    this.emitHistoryState();
+  }
+
+  getChapterTicks(): ChapterTick[] {
+    return this.chapterTicks;
+  }
 
   constructor(container: HTMLElement, options: ReaderEngineOptions = {}) {
     this.container = container;
@@ -260,7 +323,39 @@ export class ReaderEngine {
     initialCfi?: string | null,
     bookId?: string,
   ): Promise<OpenBookResult> {
+    const blobPart: BlobPart =
+      bytes instanceof Uint8Array
+        ? new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)
+        : bytes;
+    const safeFilename = filename.trim() || 'book.epub';
+    const file = new File([blobPart], safeFilename, { type: 'application/epub+zip' });
+    return this.openBookTarget(file, initialCfi, bookId, null);
+  }
+
+  async openBookFromRange(
+    source: EpubByteRangeSource,
+    initialCfi?: string | null,
+    bookId?: string,
+  ): Promise<OpenBookResult> {
     if (this.destroyed) {
+      throw new Error('ReaderEngine has been destroyed');
+    }
+    const handle = await openStreamingEpubBook(source);
+    if (this.destroyed) {
+      handle.dispose();
+      throw new Error('ReaderEngine was destroyed while opening book');
+    }
+    return this.openBookTarget(handle.book, initialCfi, bookId, handle);
+  }
+
+  private async openBookTarget(
+    target: File | FoliateBook,
+    initialCfi?: string | null,
+    bookId?: string,
+    streamingHandle: StreamingEpubHandle | null = null,
+  ): Promise<OpenBookResult> {
+    if (this.destroyed) {
+      streamingHandle?.dispose();
       throw new Error('ReaderEngine has been destroyed');
     }
 
@@ -268,10 +363,13 @@ export class ReaderEngine {
     await this.closeBook();
 
     if (this.destroyed) {
+      streamingHandle?.dispose();
       throw new Error('ReaderEngine was destroyed while opening book');
     }
 
+    this.streamingHandle = streamingHandle;
     this.activeBookId = bookId ?? null;
+    this.progressSavePaused = false;
     this.progressTracker.reset();
 
     const view = document.createElement('foliate-view') as FoliateViewElement;
@@ -302,6 +400,18 @@ export class ReaderEngine {
       // Always take control so we can intercept footnotes and record jump history
       evt.preventDefault();
 
+      // Ignore clicks resulting from drag-selecting link text to copy/translate
+      const ownerWin = a?.ownerDocument?.defaultView;
+      const sel = ownerWin?.getSelection?.();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        return;
+      }
+
+      if (sanitizeExternalPdfUrl(href)) {
+        void openSafeExternalUrl(href);
+        return;
+      }
+
       if (a && isFootnoteLinkElement(a)) {
         void this.tryPreviewFootnote(href);
         return;
@@ -311,15 +421,23 @@ export class ReaderEngine {
     };
 
     this.boundExternalLinkListener = (evt: Event) => {
-      const custom = evt as CustomEvent<{ a?: Element; href?: string }>;
+      // foliate-js emits `{ a, href_ }` (with trailing underscore) for `external-link`
+      const custom = evt as CustomEvent<{ a?: Element; href_?: string; href?: string }>;
       evt.preventDefault();
-      const safe = sanitizeExternalPdfUrl(custom.detail?.href);
-      if (safe) {
-        try {
-          window.open(safe, '_blank', 'noopener,noreferrer');
-        } catch {
-          // Ignore blocked popups
-        }
+
+      const ownerWin = custom.detail?.a?.ownerDocument?.defaultView;
+      const sel = ownerWin?.getSelection?.();
+      if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+        return;
+      }
+
+      const rawHref =
+        custom.detail?.href_ ??
+        custom.detail?.href ??
+        custom.detail?.a?.getAttribute?.('href') ??
+        null;
+      if (rawHref) {
+        void openSafeExternalUrl(rawHref);
       }
     };
 
@@ -369,18 +487,9 @@ export class ReaderEngine {
     view.addEventListener('draw-annotation', this.boundDrawAnnotationListener);
     view.addEventListener('show-annotation', this.boundShowAnnotationListener);
 
-    const blobPart: BlobPart =
-      bytes instanceof Uint8Array
-        ? new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength)
-        : bytes;
-    const safeFilename = filename.trim() || 'book.epub';
-    const file = new File([blobPart], safeFilename, { type: 'application/epub+zip' });
+    await view.open(target);
 
-    await view.open(file);
-
-    // v1 non-negotiable default: continuous vertical scrolled chapters
-    view.renderer.setAttribute('flow', 'scrolled');
-    view.renderer.setAttribute('margin', `${SCROLLED_MARGIN_PX}px`);
+    // Apply scrolled (default) or paginated flow + column layout
     this.applyRendererWidth(this.currentSettings);
 
     this.lastScrollStart = 0;
@@ -389,6 +498,7 @@ export class ReaderEngine {
       const now = performance.now();
       if (now - lastScrollEmit < 80) return;
       lastScrollEmit = now;
+      this.options.onUserActivity?.();
 
       const renderer = this.view?.renderer;
       if (!renderer) return;
@@ -397,11 +507,13 @@ export class ReaderEngine {
       this.lastScrollStart = start;
       const nearSectionEnd = this.computeNearSectionEnd();
       this.options.onScrollStateChange?.({ scrolledDown, nearSectionEnd });
+      this.refreshIframeSelection?.();
     };
     view.renderer.addEventListener('scroll', this.boundScrollListener);
 
     const toc = normalizeToc(view.book?.toc);
     const totalSections = view.book?.sections?.length ?? 0;
+    this.chapterTicks = this.buildChapterTicks(view.book, toc);
     this.options.onTocLoaded?.(toc);
 
     // Restore CFI position while progress saving is paused so initial jump doesn't clobber CFI
@@ -420,7 +532,76 @@ export class ReaderEngine {
     this.history.clear();
     this.emitHistoryState();
     this.progressTracker.setEnabled(true);
-    return { toc, totalSections };
+    return { toc, totalSections, chapterTicks: this.chapterTicks };
+  }
+
+  private buildChapterTicks(book: FoliateBook | undefined, toc: TocItem[]): ChapterTick[] {
+    const sections = book?.sections ?? [];
+    if (sections.length === 0) return [];
+    const sizes = sections.map((s) => (s.linear !== 'no' && (s.size ?? 0) > 0 ? s.size ?? 1 : s.linear !== 'no' ? 1 : 0));
+    const totalSize = sizes.reduce((a, b) => a + b, 0);
+    if (totalSize <= 0) return [];
+
+    const startFractions: number[] = [];
+    let acc = 0;
+    for (const sz of sizes) {
+      startFractions.push(acc / totalSize);
+      acc += sz;
+    }
+
+    const ticks: ChapterTick[] = [];
+    if (toc.length > 0 && book?.resolveHref) {
+      for (const item of toc) {
+        if (!item.href) continue;
+        try {
+          const resolved = book.resolveHref(item.href);
+          if (resolved && resolved.index >= 0 && resolved.index < startFractions.length) {
+            ticks.push({
+              fraction: startFractions[resolved.index],
+              label: item.label,
+              href: item.href,
+            });
+          }
+        } catch {
+          // Ignore malformed TOC href
+        }
+      }
+    }
+
+    if (ticks.length === 0) {
+      for (let i = 0; i < sections.length; i++) {
+        if (sections[i].linear === 'no') continue;
+        ticks.push({
+          fraction: startFractions[i],
+          label: `Section ${i + 1}`,
+        });
+      }
+    }
+
+    return ticks.sort((a, b) => a.fraction - b.fraction);
+  }
+
+  async goToFraction(
+    fraction: number,
+    options: { recordHistory?: boolean; triggerBackPill?: boolean } = {},
+  ): Promise<void> {
+    const clamped = Math.max(0, Math.min(0.9999, fraction));
+    if (!this.view) return;
+    const fromCfi = this.currentCfi;
+    const fromLabel = this.currentSectionLabel || 'previous position';
+    if (options.recordHistory && fromCfi) {
+      this.history.push({ cfi: fromCfi, label: fromLabel });
+      this.emitHistoryState();
+    }
+    if (typeof this.view.goToFraction === 'function') {
+      await this.view.goToFraction(clamped);
+    } else {
+      await this.view.goTo({ fraction: clamped });
+    }
+    await this.progressTracker.flush();
+    if (options.triggerBackPill && fromCfi) {
+      this.options.onInternalJump?.(fromLabel);
+    }
   }
 
   async goTo(
@@ -500,6 +681,7 @@ export class ReaderEngine {
 
       let matchCounter = 0;
       let jumpedToFirst = false;
+      const anchorSection = this.currentSectionIndex;
 
       for await (const item of this.view.search({
         query,
@@ -520,11 +702,43 @@ export class ReaderEngine {
         if ('subitems' in item && Array.isArray(item.subitems)) {
           const chapterLabel =
             (item.label ?? '').replace(/\s+/g, ' ').trim() || 'Section';
+          const bookWithCfi = this.view?.book as
+            | (FoliateBook & { resolveCFI?: (cfi: string) => { index?: number } | null })
+            | undefined;
+          const itemSection = (() => {
+            const firstHref =
+              (item as { href?: string }).href ??
+              (item.subitems[0] as { cfi?: string } | undefined)?.cfi ??
+              '';
+            try {
+              if (bookWithCfi?.resolveHref && (item as { href?: string }).href) {
+                const r = bookWithCfi.resolveHref((item as { href?: string }).href!);
+                if (r && typeof r.index === 'number') return r.index;
+              }
+              if (bookWithCfi?.resolveCFI && firstHref.startsWith('epubcfi(')) {
+                const r = bookWithCfi.resolveCFI(firstHref);
+                if (r && typeof r.index === 'number') return r.index;
+              }
+            } catch {
+              // Ignore resolution error
+            }
+            return undefined;
+          })();
           for (const sub of item.subitems) {
             if (!sub?.cfi) continue;
+            let resolvedSection = itemSection;
+            if (resolvedSection === undefined && bookWithCfi?.resolveCFI) {
+              try {
+                const r = bookWithCfi.resolveCFI(sub.cfi);
+                if (r && typeof r.index === 'number') resolvedSection = r.index;
+              } catch {
+                // Ignore
+              }
+            }
             this.searchMatches.push({
               id: `epub-hit-${matchCounter++}`,
               cfi: sub.cfi,
+              sectionIndex: resolvedSection,
               locationLabel: chapterLabel,
               snippetBefore: sub.excerpt?.pre ?? '',
               snippetMatch: sub.excerpt?.match ?? query,
@@ -533,10 +747,19 @@ export class ReaderEngine {
             if (this.searchMatches.length >= 600) break;
           }
           if (!jumpedToFirst && this.searchMatches.length > 0) {
-            jumpedToFirst = true;
-            this.activeSearchIndex = 0;
-            this.emitSearchState();
-            await this.jumpToSearchMatch(0);
+            const pick = pickInitialEpubSearchMatchIndex(
+              this.searchMatches,
+              anchorSection,
+              false,
+            );
+            if (pick >= 0) {
+              jumpedToFirst = true;
+              this.activeSearchIndex = pick;
+              this.emitSearchState();
+              await this.jumpToSearchMatch(pick);
+            } else {
+              this.emitSearchState();
+            }
           } else {
             this.emitSearchState();
           }
@@ -548,8 +771,9 @@ export class ReaderEngine {
       this.isSearching = false;
       this.searchIndexProgress = 1;
       if (this.searchMatches.length > 0 && this.activeSearchIndex < 0) {
-        this.activeSearchIndex = 0;
-        await this.jumpToSearchMatch(0);
+        const pick = pickInitialEpubSearchMatchIndex(this.searchMatches, anchorSection, true);
+        this.activeSearchIndex = pick >= 0 ? pick : 0;
+        await this.jumpToSearchMatch(this.activeSearchIndex);
       }
       this.emitSearchState();
     } catch (err) {
@@ -680,6 +904,10 @@ export class ReaderEngine {
 
   async scrollPageDown(distance?: number): Promise<void> {
     if (!this.view) return;
+    if (this.isPaginated()) {
+      await this.view.next();
+      return;
+    }
     const viewportHeight = Number(this.view.renderer?.size) || window.innerHeight || 600;
     const step = distance ?? Math.max(120, Math.round(viewportHeight * 0.86));
     await this.view.next(step);
@@ -687,9 +915,23 @@ export class ReaderEngine {
 
   async scrollPageUp(distance?: number): Promise<void> {
     if (!this.view) return;
+    if (this.isPaginated()) {
+      await this.view.prev();
+      return;
+    }
     const viewportHeight = Number(this.view.renderer?.size) || window.innerHeight || 600;
     const step = distance ?? Math.max(120, Math.round(viewportHeight * 0.86));
     await this.view.prev(step);
+  }
+
+  async nextPage(): Promise<void> {
+    if (!this.view) return;
+    await this.view.next();
+  }
+
+  async prevPage(): Promise<void> {
+    if (!this.view) return;
+    await this.view.prev();
   }
 
   async scrollToSectionTop(): Promise<void> {
@@ -829,6 +1071,65 @@ export class ReaderEngine {
     };
   }
 
+  async extractCurrentChapterSummaryPayload(): Promise<ChapterSummarySource | null> {
+    const docs = this.getLoadedDocuments();
+    if (docs.length === 0) return null;
+    const active =
+      docs.find((d) => d.index === this.currentSectionIndex) ?? docs[0];
+    const body = active.doc.body;
+    if (!body) return null;
+
+    const clone = body.cloneNode(true) as HTMLElement;
+    const junk = clone.querySelectorAll(
+      `.${CODE_COPY_BTN_CLASS}, script, style, noscript, svg`,
+    );
+    for (let i = 0; i < junk.length; i++) {
+      junk[i].remove();
+    }
+
+    const blockNodes = clone.querySelectorAll('h1, h2, h3, h4, p, li, pre, blockquote');
+    const lines: string[] = [];
+    if (blockNodes.length > 0) {
+      for (let i = 0; i < blockNodes.length; i++) {
+        const el = blockNodes[i];
+        const tag = el.tagName.toUpperCase();
+        // Skip nested <p> inside <li>/<blockquote> to avoid duplicating text
+        if (
+          (tag === 'P' || tag === 'PRE') &&
+          el.parentElement &&
+          (el.parentElement.tagName.toUpperCase() === 'LI' ||
+            el.parentElement.tagName.toUpperCase() === 'BLOCKQUOTE')
+        ) {
+          continue;
+        }
+        const cleaned = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (!cleaned) continue;
+        if (tag.startsWith('H')) {
+          lines.push(`## ${cleaned}`);
+        } else {
+          lines.push(cleaned);
+        }
+      }
+    }
+
+    const text =
+      lines.length > 0
+        ? lines.join('\n')
+        : (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+
+    const chapterTitle =
+      this.currentSectionLabel || `Chapter ${active.index + 1}`;
+    return {
+      chapterTitle,
+      scopeLabel: chapterTitle,
+      scopeKey: `epub-sec:${active.index}`,
+      text,
+      anchor: this.currentCfi || `section:${active.index}`,
+      pageNumber: active.index,
+    };
+  }
+
   private resolveAnnotationHostRect(index?: number, range?: Range): DOMRect {
     if (typeof index === 'number' && range) {
       const loaded = this.getLoadedDocuments().find((d) => d.index === index);
@@ -841,8 +1142,8 @@ export class ReaderEngine {
                 const r = this.view?.getBoundingClientRect();
                 return { top: r?.top ?? 0, left: r?.left ?? 0 };
               },
-              getScrollOffset: () => Number(this.view?.renderer?.start) || 0,
-              getTopMargin: () => SCROLLED_MARGIN_PX,
+              getScrollOffset: () => (this.isPaginated() ? 0 : Number(this.view?.renderer?.start) || 0),
+              getTopMargin: () => (this.isPaginated() ? 44 : SCROLLED_MARGIN_PX),
             };
             const tl = translateIframePointerToHost(loaded.doc, localRect.left, localRect.top, coordCtx);
             const br = translateIframePointerToHost(loaded.doc, localRect.right, localRect.bottom, coordCtx);
@@ -874,6 +1175,7 @@ export class ReaderEngine {
     if (this.detachIframeBridge) {
       this.detachIframeBridge();
       this.detachIframeBridge = null;
+      this.refreshIframeSelection = null;
     }
 
     if (this.view) {
@@ -938,6 +1240,12 @@ export class ReaderEngine {
       this.view = null;
     }
 
+    if (this.streamingHandle) {
+      this.streamingHandle.dispose();
+      this.streamingHandle = null;
+    }
+    this.chapterTicks = [];
+    this.progressSavePaused = false;
     this.activeBookId = null;
   }
 
@@ -968,27 +1276,73 @@ export class ReaderEngine {
   }
 
   private applyRendererWidth(settings: ReaderSettings | null): void {
-    if (!this.view?.renderer) return;
+    const renderer = this.view?.renderer;
+    if (!renderer) return;
+
+    const flowMode = settings?.epubFlowMode ?? 'scrolled';
+    const isPaginated = flowMode === 'paginated';
+    const viewportWidth = this.container.clientWidth || window.innerWidth || 1200;
+
+    if (isPaginated) {
+      renderer.setAttribute('flow', 'paginated');
+      renderer.setAttribute('margin', '44px');
+      if (!prefersReducedMotion()) {
+        renderer.setAttribute('animated', '');
+      } else {
+        renderer.removeAttribute?.('animated');
+      }
+
+      const colMode = settings?.epubColumnMode ?? 'auto';
+      const maxCols = colMode === 'single' ? 1 : viewportWidth >= 920 ? 2 : 1;
+      renderer.setAttribute('max-column-count', String(maxCols));
+      renderer.setAttribute('gap', maxCols === 2 ? '6%' : '4%');
+
+      const isFitWidth = (settings?.epubWidthMode ?? 'fixed') === 'fit-width';
+      const baseInline = isFitWidth
+        ? Math.max(560, Math.floor((viewportWidth - 96) / maxCols))
+        : settings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
+      const inlineSize = maxCols === 2 ? Math.min(baseInline, 680) : baseInline;
+      renderer.setAttribute('max-inline-size', `${inlineSize}px`);
+      return;
+    }
+
+    renderer.setAttribute('flow', 'scrolled');
+    renderer.setAttribute('margin', `${SCROLLED_MARGIN_PX}px`);
+    renderer.removeAttribute?.('animated');
+
     const isFitWidth = (settings?.epubWidthMode ?? 'fixed') === 'fit-width';
     if (isFitWidth) {
-      const viewportWidth = this.container.clientWidth || window.innerWidth || 1200;
       const targetInline = Math.max(560, Math.floor(viewportWidth - 16));
       // Set `gap` BEFORE `max-inline-size` because foliate-paginator triggers `render()` on `max-inline-size`
-      this.view.renderer.setAttribute('gap', '1%');
-      this.view.renderer.setAttribute('max-inline-size', `${targetInline}px`);
+      renderer.setAttribute('gap', '1%');
+      renderer.setAttribute('max-inline-size', `${targetInline}px`);
     } else {
       const maxWidthPx = settings?.maxWidthPx ?? DEFAULT_MAX_WIDTH_PX;
-      this.view.renderer.setAttribute('gap', '4%');
-      this.view.renderer.setAttribute('max-inline-size', `${maxWidthPx}px`);
+      renderer.setAttribute('gap', '4%');
+      renderer.setAttribute('max-inline-size', `${maxWidthPx}px`);
     }
   }
 
-  private applyFidelityPipeline(doc: Document, settings: ReaderSettings | null): void {
+  private computeThemeSignature(settings: ReaderSettings | null): string {
+    const theme = settings?.theme ?? 'default';
+    const customBg = theme === 'custom' ? (settings?.customBgColor ?? '') : '';
+    return `${theme}:${customBg}`;
+  }
+
+  private applyFidelityPipeline(
+    doc: Document,
+    settings: ReaderSettings | null,
+    forceTheme = false,
+  ): void {
     const viewportHeight = this.container.clientHeight || window.innerHeight || 0;
     injectBaseStyles(doc, settings, viewportHeight);
     applyFontScale(doc, settings?.fontScale ?? 100);
     applyTechBookGuards(doc);
-    applyThemeToDocument(doc, settings);
+    const nextThemeKey = this.computeThemeSignature(settings);
+    if (forceTheme || this.appliedDocThemeKey.get(doc) !== nextThemeKey) {
+      applyThemeToDocument(doc, settings);
+      this.appliedDocThemeKey.set(doc, nextThemeKey);
+    }
   }
 
   private handleSectionLoad(doc: Document, index: number): void {
@@ -997,27 +1351,56 @@ export class ReaderEngine {
     if (this.detachIframeBridge) {
       this.detachIframeBridge();
       this.detachIframeBridge = null;
+      this.refreshIframeSelection = null;
     }
 
-    this.detachIframeBridge = attachIframeEventBridge(
+    const bridge = attachIframeEventBridge(
       doc,
       {
         getHostOrigin: () => {
           const rect = this.view?.getBoundingClientRect();
           return { top: rect?.top ?? 0, left: rect?.left ?? 0 };
         },
-        getScrollOffset: () => Number(this.view?.renderer?.start) || 0,
-        getTopMargin: () => SCROLLED_MARGIN_PX,
+        getHostWidth: () => this.view?.getBoundingClientRect().width || this.container.clientWidth || window.innerWidth,
+        getScrollOffset: () => (this.isPaginated() ? 0 : Number(this.view?.renderer?.start) || 0),
+        getTopMargin: () => (this.isPaginated() ? 44 : SCROLLED_MARGIN_PX),
       },
       {
         onKeyDown: this.options.onKeyDown,
         onMouseMove: this.options.onMouseMove,
+        onPointerDown: this.options.onPointerDown,
         onImageClick: this.options.onImageClick,
         onTextSelectionChange: this.options.onTextSelectionChange,
+        onUserActivity: this.options.onUserActivity,
+        onLinkHoverUrl: this.options.onLinkHoverUrl,
+        onWheel: (deltaY, deltaX, insideScrollable) => {
+          if (!this.isPaginated() || insideScrollable) return false;
+          const delta = Math.abs(deltaY) >= Math.abs(deltaX) ? deltaY : deltaX;
+          if (Math.abs(delta) < 12) return true;
+          const now = performance.now();
+          if (now - this.lastWheelTurnTs < 190) return true;
+          this.lastWheelTurnTs = now;
+          if (delta > 0) {
+            void this.nextPage();
+          } else {
+            void this.prevPage();
+          }
+          return true;
+        },
+        onEdgeTap: (side) => {
+          if (!this.isPaginated()) return;
+          if (side === 'left') {
+            void this.prevPage();
+          } else {
+            void this.nextPage();
+          }
+        },
       },
     );
+    this.detachIframeBridge = bridge;
+    this.refreshIframeSelection = bridge.refreshSelection;
 
-    this.applyFidelityPipeline(doc, this.currentSettings);
+    this.applyFidelityPipeline(doc, this.currentSettings, true);
     attachCodeBlockCopyButtons(doc, () => {
       if (!this.destroyed) {
         this.options.onCodeCopied?.();
@@ -1081,6 +1464,23 @@ export class ReaderEngine {
     this.currentSectionIndex = sectionIndex;
     this.currentSectionLabel = tocLabel || `Section ${sectionIndex + 1}`;
 
+    const renderer = this.view?.renderer;
+    const isPaginated = this.isPaginated();
+    const rawPages = typeof renderer?.pages === 'number' ? renderer.pages : 0;
+    const rawPage = typeof renderer?.page === 'number' ? renderer.page : 0;
+    const pagesInSection = isPaginated && rawPages > 2 ? rawPages - 2 : null;
+    const pageInSection =
+      pagesInSection !== null ? Math.max(1, Math.min(pagesInSection, rawPage)) : null;
+
+    const sectionTimeLeftMin =
+      typeof detail.time?.section === 'number' && Number.isFinite(detail.time.section)
+        ? Math.max(0, detail.time.section)
+        : null;
+    const bookTimeLeftMin =
+      typeof detail.time?.total === 'number' && Number.isFinite(detail.time.total)
+        ? Math.max(0, detail.time.total)
+        : null;
+
     const location: ReadingLocation = {
       cfi,
       fraction,
@@ -1088,6 +1488,10 @@ export class ReaderEngine {
       tocLabel,
       tocHref:
         typeof detail.tocItem?.href === 'string' ? detail.tocItem.href.trim() || null : null,
+      sectionTimeLeftMin,
+      bookTimeLeftMin,
+      pageInSection,
+      pagesInSection,
     };
 
     const nav: SectionNavigationState = {
@@ -1095,12 +1499,14 @@ export class ReaderEngine {
       totalSections,
       hasPrevSection: hasAdjacentLinearSection(sections, sectionIndex, -1),
       hasNextSection: hasAdjacentLinearSection(sections, sectionIndex, 1),
-      nearSectionEnd: this.computeNearSectionEnd(),
+      nearSectionEnd: isPaginated
+        ? Boolean(pagesInSection && pageInSection && pageInSection >= pagesInSection)
+        : this.computeNearSectionEnd(),
     };
 
     this.options.onRelocate?.(location, nav);
 
-    if (this.activeBookId && cfi) {
+    if (this.activeBookId && cfi && !this.progressSavePaused) {
       this.progressTracker.record({
         bookId: this.activeBookId,
         cfi,

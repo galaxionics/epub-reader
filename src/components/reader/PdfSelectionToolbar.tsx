@@ -193,6 +193,7 @@ export function PdfSelectionToolbar({
               <span className={styles.divider} aria-hidden="true" />
               <button
                 type="button"
+                data-ai-trigger="true"
                 className={styles.actionBtn}
                 onClick={onTranslate}
                 title="Context-aware AI translation (Alt+T)"
@@ -208,6 +209,7 @@ export function PdfSelectionToolbar({
               <span className={styles.divider} aria-hidden="true" />
               <button
                 type="button"
+                data-ai-trigger="true"
                 className={styles.actionBtn}
                 onClick={onAskAi}
                 title="Explain & ask follow-up with book context (Alt+A)"

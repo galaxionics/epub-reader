@@ -1,21 +1,32 @@
 import { create } from 'zustand';
 import type { BookRecord } from '../types/library';
-import type { ReadingLocation, TocItem } from '../types/reader';
+import type { ChapterTick, ReadingLocation, TocItem } from '../types/reader';
 import type { SectionNavigationState } from '../engine/ReaderEngine';
+
+export interface PendingOpenTarget {
+  anchor: string;
+  preserveLastCfi: string | null;
+  preservedFraction: number;
+  label?: string;
+}
 
 export interface ReaderState {
   currentBook: BookRecord | null;
+  pendingOpenTarget: PendingOpenTarget | null;
   loading: boolean;
   error: string | null;
   toc: TocItem[];
+  chapterTicks: ChapterTick[];
   location: ReadingLocation | null;
   nav: SectionNavigationState;
   tocOpen: boolean;
   appearanceOpen: boolean;
   topBarVisible: boolean;
 
-  startOpeningBook: (book: BookRecord) => void;
-  setBookReady: (toc: TocItem[], totalSections: number) => void;
+  startOpeningBook: (book: BookRecord, target?: PendingOpenTarget | null) => void;
+  clearPendingOpenTarget: () => void;
+  setBookReady: (toc: TocItem[], totalSections: number, chapterTicks?: ChapterTick[]) => void;
+  setChapterTicks: (ticks: ChapterTick[]) => void;
   setBookError: (message: string) => void;
   setLocation: (location: ReadingLocation, nav: SectionNavigationState) => void;
   setNearSectionEnd: (nearEnd: boolean) => void;
@@ -37,34 +48,43 @@ const INITIAL_NAV: SectionNavigationState = {
 
 export const useReaderStore = create<ReaderState>((set) => ({
   currentBook: null,
+  pendingOpenTarget: null,
   loading: false,
   error: null,
   toc: [],
+  chapterTicks: [],
   location: null,
   nav: INITIAL_NAV,
   tocOpen: false,
   appearanceOpen: false,
   topBarVisible: false,
 
-  startOpeningBook: (book) =>
+  startOpeningBook: (book, target = null) =>
     set({
       currentBook: book,
+      pendingOpenTarget: target,
       loading: true,
       error: null,
       toc: [],
+      chapterTicks: [],
       location: null,
       nav: INITIAL_NAV,
       tocOpen: false,
       appearanceOpen: false,
     }),
 
-  setBookReady: (toc, totalSections) =>
+  clearPendingOpenTarget: () => set({ pendingOpenTarget: null }),
+
+  setBookReady: (toc, totalSections, chapterTicks = []) =>
     set((state) => ({
       loading: false,
       error: null,
       toc,
+      chapterTicks,
       nav: { ...state.nav, totalSections },
     })),
+
+  setChapterTicks: (chapterTicks) => set({ chapterTicks }),
 
   setBookError: (message) =>
     set({
@@ -79,9 +99,16 @@ export const useReaderStore = create<ReaderState>((set) => ({
       const samePercent =
         prevLoc !== null &&
         Math.round(prevLoc.fraction * 100) === Math.round(location.fraction * 100);
+      const sameTimeLeft =
+        prevLoc !== null &&
+        Math.round(prevLoc.sectionTimeLeftMin ?? -1) ===
+          Math.round(location.sectionTimeLeftMin ?? -1) &&
+        prevLoc.pageInSection === location.pageInSection &&
+        prevLoc.pagesInSection === location.pagesInSection;
       const sameLocationUi =
         prevLoc !== null &&
         samePercent &&
+        sameTimeLeft &&
         prevLoc.sectionIndex === location.sectionIndex &&
         prevLoc.tocLabel === location.tocLabel &&
         prevLoc.tocHref === location.tocHref;
@@ -138,9 +165,11 @@ export const useReaderStore = create<ReaderState>((set) => ({
   closeBookSession: () =>
     set({
       currentBook: null,
+      pendingOpenTarget: null,
       loading: false,
       error: null,
       toc: [],
+      chapterTicks: [],
       location: null,
       nav: INITIAL_NAV,
       tocOpen: false,

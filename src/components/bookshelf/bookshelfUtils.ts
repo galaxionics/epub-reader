@@ -1,7 +1,8 @@
 import type { BookRecord } from '../../types/library';
 
 export type BookshelfFormatFilter = 'all' | 'epub' | 'pdf';
-export type BookshelfSort = 'recent' | 'added' | 'title';
+export type BookshelfStatusFilter = 'all' | 'reading' | 'unread' | 'finished';
+export type BookshelfSort = 'recent' | 'added' | 'title' | 'progress' | 'readingTime';
 export type ShelfFilter = 'all' | 'uncategorized' | (string & {});
 
 export const BOOKCLOTH_PALETTE = [
@@ -73,6 +74,8 @@ export function filterAndSortBooks(
   format: BookshelfFormatFilter,
   sort: BookshelfSort,
   shelfFilter: ShelfFilter = 'all',
+  statusFilter: BookshelfStatusFilter = 'all',
+  activeTagIds: readonly string[] = [],
 ): BookRecord[] {
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -83,10 +86,20 @@ export function filterAndSortBooks(
     if (format !== 'all' && book.format !== format) {
       return false;
     }
+    if (statusFilter !== 'all' && book.readingStatus !== statusFilter) {
+      return false;
+    }
+    if (activeTagIds.length > 0) {
+      const bookTagSet = new Set((book.tags ?? []).map((t) => t.id));
+      for (const requiredId of activeTagIds) {
+        if (!bookTagSet.has(requiredId)) return false;
+      }
+    }
     if (!normalizedQuery) return true;
     const titleMatch = book.title.toLowerCase().includes(normalizedQuery);
     const authorMatch = (book.author || '').toLowerCase().includes(normalizedQuery);
-    return titleMatch || authorMatch;
+    const tagMatch = (book.tags ?? []).some((t) => t.name.toLowerCase().includes(normalizedQuery));
+    return titleMatch || authorMatch || tagMatch;
   });
 
   const sorted = [...filtered];
@@ -96,6 +109,15 @@ export function filterAndSortBooks(
     }
     if (sort === 'added') {
       return b.addedAt - a.addedAt || a.title.localeCompare(b.title);
+    }
+    if (sort === 'progress') {
+      if (Math.abs(b.progress - a.progress) > 0.0001) return b.progress - a.progress;
+      return a.title.localeCompare(b.title);
+    }
+    if (sort === 'readingTime') {
+      const diff = (b.totalReadingSeconds ?? 0) - (a.totalReadingSeconds ?? 0);
+      if (diff !== 0) return diff;
+      return (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0);
     }
     // 'recent': recently opened first, then recently added
     const aOpened = a.lastOpenedAt ?? 0;

@@ -1,10 +1,22 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AiLookupFilter,
+  BackupManifest,
   BookInfoPatch,
   BookRecord,
+  GlobalAiLookupItem,
+  GlobalAnnotationFilter,
+  GlobalAnnotationItem,
   ImportDroppedSummary,
+  MarkdownBundleEntry,
+  ReadingStatus,
+  ReadingStatsSummary,
+  RestoreSummary,
   ScanSummary,
   ShelfRecord,
+  TagRecord,
+  VocabReviewResult,
+  VocabSrsRating,
   WatchedFolder,
 } from './library';
 import type {
@@ -21,6 +33,9 @@ export interface AiConfig {
   targetLang: string;
   thinkingMode: boolean;
   autoTranslate: boolean;
+  visionBaseUrl?: string;
+  visionApiKey?: string;
+  visionModel?: string;
   updatedAt: number;
 }
 
@@ -31,6 +46,9 @@ export interface AiConfigPatch {
   targetLang?: string;
   thinkingMode?: boolean;
   autoTranslate?: boolean;
+  visionBaseUrl?: string;
+  visionApiKey?: string;
+  visionModel?: string;
 }
 
 export interface AiUsageStats {
@@ -41,12 +59,14 @@ export interface AiUsageStats {
   completionTokens: number;
   estimatedCostCny: number;
   cachedEntries: number;
+  starredEntries?: number;
   updatedAt: number;
 }
 
 export interface AiChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  imageDataUrl?: string | null;
 }
 
 export interface AiStreamRequest {
@@ -56,8 +76,13 @@ export interface AiStreamRequest {
   maxTokens?: number;
   cacheKey?: string;
   bookId?: string;
-  mode?: 'translate' | 'explain' | 'followup';
+  mode?: 'translate' | 'explain' | 'summary' | 'followup';
   selectedText?: string;
+  selectionKind?: 'word' | 'phrase' | 'sentence' | 'summary';
+  contextText?: string;
+  anchor?: string;
+  pageNumber?: number | null;
+  chapterLabel?: string | null;
   bypassCache?: boolean;
 }
 
@@ -115,6 +140,23 @@ export function isIpcError(err: unknown): err is IpcError {
   );
 }
 
+export interface SnapshotAnnotationInput {
+  bookId: string;
+  anchor: string;
+  pageNumber?: number | null;
+  chapterLabel?: string;
+  quote?: string;
+  note?: string;
+  color?: 'amber' | 'sage' | 'sky' | 'rose';
+  rectsJson?: string | null;
+  pngBytes: number[];
+}
+
+export interface MarkdownAssetCopy {
+  sourcePath: string;
+  targetName: string;
+}
+
 export const ipc = {
   listBooks(): Promise<BookRecord[]> {
     return invoke<BookRecord[]>('list_books');
@@ -149,6 +191,14 @@ export const ipc = {
 
   removeBook(bookId: string): Promise<void> {
     return invoke<void>('remove_book', { bookId });
+  },
+
+  batchRemoveBooks(bookIds: string[]): Promise<number> {
+    return invoke<number>('batch_remove_books', { bookIds });
+  },
+
+  batchUpdateReadingStatus(bookIds: string[], readingStatus: ReadingStatus): Promise<number> {
+    return invoke<number>('batch_update_reading_status', { bookIds, readingStatus });
   },
 
   relocateBook(bookId: string, newPath: string): Promise<BookRecord> {
@@ -191,6 +241,28 @@ export const ipc = {
     return invoke<AnnotationRecord[]>('list_annotations', { bookId });
   },
 
+  listAllAnnotations(filter?: GlobalAnnotationFilter): Promise<GlobalAnnotationItem[]> {
+    return invoke<GlobalAnnotationItem[]>('list_all_annotations', { filter: filter ?? null });
+  },
+
+  recordReadingTime(
+    bookId: string,
+    localDate: string,
+    deltaSeconds: number,
+    countSession = false,
+  ): Promise<number> {
+    return invoke<number>('record_reading_time', {
+      bookId,
+      localDate,
+      deltaSeconds,
+      countSession,
+    });
+  },
+
+  getReadingStats(todayLocalDate: string): Promise<ReadingStatsSummary> {
+    return invoke<ReadingStatsSummary>('get_reading_stats', { todayLocalDate });
+  },
+
   createAnnotation(input: NewAnnotationInput): Promise<AnnotationRecord> {
     return invoke<AnnotationRecord>('create_annotation', { input });
   },
@@ -205,6 +277,22 @@ export const ipc = {
 
   exportMarkdownFile(targetPath: string, content: string): Promise<void> {
     return invoke<void>('export_markdown_file', { targetPath, content });
+  },
+
+  exportTextFile(targetPath: string, content: string): Promise<void> {
+    return invoke<void>('export_text_file', { targetPath, content });
+  },
+
+  exportMarkdownBundle(
+    dirPath: string,
+    files: MarkdownBundleEntry[],
+    assets?: MarkdownAssetCopy[],
+  ): Promise<number> {
+    return invoke<number>('export_markdown_bundle', {
+      dirPath,
+      files,
+      assets: assets ?? null,
+    });
   },
 
   readEpubBytes(bookId: string): Promise<ArrayBuffer> {
@@ -263,8 +351,20 @@ export const ipc = {
     return invoke<AiUsageStats>('reset_ai_usage');
   },
 
-  clearAiCache(): Promise<number> {
-    return invoke<number>('clear_ai_cache');
+  clearAiCache(keepStarred = true): Promise<number> {
+    return invoke<number>('clear_ai_cache', { keepStarred });
+  },
+
+  listAiLookups(filter?: AiLookupFilter): Promise<GlobalAiLookupItem[]> {
+    return invoke<GlobalAiLookupItem[]>('list_ai_lookups', { filter: filter ?? null });
+  },
+
+  setAiLookupStarred(cacheKey: string, starred: boolean): Promise<boolean> {
+    return invoke<boolean>('set_ai_lookup_starred', { cacheKey, starred });
+  },
+
+  deleteAiLookup(cacheKey: string): Promise<void> {
+    return invoke<void>('delete_ai_lookup', { cacheKey });
   },
 
   aiCheckBalance(): Promise<AiBalanceResult> {
@@ -293,5 +393,69 @@ export const ipc = {
 
   setShellIntegration(enabled: boolean): Promise<ShellIntegrationStatus> {
     return invoke<ShellIntegrationStatus>('set_shell_integration', { enabled });
+  },
+
+  openExternalUrl(url: string): Promise<void> {
+    return invoke<void>('open_external_url', { url });
+  },
+
+  listTags(): Promise<TagRecord[]> {
+    return invoke<TagRecord[]>('list_tags');
+  },
+
+  createTag(name: string, color?: string): Promise<TagRecord> {
+    return invoke<TagRecord>('create_tag', { name, color });
+  },
+
+  updateTag(id: string, name: string, color?: string): Promise<TagRecord> {
+    return invoke<TagRecord>('update_tag', { id, name, color });
+  },
+
+  deleteTag(id: string): Promise<void> {
+    return invoke<void>('delete_tag', { id });
+  },
+
+  setBookTags(bookId: string, tagIds: string[]): Promise<TagRecord[]> {
+    return invoke<TagRecord[]>('set_book_tags', { bookId, tagIds });
+  },
+
+  batchAddTagToBooks(bookIds: string[], tagId: string): Promise<number> {
+    return invoke<number>('batch_add_tag_to_books', { bookIds, tagId });
+  },
+
+  savePdfSnapshotAnnotation(input: SnapshotAnnotationInput): Promise<AnnotationRecord> {
+    return invoke<AnnotationRecord>('save_pdf_snapshot_annotation', { input });
+  },
+
+  exportMarkdownWithAssets(
+    targetPath: string,
+    content: string,
+    assets: MarkdownAssetCopy[],
+  ): Promise<void> {
+    return invoke<void>('export_markdown_with_assets', { targetPath, content, assets });
+  },
+
+  reviewVocabCard(cacheKey: string, rating: VocabSrsRating): Promise<VocabReviewResult> {
+    return invoke<VocabReviewResult>('review_vocab_card', { cacheKey, rating });
+  },
+
+  createLibraryBackup(
+    targetPath: string,
+    tier: 'lightweight' | 'full',
+    includeApiKeys = false,
+  ): Promise<BackupManifest> {
+    return invoke<BackupManifest>('create_library_backup', {
+      targetPath,
+      tier,
+      includeApiKeys,
+    });
+  },
+
+  inspectLibraryBackup(zipPath: string): Promise<BackupManifest> {
+    return invoke<BackupManifest>('inspect_library_backup', { zipPath });
+  },
+
+  restoreLibraryBackup(zipPath: string, mode: 'merge' | 'replace'): Promise<RestoreSummary> {
+    return invoke<RestoreSummary>('restore_library_backup', { zipPath, mode });
   },
 };

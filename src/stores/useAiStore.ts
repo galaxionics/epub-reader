@@ -14,8 +14,13 @@ import {
 import {
   appendFollowUpMessage,
   buildAiCacheKey,
+  buildAiChapterCacheKey,
+  buildChapterSummaryMessages,
   buildInitialAiMessages,
+  classifySelectionKind,
+  isLikelyVisionModelClient,
   type AiActionMode,
+  type ChapterSummaryPayloadInput,
   type SelectionContextInput,
 } from '../engine/aiPrompts';
 
@@ -37,6 +42,7 @@ export const DEFAULT_AI_USAGE: AiUsageStats = {
   completionTokens: 0,
   estimatedCostCny: 0,
   cachedEntries: 0,
+  starredEntries: 0,
   updatedAt: 0,
 };
 
@@ -47,6 +53,7 @@ export interface AiTurn {
   isInitial?: boolean;
   fromCache?: boolean;
   usage?: AiUsageDelta | null;
+  savedAnnotationId?: string | null;
 }
 
 function isTauriEnv(): boolean {
@@ -114,6 +121,9 @@ export interface AiState {
   pinnedDrawer: boolean;
   mode: AiActionMode;
   selection: SelectionContextInput | null;
+  chapterSummaryPayload: ChapterSummaryPayloadInput | null;
+  selectionSeq: number;
+  lookupRevision: number;
   chatMessages: AiChatMessage[];
   turns: AiTurn[];
   streaming: boolean;
@@ -125,7 +135,8 @@ export interface AiState {
   updateAiConfig: (patch: AiConfigPatch) => Promise<AiConfig>;
   loadAiUsage: () => Promise<AiUsageStats>;
   resetAiUsage: () => Promise<AiUsageStats>;
-  clearAiCache: () => Promise<number>;
+  clearAiCache: (keepStarred?: boolean) => Promise<number>;
+  bumpLookupRevision: () => void;
   checkBalance: () => Promise<AiBalanceResult | null>;
   setSettingsOpen: (open: boolean) => void;
 
@@ -133,13 +144,40 @@ export interface AiState {
     input: SelectionContextInput,
     mode: AiActionMode,
     bypassCache?: boolean,
+    keepPosition?: boolean,
+  ) => Promise<void>;
+  startChapterSummary: (
+    params: {
+      bookId: string;
+      bookTitle: string;
+      payload: ChapterSummaryPayloadInput;
+    },
+    bypassCache?: boolean,
+    keepPosition?: boolean,
+  ) => Promise<void>;
+  startSnapshotExplain: (
+    params: {
+      bookId: string;
+      bookTitle: string;
+      chapterTitle: string;
+      pageNumber: number;
+      anchor: string;
+      extractedText: string;
+      contextText: string;
+      imageDataUrl: string;
+      rectsJson: string;
+    },
+    bypassCache?: boolean,
+    keepPosition?: boolean,
   ) => Promise<void>;
   switchMode: (mode: AiActionMode) => Promise<void>;
   regenerateCurrent: () => Promise<void>;
   sendFollowUp: (question: string) => Promise<void>;
+  markTurnSavedToNote: (turnId: string, annotationId: string) => void;
   stopStream: () => Promise<void>;
   closePanel: () => void;
   togglePinnedDrawer: () => void;
+  setPinnedDrawer: (pinned: boolean) => void;
   handleStreamEvent: (payload: AiStreamEventPayload) => void;
 }
 
@@ -155,6 +193,9 @@ export const useAiStore = create<AiState>((set, get) => ({
   pinnedDrawer: false,
   mode: 'translate',
   selection: null,
+  chapterSummaryPayload: null,
+  selectionSeq: 0,
+  lookupRevision: 0,
   chatMessages: [],
   turns: [],
   streaming: false,
@@ -216,11 +257,16 @@ export const useAiStore = create<AiState>((set, get) => ({
     return usage;
   },
 
-  clearAiCache: async () => {
+  clearAiCache: async (keepStarred = true) => {
     if (!isTauriEnv()) return 0;
-    const count = await ipc.clearAiCache();
+    const count = await ipc.clearAiCache(keepStarred);
+    set((s) => ({ lookupRevision: s.lookupRevision + 1 }));
     await get().loadAiUsage();
     return count;
+  },
+
+  bumpLookupRevision: () => {
+    set((s) => ({ lookupRevision: s.lookupRevision + 1 }));
   },
 
   checkBalance: async () => {
@@ -250,7 +296,12 @@ export const useAiStore = create<AiState>((set, get) => ({
     }
   },
 
-  startSelectionAction: async (input, mode, bypassCache = false) => {
+  startSelectionAction: async (
+    input,
+    mode,
+    bypassCache = false,
+    keepPosition = false,
+  ) => {
     const prevReq = get().activeRequestId;
     if (prevReq && isTauriEnv()) {
       void ipc.aiCancelStream(prevReq).catch(() => {});
@@ -265,6 +316,7 @@ export const useAiStore = create<AiState>((set, get) => ({
     const enrichedInput: SelectionContextInput = {
       ...input,
       targetLang: cfg.targetLang || 'zh-CN',
+      isSummaryOnly: false,
     };
     const { messages, maxTokens, temperature } = buildInitialAiMessages(enrichedInput, mode);
     const cacheKey = buildAiCacheKey({
@@ -275,12 +327,14 @@ export const useAiStore = create<AiState>((set, get) => ({
       selectedText: enrichedInput.selectedText,
       context: enrichedInput.context,
     });
+    const selectionKind = classifySelectionKind(enrichedInput.selectedText);
     const requestId = makeRequestId();
 
-    set({
+    set((s) => ({
       panelOpen: true,
       mode,
       selection: enrichedInput,
+      selectionSeq: keepPosition ? s.selectionSeq : s.selectionSeq + 1,
       chatMessages: messages,
       turns: [
         {
@@ -288,13 +342,14 @@ export const useAiStore = create<AiState>((set, get) => ({
           role: 'assistant',
           content: '',
           isInitial: true,
+          savedAnnotationId: null,
         },
       ],
       streaming: true,
       activeRequestId: requestId,
       error: null,
       errorCode: null,
-    });
+    }));
 
     if (!isTauriEnv()) {
       set({
@@ -316,6 +371,243 @@ export const useAiStore = create<AiState>((set, get) => ({
         bookId: enrichedInput.bookId,
         mode,
         selectedText: enrichedInput.selectedText,
+        selectionKind,
+        contextText: enrichedInput.context,
+        anchor: enrichedInput.highlightDraft?.anchor ?? '',
+        pageNumber: enrichedInput.highlightDraft?.pageNumber ?? null,
+        chapterLabel:
+          enrichedInput.chapterTitle ?? enrichedInput.highlightDraft?.chapterLabel ?? '',
+        bypassCache,
+      });
+    } catch (err) {
+      const msg = isIpcError(err) ? err.message : String(err);
+      set({
+        streaming: false,
+        activeRequestId: null,
+        error: msg,
+        errorCode: isIpcError(err) ? err.code : 'IPC_ERROR',
+      });
+    }
+  },
+
+  startChapterSummary: async (params, bypassCache = false, keepPosition = false) => {
+    const prevReq = get().activeRequestId;
+    if (prevReq && isTauriEnv()) {
+      void ipc.aiCancelStream(prevReq).catch(() => {});
+    }
+
+    if (!get().configLoaded) {
+      await get().loadAiConfig();
+    }
+    await ensureAiStreamListener();
+
+    const cfg = get().config;
+    const targetLang = cfg.targetLang || 'zh-CN';
+    const { messages, sampledText, maxTokens, temperature } = buildChapterSummaryMessages({
+      bookTitle: params.bookTitle,
+      scopeLabel: params.payload.scopeLabel,
+      rawText: params.payload.text,
+      targetLang,
+    });
+    const cacheKey = buildAiChapterCacheKey({
+      bookId: params.bookId,
+      model: cfg.model,
+      targetLang,
+      scopeKey: params.payload.scopeKey,
+      sampledText,
+    });
+    const requestId = makeRequestId();
+    const prevSelection = get().selection;
+    const keepUnderlyingPassage =
+      prevSelection &&
+      prevSelection.bookId === params.bookId &&
+      !prevSelection.isSummaryOnly;
+
+    const summarySelection: SelectionContextInput = keepUnderlyingPassage
+      ? {
+          ...prevSelection,
+          targetLang,
+        }
+      : {
+          bookId: params.bookId,
+          bookTitle: params.bookTitle,
+          chapterTitle: params.payload.scopeLabel,
+          selectedText: params.payload.scopeLabel,
+          context: sampledText.slice(0, 320),
+          targetLang,
+          anchorRect: null,
+          highlightDraft: null,
+          isSummaryOnly: true,
+        };
+
+    set((s) => ({
+      panelOpen: true,
+      mode: 'summary',
+      selection: summarySelection,
+      chapterSummaryPayload: params.payload,
+      selectionSeq: keepPosition ? s.selectionSeq : s.selectionSeq + 1,
+      chatMessages: messages,
+      turns: [
+        {
+          id: `${requestId}-a`,
+          role: 'assistant',
+          content: '',
+          isInitial: true,
+          savedAnnotationId: null,
+        },
+      ],
+      streaming: true,
+      activeRequestId: requestId,
+      error: null,
+      errorCode: null,
+    }));
+
+    if (!isTauriEnv()) {
+      set({
+        streaming: false,
+        activeRequestId: null,
+        error: 'AI streaming requires the desktop Tauri runtime.',
+        errorCode: 'NO_RUNTIME',
+      });
+      return;
+    }
+
+    try {
+      await ipc.aiStreamChat({
+        requestId,
+        messages,
+        temperature,
+        maxTokens,
+        cacheKey,
+        bookId: params.bookId,
+        mode: 'summary',
+        selectedText: params.payload.scopeLabel,
+        selectionKind: 'summary',
+        contextText: sampledText.slice(0, 320),
+        anchor: params.payload.anchor,
+        pageNumber: params.payload.pageNumber,
+        chapterLabel: params.payload.scopeLabel,
+        bypassCache,
+      });
+    } catch (err) {
+      const msg = isIpcError(err) ? err.message : String(err);
+      set({
+        streaming: false,
+        activeRequestId: null,
+        error: msg,
+        errorCode: isIpcError(err) ? err.code : 'IPC_ERROR',
+      });
+    }
+  },
+
+  startSnapshotExplain: async (params, bypassCache = true, keepPosition = false) => {
+    const prevReq = get().activeRequestId;
+    if (prevReq && isTauriEnv()) {
+      void ipc.aiCancelStream(prevReq).catch(() => {});
+    }
+
+    if (!get().configLoaded) {
+      await get().loadAiConfig();
+    }
+    await ensureAiStreamListener();
+
+    const cfg = get().config;
+    const targetLang = cfg.targetLang || 'zh-CN';
+    const hasVisionModel =
+      Boolean(cfg.visionModel?.trim()) || isLikelyVisionModelClient(cfg.model);
+    const labelText = params.extractedText.trim()
+      ? params.extractedText.trim().slice(0, 600)
+      : `[PDF Snapshot · Page ${params.pageNumber}]`;
+    const userPrompt = hasVisionModel
+      ? `请结合截图图像与页面上下文，详细解读这段图表、公式或架构内容（使用${targetLang}输出）。` +
+        (params.extractedText.trim()
+          ? `\n\n框选区域识别文本：\n${params.extractedText.trim()}`
+          : '') +
+        (params.contextText.trim()
+          ? `\n\n页面上下文：\n${params.contextText.trim().slice(0, 900)}`
+          : '')
+      : `当前为纯文本模型（可在 AI Settings 配置可选视觉模型以解锁位图直读）。请根据以下 PDF 框选区域提取的文本与页面上下文，推断并清晰解读该公式/图表/段落（使用${targetLang}输出）：\n\n框选文本：\n${params.extractedText.trim() || '(框内为纯图片，未提取到可选文字)'}\n\n页面上下文：\n${params.contextText.trim().slice(0, 1200)}`;
+
+    const messages: AiChatMessage[] = [
+      {
+        role: 'system',
+        content: `你是《${params.bookTitle}》的伴读专家。请结构化、准确、简洁地解读读者框选的图表、公式或核心段落。`,
+      },
+      {
+        role: 'user',
+        content: userPrompt,
+        imageDataUrl: hasVisionModel ? params.imageDataUrl : null,
+      },
+    ];
+
+    const requestId = makeRequestId();
+    set((s) => ({
+      panelOpen: true,
+      mode: 'explain',
+      selection: {
+        bookId: params.bookId,
+        bookTitle: params.bookTitle,
+        chapterTitle: params.chapterTitle,
+        selectedText: labelText,
+        context: params.contextText || labelText,
+        targetLang,
+        imageDataUrl: params.imageDataUrl,
+        snapshotMeta: {
+          pageNumber: params.pageNumber,
+          anchor: params.anchor,
+          extractedText: params.extractedText,
+          contextText: params.contextText,
+          rectsJson: params.rectsJson,
+        },
+        highlightDraft: {
+          anchor: params.anchor,
+          pageNumber: params.pageNumber,
+          chapterLabel: params.chapterTitle,
+          quote: params.extractedText.trim(),
+          rectsJson: params.rectsJson,
+        },
+      },
+      selectionSeq: keepPosition ? s.selectionSeq : s.selectionSeq + 1,
+      chatMessages: messages,
+      turns: [
+        {
+          id: `${requestId}-a`,
+          role: 'assistant',
+          content: '',
+          isInitial: true,
+          savedAnnotationId: null,
+        },
+      ],
+      streaming: true,
+      activeRequestId: requestId,
+      error: null,
+      errorCode: null,
+    }));
+
+    if (!isTauriEnv()) {
+      set({
+        streaming: false,
+        activeRequestId: null,
+        error: 'AI streaming requires the desktop Tauri runtime.',
+        errorCode: 'NO_RUNTIME',
+      });
+      return;
+    }
+
+    try {
+      await ipc.aiStreamChat({
+        requestId,
+        messages,
+        temperature: 0.35,
+        maxTokens: 1100,
+        bookId: params.bookId,
+        mode: 'explain',
+        selectedText: labelText,
+        selectionKind: 'sentence',
+        contextText: params.contextText,
+        anchor: params.anchor,
+        pageNumber: params.pageNumber,
+        chapterLabel: params.chapterTitle,
         bypassCache,
       });
     } catch (err) {
@@ -333,13 +625,62 @@ export const useAiStore = create<AiState>((set, get) => ({
     const sel = get().selection;
     if (!sel) return;
     if (get().mode === nextMode && !get().error) return;
-    await get().startSelectionAction(sel, nextMode, false);
+    if (nextMode === 'summary') {
+      const summaryPayload = get().chapterSummaryPayload;
+      if (summaryPayload) {
+        await get().startChapterSummary(
+          {
+            bookId: sel.bookId,
+            bookTitle: sel.bookTitle,
+            payload: summaryPayload,
+          },
+          false,
+          true,
+        );
+      }
+      return;
+    }
+    if (sel.isSummaryOnly) return;
+    await get().startSelectionAction(sel, nextMode, false, true);
   },
 
   regenerateCurrent: async () => {
     const sel = get().selection;
     if (!sel) return;
-    await get().startSelectionAction(sel, get().mode, true);
+    if (get().mode === 'summary') {
+      const summaryPayload = get().chapterSummaryPayload;
+      if (summaryPayload) {
+        await get().startChapterSummary(
+          {
+            bookId: sel.bookId,
+            bookTitle: sel.bookTitle,
+            payload: summaryPayload,
+          },
+          true,
+          true,
+        );
+      }
+      return;
+    }
+    if (get().mode === 'explain' && sel.imageDataUrl && sel.snapshotMeta) {
+      await get().startSnapshotExplain(
+        {
+          bookId: sel.bookId,
+          bookTitle: sel.bookTitle,
+          chapterTitle: sel.chapterTitle ?? `Page ${sel.snapshotMeta.pageNumber}`,
+          pageNumber: sel.snapshotMeta.pageNumber,
+          anchor: sel.snapshotMeta.anchor,
+          extractedText: sel.snapshotMeta.extractedText,
+          contextText: sel.snapshotMeta.contextText,
+          imageDataUrl: sel.imageDataUrl,
+          rectsJson: sel.snapshotMeta.rectsJson,
+        },
+        true,
+        true,
+      );
+      return;
+    }
+    await get().startSelectionAction(sel, get().mode, true, true);
   },
 
   sendFollowUp: async (question) => {
@@ -392,6 +733,14 @@ export const useAiStore = create<AiState>((set, get) => ({
     }
   },
 
+  markTurnSavedToNote: (turnId, annotationId) => {
+    set((s) => ({
+      turns: s.turns.map((t) =>
+        t.id === turnId ? { ...t, savedAnnotationId: annotationId } : t,
+      ),
+    }));
+  },
+
   stopStream: async () => {
     flushPendingDeltaBuffer();
     const reqId = get().activeRequestId;
@@ -418,6 +767,10 @@ export const useAiStore = create<AiState>((set, get) => ({
 
   togglePinnedDrawer: () => {
     set((s) => ({ pinnedDrawer: !s.pinnedDrawer }));
+  },
+
+  setPinnedDrawer: (pinned) => {
+    set({ pinnedDrawer: pinned });
   },
 
   handleStreamEvent: (payload) => {
@@ -477,6 +830,7 @@ export const useAiStore = create<AiState>((set, get) => ({
           activeRequestId: null,
           error: null,
           errorCode: null,
+          lookupRevision: cur.lookupRevision + 1,
         };
       });
       void get().loadAiUsage();

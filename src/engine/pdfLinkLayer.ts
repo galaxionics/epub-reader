@@ -1,5 +1,7 @@
+import { isTauri } from '@tauri-apps/api/core';
 import type { PDFPageProxy } from 'pdfjs-dist/types/src/display/api';
 import type { PageViewport } from 'pdfjs-dist/types/src/display/page_viewport';
+import { ipc } from '../types/ipc';
 
 export interface NormalizedLinkBox {
   leftPct: number;
@@ -25,6 +27,32 @@ export function sanitizeExternalPdfUrl(raw: unknown): string | null {
     return parsed.href;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Safely opens an external `http:` / `https:` / `mailto:` URL.
+ * Uses the native Rust `open_external_url` command (`ShellExecuteW` on Windows) in Tauri
+ * because Edge WebView2 silently blocks `window.open(..., '_blank')`, and falls back to
+ * `window.open` in browser preview mode.
+ */
+export async function openSafeExternalUrl(raw: unknown): Promise<boolean> {
+  const safe = sanitizeExternalPdfUrl(raw);
+  if (!safe) return false;
+  if (isTauri()) {
+    try {
+      await ipc.openExternalUrl(safe);
+      return true;
+    } catch (err) {
+      console.warn('[externalLink] Failed to open URL via native shell:', err);
+      return false;
+    }
+  }
+  try {
+    window.open(safe, '_blank', 'noopener,noreferrer');
+    return true;
+  } catch {
+    return false;
   }
 }
 

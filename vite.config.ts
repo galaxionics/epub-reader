@@ -101,6 +101,12 @@ export default defineConfig({
           if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) {
             return 'react-vendor';
           }
+          if (id.includes('node_modules/pdfjs-dist')) {
+            return 'pdf-engine';
+          }
+          if (id.includes('vendor/foliate-js') || id.includes('vendor\\foliate-js')) {
+            return 'epub-engine';
+          }
           return undefined;
         },
       },

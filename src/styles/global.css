@@ -47,6 +47,20 @@ select:focus-visible {
   animation-name: vtFadeIn;
 }
 
+/* Shared-element book cover morph between Bookshelf and Reader */
+::view-transition-group(active-book-cover) {
+  animation-duration: 270ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 90;
+}
+
+::view-transition-old(active-book-cover),
+::view-transition-new(active-book-cover) {
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+}
+
 @keyframes vtFadeOut {
   from {
     opacity: 1;

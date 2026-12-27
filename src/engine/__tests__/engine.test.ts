@@ -297,9 +297,17 @@ describe('ReaderEngine vertical line scrolling & renderer width ordering', () =>
         paragraphSpacingEm: 0.45,
         pdfTrimMargins: false,
         pdfDarkStyle: 'soft',
+        epubFlowMode: 'scrolled',
+        epubColumnMode: 'auto',
+        tocDocked: false,
+        aiDocked: false,
+        libraryViewMode: 'grid',
+        dailyGoalMinutes: 30,
         updatedAt: 0,
       });
-      expect(attrOrder).toEqual(['gap', 'max-inline-size']);
+      expect(attrOrder).toContain('gap');
+      expect(attrOrder).toContain('max-inline-size');
+      expect(attrOrder.indexOf('gap')).toBeLessThan(attrOrder.indexOf('max-inline-size'));
 
       await engine.destroy();
     } finally {

@@ -251,8 +251,8 @@ export function isDarkBackground(colorCss: string): boolean {
 }
 
 /**
- * Resolve host & reader color tokens for all 4 presets + custom background color.
- * Matches docs/03-RENDERING-SPEC.md §4.1.
+ * Resolve host & reader color tokens for all 9 curated presets + custom background color.
+ * Every dark preset runs through reversible WCAG contrast adaptation and NEVER inverts media.
  */
 export function resolveThemePalette(settings: ReaderSettings | null): ThemePalette {
   const theme: ThemePreset = settings?.theme ?? 'default';
@@ -284,6 +284,19 @@ export function resolveThemePalette(settings: ReaderSettings | null): ThemePalet
         readerBg: '#F4ECD8',
         readerFg: '#3B3126',
       };
+    case 'solarized-light':
+      return {
+        theme: 'solarized-light',
+        isDefault: false,
+        isDark: false,
+        chromeBg: '#F4EEDB',
+        chromeSurface: '#FFFDF4',
+        chromeBorder: '#E1D9C2',
+        chromeFg: '#3D4E55',
+        chromeFgMuted: '#6D7E84',
+        readerBg: '#FDF6E3',
+        readerFg: '#3D4E55',
+      };
     case 'soft-gray':
       return {
         theme: 'soft-gray',
@@ -297,6 +310,19 @@ export function resolveThemePalette(settings: ReaderSettings | null): ThemePalet
         readerBg: '#E8EAED',
         readerFg: '#24292E',
       };
+    case 'forest':
+      return {
+        theme: 'forest',
+        isDefault: false,
+        isDark: false,
+        chromeBg: '#E2ECE5',
+        chromeSurface: '#F3F8F4',
+        chromeBorder: '#CADACA',
+        chromeFg: '#223127',
+        chromeFgMuted: '#51695A',
+        readerBg: '#ECF3EE',
+        readerFg: '#223127',
+      };
     case 'dark':
       return {
         theme: 'dark',
@@ -309,6 +335,45 @@ export function resolveThemePalette(settings: ReaderSettings | null): ThemePalet
         chromeFgMuted: '#949CAE',
         readerBg: '#1C1E24',
         readerFg: '#D8DCE3',
+      };
+    case 'nord':
+      return {
+        theme: 'nord',
+        isDefault: false,
+        isDark: true,
+        chromeBg: '#1E222A',
+        chromeSurface: '#2B313E',
+        chromeBorder: '#3B4252',
+        chromeFg: '#D8DEE9',
+        chromeFgMuted: '#9AA5B8',
+        readerBg: '#242933',
+        readerFg: '#D8DEE9',
+      };
+    case 'solarized-dark':
+      return {
+        theme: 'solarized-dark',
+        isDefault: false,
+        isDark: true,
+        chromeBg: '#00212B',
+        chromeSurface: '#073642',
+        chromeBorder: '#154A59',
+        chromeFg: '#A8B8B9',
+        chromeFgMuted: '#789298',
+        readerBg: '#002B36',
+        readerFg: '#A8B8B9',
+      };
+    case 'oled':
+      return {
+        theme: 'oled',
+        isDefault: false,
+        isDark: true,
+        chromeBg: '#040507',
+        chromeSurface: '#12141A',
+        chromeBorder: '#242833',
+        chromeFg: '#D4D7DD',
+        chromeFgMuted: '#8B92A0',
+        readerBg: '#090A0D',
+        readerFg: '#D4D7DD',
       };
     case 'custom': {
       const customBg = settings?.customBgColor || '#FAF8F5';

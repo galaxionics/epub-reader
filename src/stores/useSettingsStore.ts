@@ -2,9 +2,17 @@ import { create } from 'zustand';
 import { ipc, isIpcError } from '../types/ipc';
 import type { BookFormat } from '../types/library';
 import type {
+  EpubColumnMode,
+  EpubFlowMode,
+  FontWeightBoost,
+  LibraryViewMode,
   PdfDarkStyle,
+  PdfViewMode,
+  ProseAlign,
+  ProseFontFamily,
   ReaderSettings,
   ReaderSettingsPatch,
+  RunningChromeMode,
   ThemePreset,
   WidthMode,
 } from '../types/reader';
@@ -14,6 +22,20 @@ export const DEFAULT_LINE_HEIGHT = 1.65;
 export const DEFAULT_PARAGRAPH_SPACING_EM = 0.45;
 export const DEFAULT_PDF_TRIM_MARGINS = false;
 export const DEFAULT_PDF_DARK_STYLE: PdfDarkStyle = 'soft';
+export const DEFAULT_EPUB_FLOW_MODE: EpubFlowMode = 'scrolled';
+export const DEFAULT_EPUB_COLUMN_MODE: EpubColumnMode = 'auto';
+export const DEFAULT_TOC_DOCKED = false;
+export const DEFAULT_AI_DOCKED = false;
+export const DEFAULT_LIBRARY_VIEW_MODE: LibraryViewMode = 'grid';
+export const DEFAULT_DAILY_GOAL_MINUTES = 30;
+export const DEFAULT_PROSE_FONT_FAMILY: ProseFontFamily = 'original';
+export const DEFAULT_FONT_WEIGHT_BOOST: FontWeightBoost = 0;
+export const DEFAULT_PROSE_ALIGN: ProseAlign = 'original';
+export const DEFAULT_RUNNING_CHROME_MODE: RunningChromeMode = 'minimal';
+export const DEFAULT_PDF_VIEW_MODE: PdfViewMode = 'scroll-single';
+export const DEFAULT_PDF_COVER_ALONE = true;
+export const DEFAULT_PDF_ROTATION_DEG = 0;
+export const DEFAULT_PDF_PAGE_ROTATIONS = '{}';
 
 export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   scope: 'global',
@@ -28,6 +50,20 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   paragraphSpacingEm: DEFAULT_PARAGRAPH_SPACING_EM,
   pdfTrimMargins: DEFAULT_PDF_TRIM_MARGINS,
   pdfDarkStyle: DEFAULT_PDF_DARK_STYLE,
+  epubFlowMode: DEFAULT_EPUB_FLOW_MODE,
+  epubColumnMode: DEFAULT_EPUB_COLUMN_MODE,
+  tocDocked: DEFAULT_TOC_DOCKED,
+  aiDocked: DEFAULT_AI_DOCKED,
+  libraryViewMode: DEFAULT_LIBRARY_VIEW_MODE,
+  dailyGoalMinutes: DEFAULT_DAILY_GOAL_MINUTES,
+  proseFontFamily: DEFAULT_PROSE_FONT_FAMILY,
+  fontWeightBoost: DEFAULT_FONT_WEIGHT_BOOST,
+  proseAlign: DEFAULT_PROSE_ALIGN,
+  runningChromeMode: DEFAULT_RUNNING_CHROME_MODE,
+  pdfViewMode: DEFAULT_PDF_VIEW_MODE,
+  pdfCoverAlone: DEFAULT_PDF_COVER_ALONE,
+  pdfRotationDeg: DEFAULT_PDF_ROTATION_DEG,
+  pdfPageRotations: DEFAULT_PDF_PAGE_ROTATIONS,
   updatedAt: 0,
 };
 
@@ -39,6 +75,8 @@ export const MIN_LINE_HEIGHT = 1.35;
 export const MAX_LINE_HEIGHT = 2.1;
 export const MIN_PARAGRAPH_SPACING_EM = 0.0;
 export const MAX_PARAGRAPH_SPACING_EM = 1.2;
+export const MIN_DAILY_GOAL_MINUTES = 5;
+export const MAX_DAILY_GOAL_MINUTES = 480;
 
 export function makeBookSettingsScope(bookId: string): string {
   return `book:${bookId}`;
@@ -68,6 +106,11 @@ function clampParagraphSpacing(value: number): number {
   );
 }
 
+function clampDailyGoal(value: number): number {
+  const safe = Number.isFinite(value) ? Math.round(value) : DEFAULT_DAILY_GOAL_MINUTES;
+  return Math.max(MIN_DAILY_GOAL_MINUTES, Math.min(MAX_DAILY_GOAL_MINUTES, safe));
+}
+
 const SLIDER_DEBOUNCE_MS = 160;
 const CONTINUOUS_PATCH_KEYS = new Set<keyof ReaderSettingsPatch>([
   'fontScale',
@@ -87,26 +130,51 @@ let persistSeq = 0;
 let persistDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPersist: {
   scope: string;
+  format: BookFormat | null;
   patch: ReaderSettingsPatch;
   waiters: Array<(s: ReaderSettings) => void>;
 } | null = null;
 
 /**
- * Combines global appearance theme/EPUB defaults with a PDF book's per-book view overrides.
+ * Combines global appearance/workspace settings with per-book layout overrides
+ * for either PDF or EPUB books.
  */
-function mergeGlobalAndPdfBookSettings(
+export function mergeGlobalAndBookSettings(
   globalSettings: ReaderSettings,
   bookRow: ReaderSettings,
   bookScope: string,
+  format: BookFormat,
 ): ReaderSettings {
+  if (format === 'pdf') {
+    return {
+      ...globalSettings,
+      scope: bookScope,
+      fontScale: bookRow.fontScale,
+      maxWidthPx: bookRow.maxWidthPx,
+      pdfWidthMode: bookRow.pdfWidthMode,
+      pdfTrimMargins: bookRow.pdfTrimMargins,
+      pdfDarkStyle: bookRow.pdfDarkStyle,
+      pdfViewMode: bookRow.pdfViewMode ?? DEFAULT_PDF_VIEW_MODE,
+      pdfCoverAlone: bookRow.pdfCoverAlone ?? DEFAULT_PDF_COVER_ALONE,
+      pdfRotationDeg: bookRow.pdfRotationDeg ?? DEFAULT_PDF_ROTATION_DEG,
+      pdfPageRotations: bookRow.pdfPageRotations ?? DEFAULT_PDF_PAGE_ROTATIONS,
+      updatedAt: Math.max(globalSettings.updatedAt, bookRow.updatedAt),
+    };
+  }
+
   return {
     ...globalSettings,
     scope: bookScope,
     fontScale: bookRow.fontScale,
     maxWidthPx: bookRow.maxWidthPx,
-    pdfWidthMode: bookRow.pdfWidthMode,
-    pdfTrimMargins: bookRow.pdfTrimMargins,
-    pdfDarkStyle: bookRow.pdfDarkStyle,
+    epubWidthMode: bookRow.epubWidthMode,
+    epubFlowMode: bookRow.epubFlowMode,
+    epubColumnMode: bookRow.epubColumnMode,
+    lineHeight: bookRow.lineHeight,
+    paragraphSpacingEm: bookRow.paragraphSpacingEm,
+    proseFontFamily: bookRow.proseFontFamily ?? DEFAULT_PROSE_FONT_FAMILY,
+    fontWeightBoost: bookRow.fontWeightBoost ?? DEFAULT_FONT_WEIGHT_BOOST,
+    proseAlign: bookRow.proseAlign ?? DEFAULT_PROSE_ALIGN,
     updatedAt: Math.max(globalSettings.updatedAt, bookRow.updatedAt),
   };
 }
@@ -115,10 +183,12 @@ export interface SettingsState {
   settings: ReaderSettings;
   globalSettings: ReaderSettings;
   activeScope: string;
+  activeBookFormat: BookFormat | null;
   loaded: boolean;
   error: string | null;
 
   loadSettings: () => Promise<ReaderSettings>;
+  loadBookSettings: (bookId: string, format: BookFormat) => Promise<ReaderSettings>;
   loadBookPdfSettings: (bookId: string) => Promise<ReaderSettings>;
   restoreGlobalSettings: () => void;
   flushPendingSettings: () => Promise<void>;
@@ -137,6 +207,20 @@ export interface SettingsState {
   toggleWidthModeForFormat: (format: BookFormat) => Promise<ReaderSettings>;
   setPdfTrimMargins: (enabled: boolean) => Promise<ReaderSettings>;
   setPdfDarkStyle: (style: PdfDarkStyle) => Promise<ReaderSettings>;
+  setEpubFlowMode: (mode: EpubFlowMode) => Promise<ReaderSettings>;
+  setEpubColumnMode: (mode: EpubColumnMode) => Promise<ReaderSettings>;
+  setTocDocked: (docked: boolean) => Promise<ReaderSettings>;
+  setAiDocked: (docked: boolean) => Promise<ReaderSettings>;
+  setLibraryViewMode: (mode: LibraryViewMode) => Promise<ReaderSettings>;
+  setDailyGoalMinutes: (minutes: number) => Promise<ReaderSettings>;
+  setProseFontFamily: (family: ProseFontFamily) => Promise<ReaderSettings>;
+  setFontWeightBoost: (boost: FontWeightBoost) => Promise<ReaderSettings>;
+  setProseAlign: (align: ProseAlign) => Promise<ReaderSettings>;
+  setRunningChromeMode: (mode: RunningChromeMode) => Promise<ReaderSettings>;
+  setPdfViewMode: (mode: PdfViewMode) => Promise<ReaderSettings>;
+  setPdfCoverAlone: (alone: boolean) => Promise<ReaderSettings>;
+  setPdfRotationDeg: (deg: number) => Promise<ReaderSettings>;
+  setPdfPageRotations: (rotationsJson: string) => Promise<ReaderSettings>;
   resetToPublisherDefault: () => Promise<ReaderSettings>;
 }
 
@@ -144,6 +228,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: DEFAULT_READER_SETTINGS,
   globalSettings: DEFAULT_READER_SETTINGS,
   activeScope: 'global',
+  activeBookFormat: null,
   loaded: false,
   error: null,
 
@@ -159,7 +244,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         ...raw,
         scope: 'global',
       };
-      const isGlobalActive = get().activeScope === 'global';
+      const { activeScope, activeBookFormat } = get();
+      const isGlobalActive = activeScope === 'global' || !activeBookFormat;
       set({
         globalSettings,
         settings: isGlobalActive
@@ -168,6 +254,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
               ...get().settings,
               theme: globalSettings.theme,
               customBgColor: globalSettings.customBgColor,
+              tocDocked: globalSettings.tocDocked,
+              aiDocked: globalSettings.aiDocked,
+              libraryViewMode: globalSettings.libraryViewMode,
+              dailyGoalMinutes: globalSettings.dailyGoalMinutes,
+              runningChromeMode: globalSettings.runningChromeMode,
             },
         loaded: true,
         error: null,
@@ -180,31 +271,59 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
-  loadBookPdfSettings: async (bookId: string) => {
+  loadBookSettings: async (bookId: string, format: BookFormat) => {
     const scope = makeBookSettingsScope(bookId);
     const globalSettings = get().globalSettings;
+    const defaultBookRow: ReaderSettings =
+      format === 'pdf'
+        ? {
+            ...DEFAULT_READER_SETTINGS,
+            pdfDarkStyle: globalSettings.pdfDarkStyle,
+          }
+        : {
+            ...DEFAULT_READER_SETTINGS,
+            fontScale: globalSettings.fontScale,
+            maxWidthPx: globalSettings.maxWidthPx,
+            epubWidthMode: globalSettings.epubWidthMode,
+            epubFlowMode: globalSettings.epubFlowMode,
+            epubColumnMode: globalSettings.epubColumnMode,
+            lineHeight: globalSettings.lineHeight,
+            paragraphSpacingEm: globalSettings.paragraphSpacingEm,
+          };
+
     if (!isTauriEnv()) {
-      const merged: ReaderSettings = { ...globalSettings, scope };
-      set({ activeScope: scope, settings: merged, error: null });
+      const merged = mergeGlobalAndBookSettings(globalSettings, defaultBookRow, scope, format);
+      set({ activeScope: scope, activeBookFormat: format, settings: merged, error: null });
       return merged;
     }
+
     try {
       const raw = await ipc.getSettings(scope);
-      const bookRow: ReaderSettings = { ...DEFAULT_READER_SETTINGS, ...raw };
-      const merged = mergeGlobalAndPdfBookSettings(globalSettings, bookRow, scope);
-      set({ activeScope: scope, settings: merged, error: null });
+      const hasDedicatedBookRow = raw.scope === scope;
+      const bookRow: ReaderSettings = hasDedicatedBookRow
+        ? { ...DEFAULT_READER_SETTINGS, ...raw }
+        : {
+            ...defaultBookRow,
+            ...(format === 'pdf'
+              ? { pdfDarkStyle: raw.pdfDarkStyle ?? globalSettings.pdfDarkStyle }
+              : {}),
+          };
+      const merged = mergeGlobalAndBookSettings(globalSettings, bookRow, scope, format);
+      set({ activeScope: scope, activeBookFormat: format, settings: merged, error: null });
       return merged;
     } catch (err) {
       const msg = isIpcError(err) ? `${err.code}: ${err.message}` : String(err);
-      const fallback: ReaderSettings = { ...globalSettings, scope };
-      set({ activeScope: scope, settings: fallback, error: msg });
+      const fallback = mergeGlobalAndBookSettings(globalSettings, defaultBookRow, scope, format);
+      set({ activeScope: scope, activeBookFormat: format, settings: fallback, error: msg });
       return fallback;
     }
   },
 
+  loadBookPdfSettings: (bookId: string) => get().loadBookSettings(bookId, 'pdf'),
+
   restoreGlobalSettings: () => {
     const globalSettings = get().globalSettings;
-    set({ activeScope: 'global', settings: globalSettings });
+    set({ activeScope: 'global', activeBookFormat: null, settings: globalSettings });
   },
 
   flushPendingSettings: async () => {
@@ -216,8 +335,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     pendingPersist = null;
     if (!pending) return;
 
-    const { scope, patch, waiters } = pending;
-    const isBookScope = scope.startsWith('book:');
+    const { scope, format, patch, waiters } = pending;
+    const isBookScope = scope.startsWith('book:') && format !== null;
     const reqSeq = persistSeq;
     const currentSettings = get().settings;
     const currentGlobal = get().globalSettings;
@@ -228,21 +347,39 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
 
     const hasGlobalField =
+      !isBookScope ||
       patch.theme !== undefined ||
       patch.customBgColor !== undefined ||
-      patch.epubWidthMode !== undefined ||
-      patch.lineHeight !== undefined ||
-      patch.paragraphSpacingEm !== undefined ||
-      !isBookScope;
+      patch.tocDocked !== undefined ||
+      patch.aiDocked !== undefined ||
+      patch.libraryViewMode !== undefined ||
+      patch.dailyGoalMinutes !== undefined ||
+      patch.runningChromeMode !== undefined;
 
-    const hasBookPdfField =
+    const hasBookField =
       isBookScope &&
-      (patch.fontScale !== undefined ||
-        patch.maxWidthPx !== undefined ||
-        patch.pdfWidthMode !== undefined ||
-        patch.pdfTrimMargins !== undefined ||
-        patch.pdfDarkStyle !== undefined ||
-        patch.widthMode !== undefined);
+      (format === 'pdf'
+        ? patch.fontScale !== undefined ||
+          patch.maxWidthPx !== undefined ||
+          patch.pdfWidthMode !== undefined ||
+          patch.pdfTrimMargins !== undefined ||
+          patch.pdfDarkStyle !== undefined ||
+          patch.pdfViewMode !== undefined ||
+          patch.pdfCoverAlone !== undefined ||
+          patch.pdfRotationDeg !== undefined ||
+          patch.pdfPageRotations !== undefined ||
+          patch.widthMode !== undefined
+        : patch.fontScale !== undefined ||
+          patch.maxWidthPx !== undefined ||
+          patch.epubWidthMode !== undefined ||
+          patch.epubFlowMode !== undefined ||
+          patch.epubColumnMode !== undefined ||
+          patch.lineHeight !== undefined ||
+          patch.paragraphSpacingEm !== undefined ||
+          patch.proseFontFamily !== undefined ||
+          patch.fontWeightBoost !== undefined ||
+          patch.proseAlign !== undefined ||
+          patch.widthMode !== undefined);
 
     try {
       let persistedGlobal = currentGlobal;
@@ -251,39 +388,74 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
           scope: 'global',
           theme: patch.theme,
           customBgColor: patch.customBgColor,
-          epubWidthMode: patch.epubWidthMode,
-          lineHeight: patch.lineHeight,
-          paragraphSpacingEm: patch.paragraphSpacingEm,
+          tocDocked: patch.tocDocked,
+          aiDocked: patch.aiDocked,
+          libraryViewMode: patch.libraryViewMode,
+          dailyGoalMinutes: patch.dailyGoalMinutes,
+          runningChromeMode: patch.runningChromeMode,
           ...(isBookScope
             ? {}
             : {
                 fontScale: patch.fontScale,
                 maxWidthPx: patch.maxWidthPx,
                 widthMode: patch.widthMode,
+                epubWidthMode: patch.epubWidthMode,
                 pdfWidthMode: patch.pdfWidthMode,
+                lineHeight: patch.lineHeight,
+                paragraphSpacingEm: patch.paragraphSpacingEm,
                 pdfTrimMargins: patch.pdfTrimMargins,
                 pdfDarkStyle: patch.pdfDarkStyle,
+                epubFlowMode: patch.epubFlowMode,
+                epubColumnMode: patch.epubColumnMode,
+                proseFontFamily: patch.proseFontFamily,
+                fontWeightBoost: patch.fontWeightBoost,
+                proseAlign: patch.proseAlign,
+                pdfViewMode: patch.pdfViewMode,
+                pdfCoverAlone: patch.pdfCoverAlone,
+                pdfRotationDeg: patch.pdfRotationDeg,
+                pdfPageRotations: patch.pdfPageRotations,
               }),
         });
         persistedGlobal = { ...DEFAULT_READER_SETTINGS, ...gRaw, scope: 'global' };
       }
 
-      if (hasBookPdfField) {
-        const bRaw = await ipc.updateSettings({
-          scope,
-          fontScale: patch.fontScale,
-          maxWidthPx: patch.maxWidthPx,
-          widthMode: patch.widthMode,
-          pdfWidthMode: patch.pdfWidthMode,
-          pdfTrimMargins: patch.pdfTrimMargins,
-          pdfDarkStyle: patch.pdfDarkStyle,
-        });
-        const merged = mergeGlobalAndPdfBookSettings(
+      if (hasBookField && format) {
+        const bRaw = await ipc.updateSettings(
+          format === 'pdf'
+            ? {
+                scope,
+                fontScale: patch.fontScale,
+                maxWidthPx: patch.maxWidthPx,
+                widthMode: patch.widthMode,
+                pdfWidthMode: patch.pdfWidthMode,
+                pdfTrimMargins: patch.pdfTrimMargins,
+                pdfDarkStyle: patch.pdfDarkStyle,
+                pdfViewMode: patch.pdfViewMode,
+                pdfCoverAlone: patch.pdfCoverAlone,
+                pdfRotationDeg: patch.pdfRotationDeg,
+                pdfPageRotations: patch.pdfPageRotations,
+              }
+            : {
+                scope,
+                fontScale: patch.fontScale,
+                maxWidthPx: patch.maxWidthPx,
+                widthMode: patch.widthMode,
+                epubWidthMode: patch.epubWidthMode,
+                epubFlowMode: patch.epubFlowMode,
+                epubColumnMode: patch.epubColumnMode,
+                lineHeight: patch.lineHeight,
+                paragraphSpacingEm: patch.paragraphSpacingEm,
+                proseFontFamily: patch.proseFontFamily,
+                fontWeightBoost: patch.fontWeightBoost,
+                proseAlign: patch.proseAlign,
+              },
+        );
+        const merged = mergeGlobalAndBookSettings(
           persistedGlobal,
           { ...DEFAULT_READER_SETTINGS, ...bRaw },
           scope,
+          format,
         );
-        // Drop stale IPC response if a newer slider/setting update was issued in-flight
         if (reqSeq === persistSeq && get().activeScope === scope) {
           set({ settings: merged, globalSettings: persistedGlobal, error: null });
         }
@@ -291,9 +463,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         return;
       }
 
-      const finalSettings = isBookScope
-        ? mergeGlobalAndPdfBookSettings(persistedGlobal, currentSettings, scope)
-        : persistedGlobal;
+      const finalSettings =
+        isBookScope && format
+          ? mergeGlobalAndBookSettings(persistedGlobal, currentSettings, scope, format)
+          : persistedGlobal;
       if (reqSeq === persistSeq) {
         set({
           settings: get().activeScope === scope ? finalSettings : get().settings,
@@ -315,7 +488,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const prev = get().settings;
     const prevGlobal = get().globalSettings;
     const activeScope = get().activeScope;
-    const isBookScope = activeScope.startsWith('book:');
+    const activeBookFormat = get().activeBookFormat;
+    const isBookScope = activeScope.startsWith('book:') && activeBookFormat !== null;
 
     const nextFontScale =
       patch.fontScale !== undefined ? clampFontScale(patch.fontScale) : prev.fontScale;
@@ -327,6 +501,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       patch.paragraphSpacingEm !== undefined
         ? clampParagraphSpacing(patch.paragraphSpacingEm)
         : prev.paragraphSpacingEm;
+    const nextDailyGoal =
+      patch.dailyGoalMinutes !== undefined
+        ? clampDailyGoal(patch.dailyGoalMinutes)
+        : prev.dailyGoalMinutes;
 
     const normalizedPatch: ReaderSettingsPatch = {
       ...patch,
@@ -337,6 +515,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       ...(patch.paragraphSpacingEm !== undefined
         ? { paragraphSpacingEm: nextParagraphSpacing }
         : {}),
+      ...(patch.dailyGoalMinutes !== undefined ? { dailyGoalMinutes: nextDailyGoal } : {}),
     };
 
     const optimistic: ReaderSettings = {
@@ -352,38 +531,67 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       paragraphSpacingEm: nextParagraphSpacing,
       pdfTrimMargins: normalizedPatch.pdfTrimMargins ?? prev.pdfTrimMargins,
       pdfDarkStyle: normalizedPatch.pdfDarkStyle ?? prev.pdfDarkStyle,
+      epubFlowMode: normalizedPatch.epubFlowMode ?? prev.epubFlowMode,
+      epubColumnMode: normalizedPatch.epubColumnMode ?? prev.epubColumnMode,
+      tocDocked: normalizedPatch.tocDocked ?? prev.tocDocked,
+      aiDocked: normalizedPatch.aiDocked ?? prev.aiDocked,
+      libraryViewMode: normalizedPatch.libraryViewMode ?? prev.libraryViewMode,
+      dailyGoalMinutes: nextDailyGoal,
+      proseFontFamily: normalizedPatch.proseFontFamily ?? prev.proseFontFamily,
+      fontWeightBoost: normalizedPatch.fontWeightBoost ?? prev.fontWeightBoost,
+      proseAlign: normalizedPatch.proseAlign ?? prev.proseAlign,
+      runningChromeMode: normalizedPatch.runningChromeMode ?? prev.runningChromeMode,
+      pdfViewMode: normalizedPatch.pdfViewMode ?? prev.pdfViewMode,
+      pdfCoverAlone: normalizedPatch.pdfCoverAlone ?? prev.pdfCoverAlone,
+      pdfRotationDeg: normalizedPatch.pdfRotationDeg ?? prev.pdfRotationDeg,
+      pdfPageRotations: normalizedPatch.pdfPageRotations ?? prev.pdfPageRotations,
       updatedAt: Date.now(),
     };
 
     const hasGlobalField =
+      !isBookScope ||
       normalizedPatch.theme !== undefined ||
       normalizedPatch.customBgColor !== undefined ||
-      normalizedPatch.epubWidthMode !== undefined ||
-      normalizedPatch.lineHeight !== undefined ||
-      normalizedPatch.paragraphSpacingEm !== undefined ||
-      !isBookScope;
+      normalizedPatch.tocDocked !== undefined ||
+      normalizedPatch.aiDocked !== undefined ||
+      normalizedPatch.libraryViewMode !== undefined ||
+      normalizedPatch.dailyGoalMinutes !== undefined ||
+      normalizedPatch.runningChromeMode !== undefined;
 
     const nextGlobal: ReaderSettings = hasGlobalField
       ? {
           ...prevGlobal,
           theme: normalizedPatch.theme ?? prevGlobal.theme,
           customBgColor: normalizedPatch.customBgColor ?? prevGlobal.customBgColor,
-          epubWidthMode: normalizedPatch.epubWidthMode ?? prevGlobal.epubWidthMode,
-          lineHeight:
-            normalizedPatch.lineHeight !== undefined ? nextLineHeight : prevGlobal.lineHeight,
-          paragraphSpacingEm:
-            normalizedPatch.paragraphSpacingEm !== undefined
-              ? nextParagraphSpacing
-              : prevGlobal.paragraphSpacingEm,
+          tocDocked: normalizedPatch.tocDocked ?? prevGlobal.tocDocked,
+          aiDocked: normalizedPatch.aiDocked ?? prevGlobal.aiDocked,
+          libraryViewMode: normalizedPatch.libraryViewMode ?? prevGlobal.libraryViewMode,
+          runningChromeMode: normalizedPatch.runningChromeMode ?? prevGlobal.runningChromeMode,
+          dailyGoalMinutes:
+            normalizedPatch.dailyGoalMinutes !== undefined
+              ? nextDailyGoal
+              : prevGlobal.dailyGoalMinutes,
           ...(isBookScope
             ? {}
             : {
                 fontScale: nextFontScale,
                 maxWidthPx: nextMaxWidthPx,
                 widthMode: normalizedPatch.widthMode ?? prevGlobal.widthMode,
+                epubWidthMode: normalizedPatch.epubWidthMode ?? prevGlobal.epubWidthMode,
                 pdfWidthMode: normalizedPatch.pdfWidthMode ?? prevGlobal.pdfWidthMode,
+                lineHeight: nextLineHeight,
+                paragraphSpacingEm: nextParagraphSpacing,
                 pdfTrimMargins: normalizedPatch.pdfTrimMargins ?? prevGlobal.pdfTrimMargins,
                 pdfDarkStyle: normalizedPatch.pdfDarkStyle ?? prevGlobal.pdfDarkStyle,
+                epubFlowMode: normalizedPatch.epubFlowMode ?? prevGlobal.epubFlowMode,
+                epubColumnMode: normalizedPatch.epubColumnMode ?? prevGlobal.epubColumnMode,
+                proseFontFamily: normalizedPatch.proseFontFamily ?? prevGlobal.proseFontFamily,
+                fontWeightBoost: normalizedPatch.fontWeightBoost ?? prevGlobal.fontWeightBoost,
+                proseAlign: normalizedPatch.proseAlign ?? prevGlobal.proseAlign,
+                pdfViewMode: normalizedPatch.pdfViewMode ?? prevGlobal.pdfViewMode,
+                pdfCoverAlone: normalizedPatch.pdfCoverAlone ?? prevGlobal.pdfCoverAlone,
+                pdfRotationDeg: normalizedPatch.pdfRotationDeg ?? prevGlobal.pdfRotationDeg,
+                pdfPageRotations: normalizedPatch.pdfPageRotations ?? prevGlobal.pdfPageRotations,
               }),
           updatedAt: Date.now(),
         }
@@ -407,6 +615,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       } else {
         pendingPersist = {
           scope: activeScope,
+          format: activeBookFormat,
           patch: { ...normalizedPatch },
           waiters: [resolve],
         };
@@ -453,7 +662,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   setWidthModeForFormat: (format, widthMode) =>
     format === 'pdf'
-      ? get().updateSettings({ pdfWidthMode: widthMode })
+      ? get().updateSettings({ pdfWidthMode: widthMode, fontScale: 100 })
       : get().updateSettings({ epubWidthMode: widthMode }),
 
   toggleWidthMode: () => {
@@ -477,6 +686,39 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   setPdfDarkStyle: (style) => get().updateSettings({ pdfDarkStyle: style }),
 
+  setEpubFlowMode: (mode) => get().updateSettings({ epubFlowMode: mode }),
+
+  setEpubColumnMode: (mode) => get().updateSettings({ epubColumnMode: mode }),
+
+  setTocDocked: (docked) => get().updateSettings({ tocDocked: docked }),
+
+  setAiDocked: (docked) => get().updateSettings({ aiDocked: docked }),
+
+  setLibraryViewMode: (mode) => get().updateSettings({ libraryViewMode: mode }),
+
+  setDailyGoalMinutes: (minutes) =>
+    get().updateSettings({ dailyGoalMinutes: clampDailyGoal(minutes) }),
+
+  setProseFontFamily: (family) => get().updateSettings({ proseFontFamily: family }),
+
+  setFontWeightBoost: (boost) => get().updateSettings({ fontWeightBoost: boost }),
+
+  setProseAlign: (align) => get().updateSettings({ proseAlign: align }),
+
+  setRunningChromeMode: (mode) => get().updateSettings({ runningChromeMode: mode }),
+
+  setPdfViewMode: (mode) => get().updateSettings({ pdfViewMode: mode }),
+
+  setPdfCoverAlone: (alone) => get().updateSettings({ pdfCoverAlone: alone }),
+
+  setPdfRotationDeg: (deg) => {
+    const norm = (((Math.round(deg) % 360) + 360) % 360);
+    return get().updateSettings({ pdfRotationDeg: Math.round(norm / 90) * 90 % 360 });
+  },
+
+  setPdfPageRotations: (rotationsJson) =>
+    get().updateSettings({ pdfPageRotations: rotationsJson }),
+
   resetToPublisherDefault: async () => {
     if (persistDebounceTimer !== null) {
       clearTimeout(persistDebounceTimer);
@@ -489,16 +731,51 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     persistSeq += 1;
 
     const activeScope = get().activeScope;
-    const isBookScope = activeScope.startsWith('book:');
+    const activeBookFormat = get().activeBookFormat;
+    const isBookScope = activeScope.startsWith('book:') && activeBookFormat !== null;
+    const prevGlobal = get().globalSettings;
+
+    if (isBookScope && activeBookFormat) {
+      const resetBook = mergeGlobalAndBookSettings(
+        prevGlobal,
+        {
+          ...DEFAULT_READER_SETTINGS,
+          pdfDarkStyle: prevGlobal.pdfDarkStyle,
+        },
+        activeScope,
+        activeBookFormat,
+      );
+      set({ settings: resetBook, error: null });
+      if (!isTauriEnv()) return resetBook;
+      try {
+        const raw = await ipc.resetSettings(activeScope);
+        const merged = mergeGlobalAndBookSettings(
+          prevGlobal,
+          { ...DEFAULT_READER_SETTINGS, ...raw },
+          activeScope,
+          activeBookFormat,
+        );
+        set({ settings: merged, error: null });
+        return merged;
+      } catch (err) {
+        const msg = isIpcError(err) ? `${err.code}: ${err.message}` : String(err);
+        set({ error: msg });
+        return get().settings;
+      }
+    }
+
     const fallbackGlobal: ReaderSettings = {
       ...DEFAULT_READER_SETTINGS,
+      tocDocked: prevGlobal.tocDocked,
+      aiDocked: prevGlobal.aiDocked,
+      libraryViewMode: prevGlobal.libraryViewMode,
+      dailyGoalMinutes: prevGlobal.dailyGoalMinutes,
       updatedAt: Date.now(),
     };
-    const fallback: ReaderSettings = { ...fallbackGlobal, scope: activeScope };
-    set({ settings: fallback, globalSettings: fallbackGlobal, error: null });
+    set({ settings: fallbackGlobal, globalSettings: fallbackGlobal, error: null });
 
     if (!isTauriEnv()) {
-      return fallback;
+      return fallbackGlobal;
     }
 
     try {
@@ -508,16 +785,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         ...resetGlobal,
         scope: 'global',
       };
-      if (isBookScope) {
-        const resetBook = await ipc.resetSettings(activeScope);
-        const merged = mergeGlobalAndPdfBookSettings(
-          mergedGlobal,
-          { ...DEFAULT_READER_SETTINGS, ...resetBook },
-          activeScope,
-        );
-        set({ settings: merged, globalSettings: mergedGlobal, error: null });
-        return merged;
-      }
       set({ settings: mergedGlobal, globalSettings: mergedGlobal, error: null });
       return mergedGlobal;
     } catch (err) {

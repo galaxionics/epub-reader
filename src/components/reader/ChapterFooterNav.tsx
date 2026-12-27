@@ -12,6 +12,7 @@ interface ChapterFooterNavProps {
   onPrev: () => void;
   onNext: () => void;
   onCounterClick?: () => void;
+  counterTitle?: string;
 }
 
 export function ChapterFooterNav({
@@ -23,6 +24,7 @@ export function ChapterFooterNav({
   onPrev,
   onNext,
   onCounterClick,
+  counterTitle = 'Go to Page (Ctrl+G)',
 }: ChapterFooterNavProps) {
   if (totalSections <= 1) return null;
 
@@ -52,7 +54,7 @@ export function ChapterFooterNav({
               type="button"
               className={`${styles.counter} ${styles.counterBtn}`}
               onClick={onCounterClick}
-              title="Go to Page (Ctrl+G)"
+              title={counterTitle}
             >
               {sectionIndex + 1} / {totalSections}
             </button>

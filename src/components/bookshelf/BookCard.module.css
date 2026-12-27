@@ -19,6 +19,34 @@
   transform: scale(0.97);
 }
 
+.cardSelected .coverButton {
+  box-shadow: 0 0 0 2.5px var(--chrome-accent), 0 10px 24px rgba(37, 99, 235, 0.22);
+}
+
+.selectCheck {
+  position: absolute;
+  top: 9px;
+  left: 9px;
+  z-index: 5;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, transform 140ms var(--ease-spring);
+}
+
+.selectCheckActive {
+  background: var(--chrome-accent);
+  border-color: var(--chrome-accent);
+  transform: scale(1.06);
+}
+
 .coverStage {
   position: relative;
 }

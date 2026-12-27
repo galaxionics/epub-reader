@@ -1,7 +1,63 @@
 import type { AiChatMessage } from '../types/ipc';
 
 export type SelectionKind = 'word' | 'phrase' | 'sentence';
-export type AiActionMode = 'translate' | 'explain';
+export type AiActionMode = 'translate' | 'explain' | 'summary';
+
+export interface SelectionAnchorRectSnapshot {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface SelectionHighlightSnapshot {
+  anchor: string;
+  pageNumber: number | null;
+  chapterLabel: string;
+  quote: string;
+  rectsJson?: string | null;
+}
+
+export interface ChapterSummaryPayloadInput {
+  chapterTitle: string;
+  scopeLabel: string;
+  scopeKey: string;
+  text: string;
+  anchor: string;
+  pageNumber: number | null;
+}
+
+export function isLikelyVisionModelClient(model: string): boolean {
+  const m = (model || '').toLowerCase();
+  return [
+    'gpt-4o',
+    'gpt-4.1',
+    'gpt-5',
+    'gemini',
+    'claude-3',
+    'claude-4',
+    'claude-sonnet',
+    'claude-opus',
+    'vl',
+    'vision',
+    'llava',
+    'pixtral',
+    'minicpm-v',
+    'internvl',
+    'glm-4v',
+    'moondream',
+  ].some((h) => m.includes(h));
+}
+
+export interface SnapshotContextMeta {
+  pageNumber: number;
+  anchor: string;
+  extractedText: string;
+  contextText: string;
+  rectsJson: string;
+}
 
 export interface SelectionContextInput {
   bookId: string;
@@ -10,6 +66,11 @@ export interface SelectionContextInput {
   selectedText: string;
   context: string;
   targetLang?: string;
+  anchorRect?: SelectionAnchorRectSnapshot | null;
+  highlightDraft?: SelectionHighlightSnapshot | null;
+  isSummaryOnly?: boolean;
+  imageDataUrl?: string | null;
+  snapshotMeta?: SnapshotContextMeta | null;
 }
 
 /**
@@ -116,6 +177,87 @@ export function buildAiCacheKey(params: {
   return `v1:${params.mode}:${fnv1aHex(raw)}`;
 }
 
+/**
+ * Deterministic token-budget sampler for long EPUB chapters / multi-page PDF sections.
+ * Preserves the full text when <= `maxChars`, or extracts an opening + 3 evenly spaced
+ * interior slices + closing summary without splitting words abruptly.
+ */
+export function sampleChapterTextForSummary(rawText: string, maxChars = 14000): string {
+  const normalized = rawText
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (normalized.length <= maxChars) {
+    return normalized;
+  }
+
+  const sep = '\n\n[…]\n\n';
+  const available = Math.max(1200, maxChars - sep.length * 4);
+  const headBudget = Math.floor(available * 0.36);
+  const tailBudget = Math.floor(available * 0.25);
+  const midSliceBudget = Math.floor((available - headBudget - tailBudget) / 3);
+
+  const snapSlice = (start: number, length: number): string => {
+    let s = Math.max(0, Math.min(normalized.length, start));
+    let e = Math.max(s, Math.min(normalized.length, s + length));
+    if (s > 0) {
+      const nextBreak = normalized.indexOf(' ', s);
+      if (nextBreak > s && nextBreak - s < 48) s = nextBreak + 1;
+    }
+    if (e < normalized.length) {
+      const prevBreak = normalized.lastIndexOf(' ', e);
+      if (prevBreak > s && e - prevBreak < 48) e = prevBreak;
+    }
+    return normalized.slice(s, e).trim();
+  };
+
+  const head = snapSlice(0, headBudget);
+  const tail = snapSlice(normalized.length - tailBudget, tailBudget);
+  const middleSpanStart = headBudget;
+  const middleSpanLen = Math.max(0, normalized.length - headBudget - tailBudget);
+
+  const midSlices: string[] = [];
+  if (middleSpanLen > midSliceBudget) {
+    for (let i = 0; i < 3; i++) {
+      const ratio = (i + 0.5) / 3;
+      const center = middleSpanStart + Math.floor(middleSpanLen * ratio);
+      const sliceStart = Math.max(
+        middleSpanStart,
+        Math.min(
+          normalized.length - tailBudget - midSliceBudget,
+          center - Math.floor(midSliceBudget / 2),
+        ),
+      );
+      const piece = snapSlice(sliceStart, midSliceBudget);
+      if (piece) midSlices.push(piece);
+    }
+  }
+
+  const combined = [head, ...midSlices, tail].filter(Boolean).join(sep);
+  return combined.length <= maxChars ? combined : combined.slice(0, maxChars).trimEnd();
+}
+
+export function buildAiChapterCacheKey(params: {
+  bookId: string;
+  model: string;
+  targetLang: string;
+  scopeKey: string;
+  sampledText: string;
+}): string {
+  const cleanText = params.sampledText.replace(/\s+/g, ' ').trim();
+  const fingerprint = `${cleanText.length}:${cleanText.slice(0, 240)}:${cleanText.slice(-240)}`;
+  const raw = [
+    params.bookId,
+    'summary',
+    params.model.trim(),
+    params.targetLang.trim(),
+    params.scopeKey.trim(),
+    fingerprint,
+  ].join('\u001f');
+  return `v1:summary:${fnv1aHex(raw)}`;
+}
+
 // Stable, fixed System Prompts placed first to maximize DeepSeek Context Cache hits (¥0.02–0.04/1M)
 const SYSTEM_PROMPT_TRANSLATE = `你是嵌入在本地电子书阅读器中的精准语境翻译助手，擅长英文计算机技术书、学术论文、社科与文学著作。
 严格要求：
@@ -133,6 +275,14 @@ const SYSTEM_PROMPT_EXPLAIN = `你是嵌入在本地电子书阅读器中的「A
 1. 紧密结合当前书名、章节与上下文语境进行精讲，先用 1-2 句话讲清核心意思，再拆解关键概念、因果逻辑或技术背景；合适时给一个极简直观例子。
 2. 回答精炼有信息密度，优先控制在 250 字以内，使用清晰的 Markdown 排版（短段落或要点列表）。
 3. 严禁空泛套话；若用户继续追问，延续当前书籍上下文直接作答。`;
+
+const SYSTEM_PROMPT_SUMMARY = `你是嵌入在本地电子书阅读器中的高信息密度「AI 章节导读」专家，擅长提炼计算机技术书、学术论文、社科与文学章节脉络。
+严格要求：
+1. 直接输出结构清晰、极度凝练的 Markdown 导读，绝不寒暄或复述指令，总篇幅控制在 320 字以内：
+- **核心主旨**：1-2 句话点透本章/本节解决的核心问题或核心论点。
+- **脉络要点**：3-5 条要点列表，提炼关键机制、论证递进或工程取舍。
+- **关键概念**：列出 2-4 个核心术语（专业术语保留英文原词）并一句话点明作用。
+2. 若用户继续追问，紧扣该章节内容深入解答。`;
 
 function formatContextUserPrompt(
   input: SelectionContextInput,
@@ -185,6 +335,14 @@ export function buildInitialAiMessages(
   input: SelectionContextInput,
   mode: AiActionMode,
 ): { messages: AiChatMessage[]; maxTokens: number; temperature: number } {
+  if (mode === 'summary') {
+    return buildChapterSummaryMessages({
+      bookTitle: input.bookTitle,
+      scopeLabel: input.chapterTitle || input.selectedText || 'Current Section',
+      rawText: input.context || input.selectedText,
+      targetLang: input.targetLang,
+    });
+  }
   const systemContent = mode === 'translate' ? SYSTEM_PROMPT_TRANSLATE : SYSTEM_PROMPT_EXPLAIN;
   const { userPrompt, maxTokens, temperature } = formatContextUserPrompt(input, mode);
   return {
@@ -194,6 +352,42 @@ export function buildInitialAiMessages(
     ],
     maxTokens,
     temperature,
+  };
+}
+
+export function buildChapterSummaryMessages(params: {
+  bookTitle: string;
+  scopeLabel: string;
+  rawText: string;
+  targetLang?: string;
+}): {
+  messages: AiChatMessage[];
+  sampledText: string;
+  maxTokens: number;
+  temperature: number;
+} {
+  const sampledText = sampleChapterTextForSummary(params.rawText, 14000);
+  const targetLangLabel =
+    params.targetLang === 'en'
+      ? 'English'
+      : params.targetLang === 'ja'
+        ? '日本語'
+        : '简体中文';
+  const userPrompt = `书籍：《${params.bookTitle}》
+范围：${params.scopeLabel}
+输出语言：${targetLangLabel}
+章节正文内容：
+"""
+${sampledText}
+"""`;
+  return {
+    messages: [
+      { role: 'system', content: SYSTEM_PROMPT_SUMMARY },
+      { role: 'user', content: userPrompt },
+    ],
+    sampledText,
+    maxTokens: 960,
+    temperature: 0.38,
   };
 }
 

@@ -181,9 +181,10 @@ describe('v2.1 ReaderPage Book-Open Stability Regression', () => {
   it('memoizes ReaderPage onExit in App.tsx and keeps book-open effect free of callback deps', () => {
     const appSrc = readFileSync(resolve(__dirname, '../../App.tsx'), 'utf8');
     expect(appSrc).toContain('const handleExitReader = useCallback(');
-    expect(appSrc).toContain(
-      '<ReaderPage key={currentBook.id} book={currentBook} onExit={handleExitReader} />',
-    );
+    expect(appSrc).toContain('<LazyReaderPage');
+    expect(appSrc).toContain('key={currentBook.id}');
+    expect(appSrc).toContain('book={currentBook}');
+    expect(appSrc).toContain('onExit={handleExitReader}');
 
     const readerSrc = readFileSync(resolve(__dirname, '../../pages/ReaderPage.tsx'), 'utf8');
     const effectDepMatch = readerSrc.match(

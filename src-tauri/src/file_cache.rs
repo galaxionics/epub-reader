@@ -75,6 +75,13 @@ impl BookFileHandleCache {
         }
     }
 
+    /// Drops all cached OS file handles (used before replacing library.db on backup restore).
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.clear();
+        }
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.lock().map(|g| g.len()).unwrap_or(0)

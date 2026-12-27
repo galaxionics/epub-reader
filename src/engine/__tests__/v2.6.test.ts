@@ -30,6 +30,7 @@ function makeBook(overrides: Partial<BookRecord> = {}): BookRecord {
     shelfId: null,
     metadataEdited: false,
     readingStatus: 'unread',
+    totalReadingSeconds: 0,
     ...overrides,
   };
 }
@@ -201,5 +202,107 @@ describe('v2.6 Settings Debounce & Out-of-Order IPC Protection', () => {
     resolveFirst({ ...DEFAULT_READER_SETTINGS, fontScale: 130 });
     await Promise.all([p1, p2, p3, p4]);
     expect(useSettingsStore.getState().settings.fontScale).toBe(140);
+  });
+
+  it('starts new PDFs at clean 100% auto zoom instead of inheriting global EPUB fontScale', async () => {
+    (globalThis as Record<string, unknown>).window = { __TAURI_INTERNALS__: {} };
+
+    const epubGlobal = {
+      ...DEFAULT_READER_SETTINGS,
+      scope: 'global',
+      theme: 'sepia' as const,
+      fontScale: 150,
+      maxWidthPx: 880,
+      pdfWidthMode: 'fit-width' as const,
+      pdfTrimMargins: true,
+      pdfDarkStyle: 'ink' as const,
+    };
+
+    useSettingsStore.setState({
+      settings: epubGlobal,
+      globalSettings: epubGlobal,
+      activeScope: 'global',
+      loaded: true,
+      error: null,
+    });
+
+    // Case 1: New PDF has no dedicated row -> backend falls back to returning scope='global'
+    vi.spyOn(ipc, 'getSettings').mockResolvedValueOnce(epubGlobal);
+    const freshPdf = await useSettingsStore.getState().loadBookPdfSettings('pdf-new');
+    expect(freshPdf.scope).toBe('book:pdf-new');
+    expect(freshPdf.theme).toBe('sepia');
+    expect(freshPdf.fontScale).toBe(100);
+    expect(freshPdf.pdfWidthMode).toBe('auto');
+    expect(freshPdf.maxWidthPx).toBe(720);
+    expect(freshPdf.pdfTrimMargins).toBe(false);
+    expect(freshPdf.pdfDarkStyle).toBe('ink');
+
+    // Case 2: Previously customized PDF has its own row (scope='book:pdf-saved') -> restore it
+    vi.spyOn(ipc, 'getSettings').mockResolvedValueOnce({
+      ...DEFAULT_READER_SETTINGS,
+      scope: 'book:pdf-saved',
+      fontScale: 125,
+      pdfWidthMode: 'fixed',
+      maxWidthPx: 960,
+      pdfTrimMargins: true,
+    });
+    const savedPdf = await useSettingsStore.getState().loadBookPdfSettings('pdf-saved');
+    expect(savedPdf.fontScale).toBe(125);
+    expect(savedPdf.pdfWidthMode).toBe('fixed');
+    expect(savedPdf.maxWidthPx).toBe(960);
+    expect(savedPdf.pdfTrimMargins).toBe(true);
+  });
+
+  it('resets PDF zoom to 100% when switching PDF width mode while preserving EPUB fontScale', async () => {
+    (globalThis as Record<string, unknown>).window = { __TAURI_INTERNALS__: {} };
+
+    // PDF scope currently zoomed to 150% in fit-width mode
+    const pdfState = {
+      ...DEFAULT_READER_SETTINGS,
+      scope: 'book:pdf-1',
+      fontScale: 150,
+      pdfWidthMode: 'fit-width' as const,
+    };
+    useSettingsStore.setState({
+      settings: pdfState,
+      globalSettings: { ...DEFAULT_READER_SETTINGS, fontScale: 150 },
+      activeScope: 'book:pdf-1',
+      loaded: true,
+      error: null,
+    });
+
+    const updateSpy = vi
+      .spyOn(ipc, 'updateSettings')
+      .mockResolvedValueOnce({
+        ...DEFAULT_READER_SETTINGS,
+        scope: 'book:pdf-1',
+        pdfWidthMode: 'auto',
+        fontScale: 100,
+      })
+      .mockResolvedValueOnce({
+        ...DEFAULT_READER_SETTINGS,
+        scope: 'global',
+        epubWidthMode: 'fit-width',
+        fontScale: 150,
+      });
+
+    const afterPdfSwitch = await useSettingsStore.getState().setWidthModeForFormat('pdf', 'auto');
+    expect(afterPdfSwitch.pdfWidthMode).toBe('auto');
+    expect(afterPdfSwitch.fontScale).toBe(100);
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: 'book:pdf-1',
+        pdfWidthMode: 'auto',
+        fontScale: 100,
+      }),
+    );
+
+    // EPUB switching width mode must NOT reset fontScale
+    useSettingsStore.getState().restoreGlobalSettings();
+    const afterEpubSwitch = await useSettingsStore
+      .getState()
+      .setWidthModeForFormat('epub', 'fit-width');
+    expect(afterEpubSwitch.epubWidthMode).toBe('fit-width');
+    expect(afterEpubSwitch.fontScale).toBe(150);
   });
 });

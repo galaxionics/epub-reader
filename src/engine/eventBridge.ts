@@ -1,5 +1,6 @@
 import { extractContextWindow } from './aiPrompts';
 import { CODE_COPY_BTN_CLASS } from './epubFeatures';
+import { sanitizeExternalPdfUrl } from './pdfLinkLayer';
 
 export interface ForwardedKeyEvent {
   key: string;
@@ -36,12 +37,18 @@ export interface ForwardedTextSelection {
 export interface EventBridgeCallbacks {
   onKeyDown?: (event: ForwardedKeyEvent) => void;
   onMouseMove?: (pos: ForwardedPointerPosition) => void;
+  onPointerDown?: (pos: ForwardedPointerPosition) => void;
   onImageClick?: (image: ForwardedImageClick) => void;
   onTextSelectionChange?: (selection: ForwardedTextSelection | null) => void;
+  onUserActivity?: () => void;
+  onWheel?: (deltaY: number, deltaX: number, insideScrollable: boolean) => boolean;
+  onEdgeTap?: (side: 'left' | 'right') => void;
+  onLinkHoverUrl?: (url: string | null) => void;
 }
 
 export interface HostCoordContext {
   getHostOrigin: () => { top: number; left: number };
+  getHostWidth?: () => number;
   getScrollOffset: () => number;
   getTopMargin: () => number;
 }
@@ -260,15 +267,51 @@ function extractEpubSelectionContext(range: Range, selectedText: string): string
   return extractContextWindow(combined, selectedText, 280, 280);
 }
 
+export function computeTightSelectionRect(range: Range): DOMRect | null {
+  if (typeof range.getClientRects === 'function') {
+    const rects = Array.from(range.getClientRects()).filter(
+      (r) => r.width >= 0.5 && r.height >= 0.5,
+    );
+    if (rects.length > 0) {
+      // In 2-column paginated mode a cross-column selection produces rects far apart horizontally.
+      // Anchor the floating toolbar neatly on the first column fragment so it never floats over the gutter.
+      const anchor = rects[0];
+      let minL = anchor.left;
+      let minT = anchor.top;
+      let maxR = anchor.right;
+      let maxB = anchor.bottom;
+      for (let i = 1; i < rects.length; i++) {
+        const r = rects[i];
+        // Stop merging if rect jumps horizontally into a distant column (>240px away vertically resetting)
+        if (Math.abs(r.left - minL) > 220 && r.top < minT - 20) {
+          break;
+        }
+        minL = Math.min(minL, r.left);
+        minT = Math.min(minT, r.top);
+        maxR = Math.max(maxR, r.right);
+        maxB = Math.max(maxB, r.bottom);
+      }
+      return new DOMRect(minL, minT, Math.max(1, maxR - minL), Math.max(1, maxB - minT));
+    }
+  }
+  const fallback = range.getBoundingClientRect();
+  if (!fallback || (fallback.width === 0 && fallback.height === 0)) return null;
+  return fallback;
+}
+
+export type IframeEventBridgeHandle = (() => void) & {
+  refreshSelection: () => void;
+};
+
 /**
  * Attach keyboard, mousemove, figure-click, and text-selection forwarding listeners
- * to a loaded chapter iframe Document. Returns a cleanup function to detach listeners.
+ * to a loaded chapter iframe Document. Returns a cleanup function (with `.refreshSelection()`).
  */
 export function attachIframeEventBridge(
   doc: Document,
   ctx: HostCoordContext,
   callbacks: EventBridgeCallbacks,
-): () => void {
+): IframeEventBridgeHandle {
   let isPointerDown = false;
   let selectionTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -288,8 +331,8 @@ export function attachIframeEventBridge(
 
     try {
       const range = sel.getRangeAt(0);
-      const localRect = range.getBoundingClientRect();
-      if (!localRect || (localRect.width === 0 && localRect.height === 0)) {
+      const localRect = computeTightSelectionRect(range);
+      if (!localRect) {
         callbacks.onTextSelectionChange(null);
         return;
       }
@@ -324,8 +367,22 @@ export function attachIframeEventBridge(
     }, delayMs);
   };
 
-  const handleMouseDown = () => {
+  let lastActivityTs = 0;
+  const emitActivity = () => {
+    if (!callbacks.onUserActivity) return;
+    const now = performance.now();
+    if (now - lastActivityTs < 800) return;
+    lastActivityTs = now;
+    callbacks.onUserActivity();
+  };
+
+  const handleMouseDown = (e: MouseEvent) => {
     isPointerDown = true;
+    emitActivity();
+    if (callbacks.onPointerDown) {
+      const pos = translateIframePointerToHost(doc, e.clientX, e.clientY, ctx);
+      callbacks.onPointerDown(pos);
+    }
     callbacks.onTextSelectionChange?.(null);
   };
 
@@ -342,6 +399,7 @@ export function attachIframeEventBridge(
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isEditableTarget(e.target)) return;
+    emitActivity();
 
     const sel = doc.defaultView?.getSelection?.();
     const hasTextSelection = Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
@@ -365,40 +423,138 @@ export function attachIframeEventBridge(
     // Light throttle (~30fps) so mouse movement inside long chapters stays zero-jank
     if (now - lastMoveTs < 32) return;
     lastMoveTs = now;
+    emitActivity();
 
     const pos = translateIframePointerToHost(doc, e.clientX, e.clientY, ctx);
     callbacks.onMouseMove?.(pos);
   };
 
+  const isInsideInteractiveOrCode = (target: EventTarget | null): boolean => {
+    let cur = target as ElementLike | null;
+    let steps = 0;
+    while (cur && steps < 10) {
+      steps++;
+      if (cur.nodeType === 1 && typeof cur.tagName === 'string') {
+        const tag = cur.tagName.toUpperCase();
+        if (
+          tag === 'A' ||
+          tag === 'BUTTON' ||
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          tag === 'PRE' ||
+          tag === 'TABLE' ||
+          tag === 'SUMMARY'
+        ) {
+          return true;
+        }
+      }
+      cur = cur.parentElement ?? null;
+    }
+    return false;
+  };
+
+  const handleWheel = (e: WheelEvent) => {
+    emitActivity();
+    if (!callbacks.onWheel) return;
+    const insideScrollable = isInsideInteractiveOrCode(e.target);
+    const consumed = callbacks.onWheel(e.deltaY, e.deltaX, insideScrollable);
+    if (consumed) {
+      e.preventDefault();
+    }
+  };
+
   const handleClick = (e: MouseEvent) => {
     if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    emitActivity();
     const sel = doc.defaultView?.getSelection?.();
     if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
 
     const image = extractClickedBlockFigure(e.target);
-    if (!image) return;
-    e.preventDefault();
-    e.stopPropagation();
-    callbacks.onImageClick?.(image);
+    if (image) {
+      e.preventDefault();
+      e.stopPropagation();
+      callbacks.onImageClick?.(image);
+      return;
+    }
+
+    if (callbacks.onEdgeTap && !isInsideInteractiveOrCode(e.target)) {
+      const hostPos = translateIframePointerToHost(doc, e.clientX, e.clientY, ctx);
+      const origin = ctx.getHostOrigin();
+      const width = ctx.getHostWidth?.() ?? window.innerWidth;
+      if (width > 240) {
+        const relX = hostPos.clientX - origin.left;
+        const edgeBand = Math.max(48, Math.min(110, width * 0.09));
+        if (relX <= edgeBand) {
+          callbacks.onEdgeTap('left');
+        } else if (relX >= width - edgeBand) {
+          callbacks.onEdgeTap('right');
+        }
+      }
+    }
+  };
+
+  let lastHoveredExternalUrl: string | null = null;
+  const emitHoveredExternalUrl = (nextUrl: string | null) => {
+    if (!callbacks.onLinkHoverUrl || nextUrl === lastHoveredExternalUrl) return;
+    lastHoveredExternalUrl = nextUrl;
+    callbacks.onLinkHoverUrl(nextUrl);
+  };
+
+  const resolveExternalHrefFromTarget = (target: EventTarget | null): string | null => {
+    let cur = target as ElementLike | null;
+    let steps = 0;
+    while (cur && steps < 10) {
+      steps++;
+      if (cur.nodeType === 1 && typeof cur.tagName === 'string' && cur.tagName.toUpperCase() === 'A') {
+        return sanitizeExternalPdfUrl(cur.getAttribute?.('href') ?? null);
+      }
+      cur = cur.parentElement ?? null;
+    }
+    return null;
+  };
+
+  const handleMouseOver = (e: MouseEvent) => {
+    if (!callbacks.onLinkHoverUrl) return;
+    emitHoveredExternalUrl(resolveExternalHrefFromTarget(e.target));
+  };
+
+  const handleMouseLeave = () => {
+    emitHoveredExternalUrl(null);
   };
 
   doc.addEventListener('keydown', handleKeyDown);
   doc.addEventListener('mousemove', handleMouseMove, { passive: true });
+  doc.addEventListener('mouseover', handleMouseOver, { passive: true });
+  doc.addEventListener('mouseleave', handleMouseLeave, { passive: true });
   doc.addEventListener('click', handleClick);
   doc.addEventListener('mousedown', handleMouseDown);
   doc.addEventListener('mouseup', handleMouseUp);
   doc.addEventListener('selectionchange', handleSelectionChange);
+  doc.addEventListener('wheel', handleWheel, { passive: false });
 
-  return () => {
+  const detach = (() => {
     if (selectionTimer !== null) {
       clearTimeout(selectionTimer);
       selectionTimer = null;
     }
+    emitHoveredExternalUrl(null);
     doc.removeEventListener('keydown', handleKeyDown);
     doc.removeEventListener('mousemove', handleMouseMove);
+    doc.removeEventListener('mouseover', handleMouseOver);
+    doc.removeEventListener('mouseleave', handleMouseLeave);
     doc.removeEventListener('click', handleClick);
     doc.removeEventListener('mousedown', handleMouseDown);
     doc.removeEventListener('mouseup', handleMouseUp);
     doc.removeEventListener('selectionchange', handleSelectionChange);
+    doc.removeEventListener('wheel', handleWheel);
+  }) as IframeEventBridgeHandle;
+
+  detach.refreshSelection = () => {
+    if (!isPointerDown) {
+      emitSelection();
+    }
   };
+
+  return detach;
 }

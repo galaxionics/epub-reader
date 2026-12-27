@@ -63,6 +63,10 @@ export function AiSettingsModal() {
   const [targetLang, setTargetLang] = useState(config.targetLang);
   const [thinkingMode, setThinkingMode] = useState(config.thinkingMode);
   const [autoTranslate, setAutoTranslate] = useState(config.autoTranslate);
+  const [visionBaseUrl, setVisionBaseUrl] = useState(config.visionBaseUrl ?? '');
+  const [visionApiKey, setVisionApiKey] = useState(config.visionApiKey ?? '');
+  const [visionModel, setVisionModel] = useState(config.visionModel ?? '');
+  const [showVision, setShowVision] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
 
@@ -74,6 +78,10 @@ export function AiSettingsModal() {
     setTargetLang(config.targetLang);
     setThinkingMode(config.thinkingMode);
     setAutoTranslate(config.autoTranslate);
+    setVisionBaseUrl(config.visionBaseUrl ?? '');
+    setVisionApiKey(config.visionApiKey ?? '');
+    setVisionModel(config.visionModel ?? '');
+    setShowVision(Boolean(config.visionModel?.trim()));
     setSavedFeedback(false);
   }, [open, config]);
 
@@ -98,6 +106,9 @@ export function AiSettingsModal() {
       targetLang,
       thinkingMode,
       autoTranslate,
+      visionBaseUrl: visionBaseUrl.trim(),
+      visionApiKey: visionApiKey.trim(),
+      visionModel: visionModel.trim(),
     });
     setSavedFeedback(true);
     setTimeout(() => setSavedFeedback(false), 1800);
@@ -117,6 +128,8 @@ export function AiSettingsModal() {
   };
 
   const totalTokens = usage.promptTokens + usage.completionTokens;
+  const starredCount = usage.starredEntries ?? 0;
+  const unstarredCacheCount = Math.max(0, usage.cachedEntries - starredCount);
   const cacheHitRate =
     usage.promptTokens > 0
       ? Math.round((usage.promptCacheHitTokens / usage.promptTokens) * 100)
@@ -127,6 +140,7 @@ export function AiSettingsModal() {
       {open && (
         <m.div
           className={styles.overlay}
+          data-ai-settings-modal="true"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1, transition: { duration: 0.16 } }}
           exit={{ opacity: 0, transition: { duration: 0.14 } }}
@@ -275,6 +289,53 @@ export function AiSettingsModal() {
                 </div>
               </div>
 
+              <div className={styles.fieldGroup}>
+                <button
+                  type="button"
+                  className={styles.secondaryBtn}
+                  style={{ width: 'fit-content', fontSize: 11.5, padding: '5px 10px' }}
+                  onClick={() => setShowVision((v) => !v)}
+                >
+                  {showVision
+                    ? 'Hide Vision Model (PDF Snapshots)'
+                    : 'Configure Optional Vision Model (for PDF Diagram/Formula Snapshots)'}
+                </button>
+                {showVision && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                    <span className={styles.labelHint}>
+                      Used only when asking AI about a PDF area snapshot (Alt+X). When empty, text-only models automatically analyze extracted text & context.
+                    </span>
+                    <div className={styles.twoCol}>
+                      <input
+                        type="text"
+                        className={styles.input}
+                        value={visionBaseUrl}
+                        onChange={(e) => setVisionBaseUrl(e.target.value)}
+                        placeholder="Vision Base URL (e.g. OpenAI / Gemini / Ollama)"
+                        spellCheck={false}
+                      />
+                      <input
+                        type="text"
+                        className={styles.input}
+                        value={visionModel}
+                        onChange={(e) => setVisionModel(e.target.value)}
+                        placeholder="Vision Model (e.g. gpt-4o-mini, gemini-2.5-flash)"
+                        spellCheck={false}
+                      />
+                    </div>
+                    <input
+                      type="password"
+                      className={styles.input}
+                      value={visionApiKey}
+                      onChange={(e) => setVisionApiKey(e.target.value)}
+                      placeholder="Vision API Key (optional — falls back to main key)"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </div>
+                )}
+              </div>
+
               <div className={styles.actionRow}>
                 <button
                   type="button"
@@ -316,11 +377,19 @@ export function AiSettingsModal() {
                     <button
                       type="button"
                       className={styles.microBtn}
-                      onClick={() => void clearAiCache()}
-                      title="Clear local translation cache"
+                      disabled={unstarredCacheCount === 0}
+                      onClick={() => void clearAiCache(true)}
+                      title={
+                        starredCount > 0
+                          ? `Clears ${unstarredCacheCount} unstarred cache entries while keeping ${starredCount} ★ starred vocabulary terms`
+                          : 'Clear local translation cache'
+                      }
                     >
                       <Trash2 size={12} />
-                      <span>Clear Cache ({usage.cachedEntries})</span>
+                      <span>
+                        Clear Cache ({unstarredCacheCount}
+                        {starredCount > 0 ? ` · keeps ${starredCount}★` : ''})
+                      </span>
                     </button>
                     <button
                       type="button"

@@ -1,14 +1,14 @@
-import { memo } from 'react';
+import { memo, useState } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import {
   ArrowLeft,
   Bookmark,
   ChevronLeft,
   ChevronRight,
-  Keyboard,
+  Columns2,
+  Crop,
   List,
-  Maximize2,
-  Minimize2,
+  MoreHorizontal,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -16,6 +16,8 @@ import {
 import type { WidthMode } from '../../types/reader';
 import { SPRING_SMOOTH, TWEEN_EXIT } from '../../styles/motion';
 import { WindowControls, startWindowDragIfEligible } from '../chrome/WindowControls';
+import { ReaderMoreMenu } from './ReaderMoreMenu';
+import menuStyles from './ReaderMoreMenu.module.css';
 import styles from './TopBar.module.css';
 
 interface TopBarProps {
@@ -31,6 +33,10 @@ interface TopBarProps {
   isBookmarked?: boolean;
   annotationsCount?: number;
   widthMode: WidthMode;
+  isPdf?: boolean;
+  isFullscreen?: boolean;
+  splitOpen?: boolean;
+  snapshotMode?: boolean;
   canGoBack?: boolean;
   canGoForward?: boolean;
   onBack: () => void;
@@ -39,7 +45,14 @@ interface TopBarProps {
   onToggleToc: () => void;
   onToggleBookmark?: () => void;
   onToggleSearch?: () => void;
+  onOpenCommandPalette?: () => void;
+  onToggleSplit?: () => void;
+  onToggleSnapshotMode?: () => void;
+  onToggleFullscreen?: () => void;
+  onRotatePage?: () => void;
+  onExportNotes?: () => void;
   onToggleShortcuts?: () => void;
+  onSummarizeSection?: () => void;
   onOpenAiSettings?: () => void;
   onOpenPageJump?: () => void;
   onToggleAppearance: () => void;
@@ -57,10 +70,13 @@ export const TopBar = memo(function TopBar({
   tocOpen,
   appearanceOpen,
   searchOpen = false,
-  shortcutsOpen = false,
   isBookmarked = false,
   annotationsCount = 0,
   widthMode,
+  isPdf = false,
+  isFullscreen = false,
+  splitOpen = false,
+  snapshotMode = false,
   canGoBack = false,
   canGoForward = false,
   onBack,
@@ -69,7 +85,14 @@ export const TopBar = memo(function TopBar({
   onToggleToc,
   onToggleBookmark,
   onToggleSearch,
+  onOpenCommandPalette,
+  onToggleSplit,
+  onToggleSnapshotMode,
+  onToggleFullscreen,
+  onRotatePage,
+  onExportNotes,
   onToggleShortcuts,
+  onSummarizeSection,
   onOpenAiSettings,
   onOpenPageJump,
   onToggleAppearance,
@@ -77,15 +100,7 @@ export const TopBar = memo(function TopBar({
   onMouseEnter,
   onMouseLeave,
 }: TopBarProps) {
-  const isFitWidth = widthMode === 'fit-width';
-  const widthModeLabel =
-    widthMode === 'auto' ? 'Auto' : widthMode === 'fit-width' ? 'Fit' : 'Fixed';
-  const widthModeTitle =
-    widthMode === 'auto'
-      ? 'Auto Comfortable Width — click for Fit Width (W)'
-      : widthMode === 'fit-width'
-        ? 'Fit to Screen Width — click for Fixed Width (W)'
-        : 'Fixed Width — click to switch width mode (W)';
+  const [moreOpen, setMoreOpen] = useState(false);
   const showHistory = Boolean((canGoBack || canGoForward) && (onHistoryBack || onHistoryForward));
 
   return (
@@ -97,7 +112,9 @@ export const TopBar = memo(function TopBar({
           animate={{ opacity: 1, y: 0, scale: 1, transition: SPRING_SMOOTH }}
           exit={{ opacity: 0, y: -14, scale: 0.985, transition: TWEEN_EXIT }}
           onMouseEnter={onMouseEnter}
-          onMouseLeave={onMouseLeave}
+          onMouseLeave={() => {
+            if (!moreOpen) onMouseLeave();
+          }}
           onMouseDown={startWindowDragIfEligible}
         >
           <div className={styles.group}>
@@ -179,23 +196,7 @@ export const TopBar = memo(function TopBar({
                 {pageBadgeText ?? `${progressPercent}%`}
               </button>
             ) : (
-              <span className={styles.progressPill}>{progressPercent}%</span>
-            )}
-
-            {onToggleBookmark && (
-              <button
-                type="button"
-                className={`${styles.iconBtn} ${isBookmarked ? styles.iconBtnActive : ''}`}
-                onClick={onToggleBookmark}
-                title={isBookmarked ? 'Remove Bookmark (Ctrl+D)' : 'Add Bookmark (Ctrl+D)'}
-                aria-pressed={isBookmarked}
-                aria-label={isBookmarked ? 'Remove Bookmark' : 'Add Bookmark'}
-              >
-                <Bookmark
-                  size={14}
-                  fill={isBookmarked ? 'currentColor' : 'none'}
-                />
-              </button>
+              <span className={styles.progressPill}>{pageBadgeText ?? `${progressPercent}%`}</span>
             )}
 
             {onToggleSearch && (
@@ -211,16 +212,54 @@ export const TopBar = memo(function TopBar({
               </button>
             )}
 
-            <button
-              type="button"
-              className={`${styles.iconBtn} ${isFitWidth ? styles.iconBtnActive : ''}`}
-              onClick={onToggleWidthMode}
-              title={widthModeTitle}
-              aria-pressed={isFitWidth}
-            >
-              {isFitWidth ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-              <span className={styles.btnLabel}>{widthModeLabel}</span>
-            </button>
+            {onToggleSplit && (
+              <button
+                type="button"
+                className={`${styles.iconBtn} ${splitOpen ? styles.iconBtnActive : ''}`}
+                onClick={onToggleSplit}
+                title="Split Reference View (Alt+V)"
+                aria-pressed={splitOpen}
+                aria-label="Toggle Split View"
+              >
+                <Columns2 size={14} />
+              </button>
+            )}
+
+            {isPdf && onToggleSnapshotMode && (
+              <button
+                type="button"
+                className={`${styles.iconBtn} ${snapshotMode ? styles.iconBtnActive : ''}`}
+                onClick={onToggleSnapshotMode}
+                title="Area Snapshot to Note / AI (Alt+X)"
+                aria-pressed={snapshotMode}
+                aria-label="Area Snapshot"
+              >
+                <Crop size={14} />
+              </button>
+            )}
+
+            {onToggleBookmark && (
+              <m.button
+                type="button"
+                className={`${styles.iconBtn} ${isBookmarked ? styles.iconBtnActive : ''}`}
+                onClick={onToggleBookmark}
+                title={isBookmarked ? 'Remove Bookmark (Ctrl+D)' : 'Add Bookmark (Ctrl+D)'}
+                aria-pressed={isBookmarked}
+                aria-label={isBookmarked ? 'Remove Bookmark' : 'Add Bookmark'}
+                whileTap={{ scale: 0.9 }}
+              >
+                <m.span
+                  key={isBookmarked ? 'bm-on' : 'bm-off'}
+                  initial={isBookmarked ? { y: -4, scaleY: 0.72 } : { scale: 0.9 }}
+                  animate={{ y: 0, scaleY: 1, scale: 1 }}
+                  transition={SPRING_SMOOTH}
+                  style={{ display: 'inline-flex', alignItems: 'center' }}
+                >
+                  <Bookmark size={14} fill={isBookmarked ? 'currentColor' : 'none'} />
+                </m.span>
+              </m.button>
+            )}
+
             <button
               type="button"
               className={`${styles.iconBtn} ${appearanceOpen ? styles.iconBtnActive : ''}`}
@@ -231,29 +270,54 @@ export const TopBar = memo(function TopBar({
               <SlidersHorizontal size={15} />
               <span>Aa</span>
             </button>
-            {onOpenAiSettings && (
+
+            {(onSummarizeSection || onOpenAiSettings) && (
               <button
                 type="button"
+                data-ai-trigger="true"
                 className={styles.iconBtn}
-                onClick={onOpenAiSettings}
-                title="AI Translation Settings & Balance"
-                aria-label="AI Translation Settings"
+                onClick={onSummarizeSection ?? onOpenAiSettings}
+                title={
+                  onSummarizeSection
+                    ? 'AI Chapter / Page Guide (Alt+S)'
+                    : 'AI Translation Settings & Balance'
+                }
+                aria-label={
+                  onSummarizeSection ? 'AI Chapter Guide' : 'AI Translation Settings'
+                }
               >
                 <Sparkles size={14} />
               </button>
             )}
-            {onToggleShortcuts && (
+
+            <div className={menuStyles.anchor}>
               <button
                 type="button"
-                className={`${styles.iconBtn} ${shortcutsOpen ? styles.iconBtnActive : ''}`}
-                onClick={onToggleShortcuts}
-                title="Keyboard Shortcuts (?)"
-                aria-expanded={shortcutsOpen}
-                aria-label="Keyboard Shortcuts"
+                className={`${styles.iconBtn} ${moreOpen ? styles.iconBtnActive : ''}`}
+                onClick={() => setMoreOpen((prev) => !prev)}
+                title="More reader options (Fullscreen, AI Settings, Export, Shortcuts)"
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                aria-label="More reader options"
               >
-                <Keyboard size={14} />
+                <MoreHorizontal size={15} />
               </button>
-            )}
+              <ReaderMoreMenu
+                open={moreOpen}
+                isFullscreen={isFullscreen}
+                widthMode={widthMode}
+                isPdf={isPdf}
+                onClose={() => setMoreOpen(false)}
+                onOpenCommandPalette={onOpenCommandPalette}
+                onToggleFullscreen={onToggleFullscreen ?? (() => {})}
+                onToggleWidthMode={onToggleWidthMode}
+                onRotatePage={onRotatePage}
+                onExportNotes={onExportNotes}
+                onOpenAiSettings={onOpenAiSettings}
+                onToggleShortcuts={onToggleShortcuts}
+              />
+            </div>
+
             <WindowControls />
           </div>
         </m.header>

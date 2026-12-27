@@ -42,24 +42,60 @@ export function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+export type CoverTransitionOrigin = 'hero' | 'card' | 'list';
+
+export interface ActiveCoverTransition {
+  bookId: string;
+  origin: CoverTransitionOrigin;
+}
+
+export const ACTIVE_COVER_VT_NAME = 'active-book-cover';
+
+let activeCoverTransition: ActiveCoverTransition | null = null;
+const coverTransitionListeners = new Set<() => void>();
+
+export function getActiveCoverTransition(): ActiveCoverTransition | null {
+  return activeCoverTransition;
+}
+
+export function setActiveCoverTransition(next: ActiveCoverTransition | null): void {
+  activeCoverTransition = next;
+  for (const listener of coverTransitionListeners) {
+    listener();
+  }
+}
+
+export function subscribeCoverTransition(listener: () => void): () => void {
+  coverTransitionListeners.add(listener);
+  return () => {
+    coverTransitionListeners.delete(listener);
+  };
+}
+
 /**
  * Runs a state update inside the browser's native View Transitions API when
  * supported and motion is enabled; falls back instantaneously otherwise.
  */
-export function runViewTransition(update: () => void): void {
+export function runViewTransition(update: () => void, onFinished?: () => void): void {
   if (typeof document === 'undefined' || prefersReducedMotion()) {
     update();
+    onFinished?.();
     return;
   }
   if (typeof document.startViewTransition !== 'function') {
     update();
+    onFinished?.();
     return;
   }
   try {
-    document.startViewTransition(() => {
+    const transition = document.startViewTransition(() => {
       update();
     });
+    if (onFinished && transition?.finished) {
+      void transition.finished.finally(onFinished);
+    }
   } catch {
     update();
+    onFinished?.();
   }
 }

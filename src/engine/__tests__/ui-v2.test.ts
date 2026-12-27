@@ -26,6 +26,12 @@ function makeSettings(overrides: Partial<ReaderSettings> = {}): ReaderSettings {
     pdfWidthMode: 'fit-width',
     pdfTrimMargins: false,
     pdfDarkStyle: 'soft',
+    epubFlowMode: 'scrolled',
+    epubColumnMode: 'auto',
+    tocDocked: false,
+    aiDocked: false,
+    libraryViewMode: 'grid',
+    dailyGoalMinutes: 30,
     updatedAt: 0,
     ...overrides,
   };
@@ -47,6 +53,7 @@ function makeBook(overrides: Partial<BookRecord>): BookRecord {
     shelfId: null,
     metadataEdited: false,
     readingStatus: 'unread',
+    totalReadingSeconds: 0,
     ...overrides,
   };
 }

@@ -2,10 +2,30 @@
   position: relative;
   width: 100%;
   height: 100%;
+  display: flex;
+  flex-direction: row;
   overflow: hidden;
   background: var(--reader-bg);
   color: var(--chrome-fg);
   transition: background-color 220ms var(--ease-out);
+}
+
+.panesContainer {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .viewport {
@@ -124,9 +144,9 @@
 
 .loadingBookEmblem {
   position: relative;
-  width: 48px;
-  height: 64px;
-  border-radius: var(--radius-sm);
+  width: 72px;
+  height: 104px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--glass-border);
   background: var(--chrome-surface);
   box-shadow: var(--glass-shadow-md);
@@ -134,7 +154,15 @@
   align-items: center;
   justify-content: center;
   color: var(--chrome-accent);
+  overflow: hidden;
   animation: bookBreathe 1.8s ease-in-out infinite;
+}
+
+.loadingCoverImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 @keyframes bookBreathe {
@@ -246,7 +274,7 @@
 .zoomHud {
   position: fixed;
   left: 50%;
-  bottom: 72px;
+  bottom: 92px;
   z-index: 36;
   padding: 6px 14px;
   border-radius: 999px;
@@ -267,7 +295,7 @@
 .jumpBackPill {
   position: fixed;
   left: 50%;
-  bottom: 72px;
+  bottom: 92px;
   z-index: 35;
   display: inline-flex;
   align-items: center;
